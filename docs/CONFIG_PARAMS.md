@@ -493,6 +493,11 @@ blocks}`, `critic: {units, blocks, num_bins, v_min, v_max}`, `expansion`, `bn_mo
 `log_std_bounds`, and optional `obs_window: {size, steps, hidden, latent}`, a Conv1d encoder over the
 last `size` obs columns laid out `(steps, size / steps)`.
 
+With `save_replay_buffer: True`, ordinary replay checkpoints also retain the pending n-step
+window. Restoring a nonempty window requires the same `n_step` and `gamma`, so its unfinished
+returns are completed with the original parameters. Older checkpoints without a pending window
+still load and start a fresh window, including when restoring into an already used buffer.
+
 Size the categorical support for the entropy term as well as the scaled return: at entropy `H` per group the
 soft return shifts by `gamma^n * H * alpha / (1 - gamma^n)` (`n` = `n_step`). For 28 dims at sigma 0.15 (`H` = -13.4),
 gamma 0.98 and n 5 that is -126 alpha, -1.3 at alpha 0.01. `info/target_edge_low<h>` and `info/target_edge_high<h>`
