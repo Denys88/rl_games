@@ -1005,7 +1005,15 @@ class A2CBase(BaseAlgorithm):
             self.epoch_num = weights['epoch']
             self.frame = weights['frame']
 
-        if self.has_central_value:
+        if self.has_central_value and 'assymetric_vf_nets' not in weights:
+            # a checkpoint trained without central_value_config: the actor
+            # resumes and the central value network starts untrained
+            warnings.warn(
+                "the checkpoint has no central value network ('assymetric_vf_nets'): "
+                "the actor is restored and the central value network keeps its "
+                "initialization. Its values feed the advantages from the first "
+                "update, before it has been trained.")
+        elif self.has_central_value:
             self.central_value_net.load_state_dict(weights['assymetric_vf_nets'])
             if 'assymetric_vf_optimizer' in weights:
                 self.central_value_net.optimizer.load_state_dict(weights['assymetric_vf_optimizer'])

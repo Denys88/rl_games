@@ -199,6 +199,13 @@ auxiliary loss changes the policy outside PPO's surrogate clipping.
 the central critic. It does not disable value training when no central
 critic is configured.
 
+A checkpoint trained without `central_value_config` can be restored into
+a run that has one: the actor, its optimizer and the counters come from
+the checkpoint, the central critic keeps its initialization, and a
+warning says so. The untrained critic supplies the advantages from the
+first update, so a trained policy can lose performance until the critic
+has caught up.
+
 ### Policy diagnostics
 
 `use_diagnostics: true` adds per-mini-epoch metrics under
