@@ -384,7 +384,8 @@ naming the keys.
 every rank sets them with `set_param` before E's update (the LR by its schedule's rule:
 [Extending the observer](#extending-the-observer)): `gamma` and `tau` take effect from the next
 rollout's returns, the other keys in this epoch's update. Then every rank starts its objective
-window over (the next iteration waits for full windows again), and the grace window restarts. The
+window over (the next iteration waits for full windows again), and the grace window restarts: the
+decision's yaml says `replaceable: false`, as a transfer's does. The
 change is recorded as a `decisions.jsonl` line with outcome `in_process` and `mutated`, a
 `pbt_history` entry with `in_process: true` and `pbt/<param>` scalars at the iteration's x; the
 learner's next checkpoints and workspace yamls carry the new values. The restart count stays, and

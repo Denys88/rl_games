@@ -123,3 +123,26 @@ def test_time_limit_ends_the_game_score(monkeypatch):
     env._set_scores(infos, np.array([True, True, False]))
     assert infos['scores'].tolist() == [6.0, 6.0, 6.0]        # each game's final (or running) score
     assert env.scores.tolist() == [0.0, 0.0, 6.0]             # game over and time limit start over
+
+
+def test_default_observer_scores_a_game_the_time_limit_ends(monkeypatch):
+    """A game cut off by the time limit ends with lives left: the default observer records its score
+    as it does at game over (the wrapper starts the score over at both)."""
+    import torch
+
+    from rl_games.common.algo_observer import DefaultAlgoObserver
+
+    _stub_envpool(monkeypatch, '1.2.6')
+    env = Envpool('', 2, env_name='Breakout-v5', has_lives=True)
+    observer = DefaultAlgoObserver()
+    observer.after_init(types.SimpleNamespace(games_to_track=100, ppo_device='cpu', writer=None, num_agents=1))
+    steps = [([10, 0], [3, 3], [False, False], [False, False]),      # reward, lives, time_outs, dones
+             ([0, 0], [3, 3], [True, False], [True, False]),         # env 0: the time limit ends a game of 10
+             ([5, 0], [3, 3], [False, False], [False, False]),
+             ([0, 0], [0, 3], [False, False], [True, False])]        # env 0: game over ends a game of 5
+    for reward, lives, time_outs, dones in steps:
+        infos = {'reward': np.array(reward, np.float32), 'lives': np.array(lives), 'time_outs': np.array(time_outs)}
+        env._set_scores(infos, np.array(dones))
+        observer.process_infos(infos, torch.nonzero(torch.tensor(dones)).flatten())
+    assert observer.game_scores.current_size == 2
+    assert float(observer.game_scores.get_mean()) == 7.5

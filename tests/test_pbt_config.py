@@ -625,3 +625,10 @@ class TestObserverInit:
         with pytest.raises(NotImplementedError, match="a2c_continuous"):
             agent.train()
         assert agent.epoch_num == 0
+
+
+def test_enabled_and_reseed_on_restart_take_booleans_only():
+    """A string such as 'false' is truthy: it would attach the observer, or reseed every restart."""
+    for name in ("enabled", "reseed_on_restart"):
+        with pytest.raises(ValueError, match=f"pbt.{name}"):
+            PbtCfg(**{name: "false"})

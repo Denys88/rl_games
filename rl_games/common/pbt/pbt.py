@@ -1158,8 +1158,14 @@ class PbtAlgoObserver(AlgoObserver):
                 history = getattr(self.algo, "pbt_history", None)
                 if isinstance(history, list):
                     history.append(dict(history_entry, in_process=True))
-                # the grace window starts over; the saves in it say replaceable: false
+                # the grace window starts over; the saves in it say replaceable: false, and so does
+                # this iteration's yaml, which peers read until the member saves again
                 self.initial_frame = progress
+                try:
+                    pbt_utils.mark_not_replaceable(self.curr_policy_dir)
+                except Exception as exc:
+                    print(f"Policy {cfg.policy_idx}: WARNING could not mark the newest workspace yaml not "
+                          f"replaceable: {exc!r}")
                 print(f"Policy {cfg.policy_idx}: self-mutation applied in process, no restart; the grace window "
                       f"restarts at {self.initial_frame} {unit}")
                 return dict(details, outcome="in_process", mutated=changed)

@@ -359,7 +359,8 @@ class PbtCfg:
         require(math.isfinite(self.wandb_finish_timeout) and self.wandb_finish_timeout >= 0,
                 "wandb_finish_timeout", "a finite number >= 0")
         # a string such as 'false' would be truthy and switch the option on or off
-        for name in ("reuse_workspace", "initial_mutation", "force_owner", "stop_with_first"):
+        for name in ("enabled", "reseed_on_restart", "reuse_workspace", "initial_mutation", "force_owner",
+                     "stop_with_first"):
             require(isinstance(getattr(self, name), bool), name, "true or false")
         donor = re.fullmatch(r"donor:([0-9]+)", self.force_outcome) if isinstance(self.force_outcome, str) else None
         require(self.force_outcome in ("", "self", "best") or (donor and int(donor.group(1)) < self.num_policies),

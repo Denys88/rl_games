@@ -89,6 +89,17 @@ def test_the_grace_window_starts_over(tmp_path):
     assert len(algo.set_calls) == 2
 
 
+def test_the_decision_iteration_yaml_is_not_replaceable(tmp_path):
+    """Peers read the yaml of the decision's iteration until the member saves again: it says the
+    member can't act on a replacement, as a restart's does."""
+    for idx, objective in CLOSE.items():
+        report(tmp_path, idx, 5, objective)
+    obs, algo = member(tmp_path, start_after=2000), Learner(tmp_path)
+    decide(obs, algo, 5, 1.0)
+    with open(os.path.join(member_dir(tmp_path), "000005.yaml"), encoding="utf-8") as fobj:
+        assert yaml.safe_load(fobj)["replaceable"] is False
+
+
 def test_rank_0_keeps_the_ints_it_drew(tmp_path):
     """The values travel as floats; rank 0 keeps those its decision drew: its yamls and restart
     commands hand mini_epochs to learners, whose range(mini_epochs) takes no float."""
