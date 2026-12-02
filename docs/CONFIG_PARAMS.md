@@ -409,10 +409,14 @@ the checkpoint's (a warning is printed if they differ).
 
 ### `normalize_input`
 
-Enables online observation normalization: a `RunningMeanStd` tracks per-dimension
-mean/variance of the observations and the model normalizes every input with the
-current stats. Stats update on each training minibatch forward (train mode) and
-are frozen during rollouts and evaluation; they are part of the checkpoint.
+Enables online observation standardization using `RunningMeanStd`: it tracks
+per-dimension running mean and variance and transforms inputs via z-score
+standardization `(x - mean) / sqrt(var + epsilon)`, clamped to `[-5.0, 5.0]`
+(the `normalize_input` and `normalize_value` keys retain their historical names
+for YAML backwards compatibility and apply z-score standardization, distinct
+from `[0, 1]` min-max rescaling). Stats update on each training minibatch
+forward (train mode) and are frozen during rollouts and evaluation; they are
+part of the checkpoint.
 
 ```yaml
 config:
