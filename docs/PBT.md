@@ -554,7 +554,12 @@ config value):
 - Under `adaptive`, `max_lr` caps `learning_rate` mutations. The clamp applies only when
   `learning_rate` changed, so an unchanged resume continues exactly.
 - `weight_decay` always comes from the config, in the actor's and the central value net's
-  optimizers.
+  optimizers, and is written to every param group: an optimizer with a weight decay of its own in
+  some groups loses it on a restore.
+- When a restore leaves a `learning_rate`, `entropy_coef` or `weight_decay` other than the
+  checkpoint's, rank 0 prints one line with each such value, from the checkpoint's to the new one:
+  `restore: the config changes the checkpoint's learning_rate 0.0002 -> 0.0003, entropy_coef 0.004
+  -> 0.008`. An unchanged resume prints nothing.
 - The central value net's epoch and frame follow the restored learner epoch (it trains once per
   learner epoch; checkpoints don't store them), and its LR is its schedule's value at that epoch
   from its configured `learning_rate` (identity: the config value). A load with `set_epoch=False`,
@@ -957,6 +962,7 @@ Lines of rank 0:
 | `WARNING members [..] have shown no sign of life` | stale members ([Liveness](#liveness)) |
 | `WARNING member j runs with <key> ...` | an identity difference, once per peer and value ([Member identity](#member-identity)) |
 | `PBT iteration N waits for ...` | the objective gate ([Objective](#objective)) |
+| `restore: the config changes the checkpoint's ...` | a restore with values other than the checkpoint's ([Hyperparameters on restore](#hyperparameters-on-restore)) |
 | `not among the worst [..]`, `only k of n members reported`, `best objective this iteration ... reaches the top [..]`, `not an underperformer` | no replacement |
 | `replace from j: lead ...`, `underperformer` | a transfer |
 | `lead of j (...) too small: mutate own parameters`, `no leaders: mutate own parameters` | a self-mutation |

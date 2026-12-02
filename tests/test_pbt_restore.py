@@ -210,6 +210,82 @@ def test_restore_takes_weight_decay_from_the_config(donor_decay, decay):
     assert [g["lr"] for g in critic] == [pytest.approx(1e-3)]   # the critic's config LR, not the donor's 3e-3
 
 
+# the line rank 0 prints when a restore leaves a value other than the checkpoint's
+RESTORE_LINE = "the config changes the checkpoint's"
+
+
+def restore_lines(capsys):
+    return [line for line in capsys.readouterr().out.splitlines() if RESTORE_LINE in line]
+
+
+def moved_lr_state(schedule):
+    """Checkpoint of a learner configured with learning_rate 1e-3, entropy_coef 0.01 and no weight
+    decay; under adaptive and linear the schedule has moved the LR to 2e-4, and under linear the
+    entropy to 0.004."""
+    donor = make_cartpole_agent(learning_rate=1e-3, entropy_coef=0.01, **SCHEDULES[schedule])
+    if schedule != "identity":
+        donor.update_lr(2e-4)
+    if schedule == "linear":
+        donor.entropy_coef = 0.004
+    return donor.get_full_state_weights()
+
+
+@pytest.mark.parametrize("schedule, expected", [
+    ("identity", ["learning_rate 0.001 -> 0.0015", "entropy_coef 0.01 -> 0.02", "weight_decay 0 -> 0.001"]),
+    ("linear", ["learning_rate 0.0002 -> 0.0003", "entropy_coef 0.004 -> 0.008", "weight_decay 0 -> 0.001"]),
+    ("adaptive", ["learning_rate 0.0002 -> 0.0003", "entropy_coef 0.01 -> 0.02", "weight_decay 0 -> 0.001"]),
+])
+def test_restore_names_the_values_a_changed_config_gave_it(capsys, schedule, expected):
+    """A resume with an edited config, or a PBT restart with mutated values, does not train with the
+    checkpoint's values: one line says which values changed, from what to what."""
+    state = moved_lr_state(schedule)
+    child = make_cartpole_agent(learning_rate=1.5e-3, entropy_coef=0.02, weight_decay=1e-3, **SCHEDULES[schedule])
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    lines = restore_lines(capsys)
+    assert len(lines) == 1
+    assert [change for change in expected if change not in lines[0]] == []
+
+
+@pytest.mark.parametrize("schedule", sorted(SCHEDULES))
+def test_restore_with_the_checkpoints_config_prints_no_change(capsys, schedule):
+    """An unchanged resume continues with the checkpoint's values, the scheduled ones included."""
+    state = moved_lr_state(schedule)
+    child = make_cartpole_agent(learning_rate=1e-3, entropy_coef=0.01, **SCHEDULES[schedule])
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    assert restore_lines(capsys) == []
+
+
+def test_restore_names_the_weight_decay_of_a_param_group_it_overwrites(capsys):
+    """An optimizer with a weight decay of its own in one param group loses it on a restore, also on
+    an unedited resume: the config's value is written to every group."""
+    def agent_with_a_second_group():
+        agent = make_cartpole_agent(weight_decay=0.01)
+        agent.optimizer.add_param_group({"params": [torch.nn.Parameter(torch.zeros(1))], "weight_decay": 0.05})
+        return agent
+
+    state = agent_with_a_second_group().get_full_state_weights()
+    child = agent_with_a_second_group()
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    assert [g["weight_decay"] for g in child.optimizer.param_groups] == [0.01, 0.01]
+    lines = restore_lines(capsys)
+    assert len(lines) == 1 and "weight_decay 0.05 -> 0.01" in lines[0]
+    assert "learning_rate" not in lines[0] and "entropy_coef" not in lines[0]
+
+
+def test_only_rank_0_prints_the_changed_values(capsys):
+    """Every rank of a multi-GPU member restores the same values; one line, not one per rank."""
+    state = moved_lr_state("identity")
+    child = make_cartpole_agent(learning_rate=1.5e-3, entropy_coef=0.02)
+    child.global_rank = 1
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    assert restore_lines(capsys) == []
+    assert child.last_lr == pytest.approx(1.5e-3, rel=1e-12)      # the rule itself ran
+
+
 # ---------------------------------------------------------------- observer decisions
 
 class Writer:

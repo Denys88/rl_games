@@ -1117,6 +1117,19 @@ class A2CBase(BaseAlgorithm):
         def changed(key, value):
             return key in stored and not math.isclose(float(stored[key]), value, rel_tol=1e-9, abs_tol=0.0)
 
+        def replaced(key, value, loaded=None):
+            # the checkpoint's values of `key` (the optimizer's param groups as load_state_dict
+            # left them, or `loaded`) that the restore replaces with `value`, for the line below
+            if loaded is None:
+                loaded = [group.get(key) for group in self.optimizer.param_groups]
+            old = []
+            for current in loaded:
+                if current is None or math.isclose(float(current), value, rel_tol=1e-6, abs_tol=0.0):
+                    continue
+                if float(current) not in old:
+                    old.append(float(current))
+            return f"{'/'.join(f'{v:g}' for v in old)} -> {value:g}" if old else None
+
         schedule = self._configured_lr_schedule
         lr_cfg = float(self.config['learning_rate'])
         lr = weights.get('last_lr')
@@ -1132,6 +1145,7 @@ class A2CBase(BaseAlgorithm):
         else:
             lr = float(lr)
         self.last_lr = lr
+        changes = {'learning_rate': replaced('lr', lr)}
         for param_group in self.optimizer.param_groups:
             param_group['lr'] = lr
 
@@ -1142,12 +1156,18 @@ class A2CBase(BaseAlgorithm):
         elif changed('entropy_coef', ent_cfg):
             entropy = _rescaled(float(entropy), float(stored['entropy_coef']), ent_cfg)
         self.entropy_coef = float(entropy)
+        changes['entropy_coef'] = replaced('entropy_coef', self.entropy_coef, [weights.get('entropy_coef')])
 
         # no runtime state: the config wins over the values load_state_dict put back. The
         # critic's LR is its schedule's value at its epoch (set from the learner's on a restore
         # with set_epoch, see restore_epoch; else its own), from its configured LR
+        changes['weight_decay'] = replaced('weight_decay', float(self.weight_decay))
         for param_group in self.optimizer.param_groups:
             param_group['weight_decay'] = self.weight_decay
+        changes = [f"{key} {change}" for key, change in changes.items() if change]
+        if changes and self.global_rank == 0:
+            # the learner trains with other values than the checkpoint's: say so, once
+            print("restore: the config changes the checkpoint's " + ", ".join(changes))
         if self.has_central_value:
             critic = self.central_value_net
             for param_group in critic.optimizer.param_groups:

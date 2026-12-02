@@ -189,6 +189,20 @@ used for minibatch updates; `info/lr_at_min_fraction` and
 bounds. These distinguish applied rates from the final rate scheduled for
 the next update.
 
+### Hyperparameters when a checkpoint is restored
+
+Changed in 2.0.0: on every PPO restore (`--checkpoint`, a PBT restart) the
+config's `learning_rate`, `entropy_coef` and `weight_decay` win over the
+checkpoint's. Before, a resume kept the checkpoint's learning rate and
+entropy coefficient. A value that a schedule has moved (`lr_schedule:
+adaptive` or `linear`, `schedule_entropy`) continues from the checkpoint,
+and is scaled by config/stored when the config value differs from the one
+the checkpoint was trained with. `weight_decay` is written to every param
+group of the optimizer. When a restore leaves a value other than the
+checkpoint's, rank 0 prints one line, for example `restore: the config
+changes the checkpoint's learning_rate 0.0002 -> 0.0003`. The full rule is
+in [PBT.md](PBT.md#hyperparameters-on-restore).
+
 ### Central critic and `use_experimental_cv`
 
 With `central_value_config`, continuous PPO obtains rollout values from the
