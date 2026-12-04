@@ -559,13 +559,18 @@ config value):
 - When a restore leaves a `learning_rate`, `entropy_coef` or `weight_decay` other than the
   checkpoint's, rank 0 prints one line with each such value, from the checkpoint's to the new one:
   `restore: the config changes the checkpoint's learning_rate 0.0002 -> 0.0003, entropy_coef 0.004
-  -> 0.008`. An unchanged resume prints nothing.
+  -> 0.008`. An unchanged resume prints nothing. The line names the learner's values only: an
+  edited `learning_rate` or `weight_decay` in `central_value_config` is applied without a line.
 - The central value net's epoch and frame follow the restored learner epoch (it trains once per
   learner epoch; checkpoints don't store them), and its LR is its schedule's value at that epoch
   from its configured `learning_rate` (identity: the config value). A load with `set_epoch=False`,
-  as in the in-process transfer, keeps its own counters and LR.
-- A checkpoint without `config_hparams` (older versions) keeps its saved LR under `adaptive` and
-  `linear`, and its saved entropy under a linear entropy schedule.
+  as in the in-process transfer, keeps its own counters and LR. So does a checkpoint without a
+  central value network that is restored into an agent with one: the net is untrained, its
+  counters stay 0 and its schedule starts from the beginning.
+- A checkpoint without `config_hparams` keeps its saved LR under `adaptive` and `linear`, and its
+  saved entropy under a linear entropy schedule, also when the config value was edited, and the
+  restore prints no line for it. Development versions between 1.6.5 and 2.0.0 wrote such
+  checkpoints. A 1.6.5 checkpoint saved neither value and takes the config's.
 - The rule reads the configured `lr_schedule`, so every rank of a multi-GPU member restores the same
   values (only rank 0 runs the scheduler).
 
@@ -1200,8 +1205,9 @@ the new `learning_rate` and `entropy_coef`. The in-process modes build on it.
 - Resumes take `weight_decay`, `entropy_coef` (except under a linear entropy schedule) and, under
   identity, the LR from the config. Under `adaptive` or `linear`, a `learning_rate` that differs
   from the checkpoint's stored one rescales the checkpoint's LR
-  ([Hyperparameters on restore](#hyperparameters-on-restore)). Before, a plain resume kept the
-  checkpoint's LR and entropy.
+  ([Hyperparameters on restore](#hyperparameters-on-restore)). Before, in the development versions
+  after 1.6.5, a plain resume kept the checkpoint's LR and entropy. 1.6.5 itself started the
+  adaptive LR over from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
 - A `restart.pth` written by an older parent has no base values: under `adaptive` the child scales
   the donor's walk by the ratio of its config LR to the donor's stored one, for that restart.
 - `central_value_config.lr_schedule: linear` follows the learner's schedule: with `max_epochs` -1

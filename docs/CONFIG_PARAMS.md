@@ -191,17 +191,27 @@ the next update.
 
 ### Hyperparameters when a checkpoint is restored
 
-Changed in 2.0.0: on every PPO restore (`--checkpoint`, a PBT restart) the
-config's `learning_rate`, `entropy_coef` and `weight_decay` win over the
-checkpoint's. Before, a resume kept the checkpoint's learning rate and
-entropy coefficient. A value that a schedule has moved (`lr_schedule:
-adaptive` or `linear`, `schedule_entropy`) continues from the checkpoint,
-and is scaled by config/stored when the config value differs from the one
-the checkpoint was trained with. `weight_decay` is written to every param
-group of the optimizer. When a restore leaves a value other than the
-checkpoint's, rank 0 prints one line, for example `restore: the config
-changes the checkpoint's learning_rate 0.0002 -> 0.0003`. The full rule is
-in [PBT.md](PBT.md#hyperparameters-on-restore).
+On a PPO restore (`--checkpoint`, a PBT restart) the config's
+`learning_rate`, `entropy_coef` and `weight_decay` are used. A value that a
+schedule has moved (`lr_schedule: adaptive` or `linear`, `schedule_entropy`)
+continues from the checkpoint, and is scaled by config/stored when the
+config value differs from the one the checkpoint was trained with.
+`weight_decay` is written to every param group of the optimizer.
+
+Changed in 2.0.0: in 1.6.5 a resume started the adaptive learning rate over
+from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
+
+When a restore leaves the learner a value other than the checkpoint's, rank
+0 prints one line, for example `restore: the config changes the
+checkpoint's learning_rate 0.0002 -> 0.0003`. The line names the learner's
+values only: with `central_value_config`, an edited `learning_rate` or
+`weight_decay` of the central value network is applied without a line.
+
+One case keeps the checkpoint's value: a checkpoint that stores a scheduled
+value but not the config it was trained with (written by a development
+version between 1.6.5 and 2.0.0) keeps that value under `adaptive` and
+`linear`, also when the config's `learning_rate` was edited. The full rule
+is in [PBT.md](PBT.md#hyperparameters-on-restore).
 
 ### Central critic and `use_experimental_cv`
 
