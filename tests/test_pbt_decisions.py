@@ -262,6 +262,7 @@ def test_a_new_value_warns_again(tmp_path, capsys):
                                         ("precision", {"mixed_precision": "fp16", "torch_compile": True})])
 def test_other_differences_only_warn_once(tmp_path, capsys, monkeypatch, key, value):
     monkeypatch.setattr(pbt_utils, "git_commit", lambda root=None: "f" * 40)   # known also outside a checkout
+    monkeypatch.setattr(pbt_utils, "rl_games_version", lambda: "2.0.0")        # whatever is installed
     first_decision(tmp_path, {0: (9.0, {key: value}), 1: (5.0, {}), 2: (4.0, {})}, rounds=3)
     out = capsys.readouterr().out
     assert out.count("WARNING member 0") == 1 and key in out and "left out" not in out
