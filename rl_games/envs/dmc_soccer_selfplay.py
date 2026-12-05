@@ -21,7 +21,10 @@ docs/DMC_SOCCER_SELFPLAY.md):
     `info["env_id"]` is an arbitrary permutation that changes every step. The
     adapter re-sorts every batch back to env-major order so an rl_games row
     means the same match for the whole run (the trainer's per-row episode
-    bookkeeping and RNN states require that).
+    bookkeeping and RNN states require that). It flattens the features in
+    arrival order and moves them as ONE array, plus the few raw keys it still
+    reads (`_SHAPING_KEYS`, `_SCRIPTED_KEYS`); sorting the whole obs dict
+    costs one scatter per key, about 45 of them.
   * actions, by contrast, are ALWAYS read in sorted env-major order when
     `env_id` is left at None -- envpool fills it with `arange(num_envs)`. So
     actions are written env-major and only the returned batch is permuted.
@@ -35,6 +38,12 @@ where dense(t) anneals 1 -> dense_floor over dense_anneal_steps env steps so
 the goal term dominates once chase/dribble are bootstrapped. The dense terms
 come straight from the env's stats observations. See docs/DMC_SOCCER_SELFPLAY.md
 for the failure modes each piece of this prevents.
+
+Optional, off by default (`ball_potential_w: 0`): a potential-based ball term
+      + potential_gamma * phi(s') - phi(s)
+with phi = -ball_potential_w * distance(ball, opponent goal). It telescopes
+over an episode, so moving the ball back and forth earns nothing. It is not
+annealed. See `_potential_reward`.
 """
 
 import functools
@@ -69,6 +78,15 @@ _ARENA_KEYS = [
     "field_front_left", "opponent_goal_back_left", "opponent_goal_mid",
     "opponent_goal_front_right", "field_back_right",
 ]
+
+# raw keys the adapter reads besides the flat features: the dense-reward
+# inputs, and what the scripted league opponents steer by
+_SHAPING_KEYS = ("stats_vel_ball_to_goal", "stats_closest_vel_to_ball")
+_SCRIPTED_KEYS = ("ball_ego_position", "team_goal_mid")
+_POTENTIAL_KEYS = ("ball_ego_position", "opponent_goal_mid")
+# what tells a kick-off from a random spawn: every player faces the centre
+# spot, which lies halfway between the two goals
+_KICKOFF_KEYS = ("team_goal_mid", "opponent_goal_mid")
 
 
 @functools.lru_cache(maxsize=None)
@@ -105,12 +123,11 @@ def _slot_index(rows, players):
     return np.arange(rows, dtype=np.intp) % players
 
 
-def sort_rows(env_id, num_matches, players):
-    """Destination row of every returned per-player row, or None if sorted.
+def match_order(env_id, num_matches):
+    """Match played in every returned block, or None if already env-major.
 
     envpool hands the match blocks back in completion order; `env_id[b]` is
-    the match in block `b`. Row `b * players + slot` therefore belongs at
-    `env_id[b] * players + slot`.
+    the match in block `b`.
     """
     env_id = np.asarray(env_id)
     if env_id.shape[0] != num_matches:
@@ -120,9 +137,20 @@ def sort_rows(env_id, num_matches, players):
             f"num_envs); do not set batch_size/num_threads to make it async")
     if np.array_equal(env_id, np.arange(num_matches, dtype=env_id.dtype)):
         return None  # already env-major: the common single-thread case
+    return env_id.astype(np.intp)
+
+
+def sort_rows(env_id, num_matches, players):
+    """Destination row of every returned per-player row, or None if sorted.
+
+    Row `b * players + slot` of block `b` belongs at
+    `env_id[b] * players + slot`.
+    """
+    order = match_order(env_id, num_matches)
+    if order is None:
+        return None
     rows = num_matches * players
-    return (np.repeat(env_id.astype(np.intp), players) * players
-            + _slot_index(rows, players))
+    return np.repeat(order, players) * players + _slot_index(rows, players)
 
 
 def sort_batch(obs, info, num_matches, players, *arrays):
@@ -157,7 +185,9 @@ def check_player_layout(info, num_matches, players):
 def flatten_obs(obs, num_matches, players):
     """envpool dict obs -> (M, P, obs_dim) float32 policy input.
 
-    Rows must already be env-major (see `sort_rows`); every value is
+    The leading axis keeps the order of the rows given: env-major for a
+    sorted batch (see `sort_batch`), envpool's block order for a raw one,
+    which the adapter then moves with `match_order`. Every value is
     (M * P, 1, d) -- the middle axis is envpool's stack dim -- and is
     reshaped to (M, P, d).
 
@@ -168,8 +198,9 @@ def flatten_obs(obs, num_matches, players):
     """
     parts = [obs[k].reshape(num_matches, players, -1) for k in obs_keys(players)]
     parts.append(_player_onehot(num_matches, players))
-    flat = np.concatenate(parts, axis=-1).astype(np.float32)
-    flat = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
+    flat = np.concatenate(
+        parts, axis=-1, dtype=np.float32, casting="same_kind")
+    np.nan_to_num(flat, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     np.clip(flat, -1e3, 1e3, out=flat)
     return flat
 
@@ -201,15 +232,34 @@ class SoccerSelfPlay(IVecEnv):
         self.dense_anneal_steps = kwargs.pop("dense_anneal_steps", 0)
         self.dense_floor = kwargs.pop("dense_floor", 0.15)
         self._anneal_step = 0
+        # potential-based ball term, reward units per metre of ball-to-goal
+        # distance; 0 = off. potential_gamma must equal the trainer's gamma
+        # for the term to telescope in the discounted return.
+        self.ball_potential_w = float(kwargs.pop("ball_potential_w", 0.0))
+        self.potential_gamma = float(kwargs.pop("potential_gamma", 0.995))
         seed = kwargs.pop("seed", 0)
         # episode cap: shorter than the env's own time_limit (45 s = 1800
         # steps at the 0.025 s control timestep) to recycle stale episodes
         max_steps = kwargs.pop("max_episode_steps", 600)
+        # central_state: also return an input for a central value network
+        # (`central_value_config`), wider than what the policy sees; see
+        # `_with_state`. "team" (or True): the row's own and its teammates'
+        # observations; "full": also the opponents', so all players' views;
+        # "kind": the row's own observation only. All three end with the
+        # opponent's kind and the clock, which the policy cannot see
+        central_state = kwargs.pop("central_state", False)
+        assert central_state in (False, True, "team", "full", "kind"), (
+            f"central_state must be false, true, team, full or kind, got "
+            f"{central_state!r}")
+        self.central_state = "team" if central_state is True else central_state
+        self.max_steps = max_steps
         # opponent curriculum: "self" = symmetric self-play (policy controls
         # all players); "random" = policy controls the home team only, away
         # acts randomly; "league" = away controlled by a mix of opponent types
         # (scripted + random + frozen past checkpoints) for robustness.
         self.opponent = kwargs.pop("opponent", "self")
+        assert self.opponent in ("self", "random", "league"), (
+            f"opponent must be self, random or league, got {self.opponent!r}")
         league_types = kwargs.pop("league_types", None)
         league_ckpt_dir = kwargs.pop("league_ckpt_dir", None)
         league_refresh = kwargs.pop("league_refresh", 500)
@@ -256,6 +306,16 @@ class SoccerSelfPlay(IVecEnv):
         # episode goal-diff tracking (home perspective) for reporting
         self._goal_diff = np.zeros(self.num_matches, dtype=np.float32)
         self._ret_goal_diff = np.zeros(self.num_matches, dtype=np.float32)
+        # the episode's signed result, home goals minus away goals
+        self._net_goals = np.zeros(self.num_matches, dtype=np.float32)
+        # a spell is the play from one spawn to the next goal. Whether each
+        # match's current spell began with a kick-off, the matches whose next
+        # observation opens a new episode, and the episode's kick-off spells
+        # that ended in a goal: how many, and their signed sum
+        self._spell_kickoff = np.zeros(self.num_matches, dtype=bool)
+        self._new_episode = np.zeros(self.num_matches, dtype=bool)
+        self._kickoff_spells = np.zeros(self.num_matches, dtype=np.float32)
+        self._kickoff_net = np.zeros(self.num_matches, dtype=np.float32)
 
         self.league = None
         if self.opponent == "league":
@@ -263,24 +323,103 @@ class SoccerSelfPlay(IVecEnv):
             self.league = OpponentLeague(
                 self.num_matches, types=league_types,
                 ckpt_dir=league_ckpt_dir, refresh_every=league_refresh,
-                act_dim=self.act_dim,
+                act_dim=self.act_dim, obs_dim=self.obs_dim,
                 rng=np.random.RandomState(seed + 12345))
         self._away_rng = np.random.RandomState(seed + 54321)
-        self._last_obs_dict = None
-
-    # --- native row ordering -------------------------------------------------
-
-    def _sorted(self, obs, info, *arrays):
-        return sort_batch(obs, info, self.num_matches, self.players, *arrays)
+        # for the central state: the kind of opponent each match plays, one-hot
+        # over the league's vocabulary (a self-play match is none of them), and
+        # the steps the episode has run
+        from rl_games.envs.dmc_soccer_opponents import OpponentLeague as _League
+        kinds = _League.DEFAULT_TYPES
+        self._opponent_kind = np.zeros(
+            (self.num_matches, len(kinds)), dtype=np.float32)
+        if self.league is not None:
+            for match, ti in enumerate(self.league.assign):
+                name = self.league.types[ti]
+                if name in kinds:
+                    self._opponent_kind[match, kinds.index(name)] = 1.0
+        elif self.opponent == "random":
+            self._opponent_kind[:, kinds.index("random")] = 1.0
+        self._elapsed = np.zeros(self.num_matches, dtype=np.int64)
+        views = {"full": self.players, "kind": 1}.get(
+            self.central_state, self.team_size)
+        self.state_dim = views * self.obs_dim + len(kinds) + 1
+        self.state_space = gymnasium.spaces.Box(
+            -np.inf, np.inf, (self.state_dim,), dtype=np.float32)
+        self._side_keys = tuple(dict.fromkeys(
+            _SHAPING_KEYS + _KICKOFF_KEYS
+            + (_SCRIPTED_KEYS if self.league is not None else ())
+            + (_POTENTIAL_KEYS if self.ball_potential_w else ())))
+        self._side_obs = None  # the last batch's raw side keys, env-major
+        self._phi = None  # ball potential of the last observation, (M, P)
+        # matches that ended on the last step: their next step is the
+        # autoreset step, which opens a new episode and is not a transition
+        self._fresh = np.zeros(self.num_matches, dtype=bool)
 
     # --- observations / rewards ---------------------------------------------
 
-    def _flatten_obs(self, obs):
-        flat = flatten_obs(obs, self.num_matches, self.players)
+    def _flatten_obs(self, obs, order=None):
+        """Flat policy input of the controlled rows, env-major.
+
+        `order` is `match_order` of the batch `obs` came in; None when its
+        rows are already env-major.
+        """
+        flat = _by_match(
+            flatten_obs(obs, self.num_matches, self.players), order)
         self._flat_away = flat[:, self.controlled:]  # for league opponents
         # home players come first; only they are controlled outside "self"
         flat = flat[:, :self.controlled]
         return flat.reshape(self.num_matches * self.controlled, self.obs_dim)
+
+    def _side(self, obs, order):
+        """The raw keys read besides the flat features, (M, P, d), env-major."""
+        return {
+            k: _by_match(
+                obs[k].reshape(self.num_matches, self.players, -1), order)
+            for k in self._side_keys}
+
+    def _is_kickoff(self, side):
+        """(M,) bool: the spawn this observation shows is a kick-off: every
+        player faces the centre spot (measured to 1e-15 rad), where a random
+        spawn turns each one to a uniform heading. The ball does not serve:
+        after a goal it is first seen up to 0.7 m off the spot."""
+        own, other = (side[k][..., :2] for k in _KICKOFF_KEYS)
+        spot = (own + other) / 2  # (M, P, 2), in each player's frame
+        bearing = np.arctan2(spot[..., 1], spot[..., 0])
+        return (np.abs(bearing) < 1e-6).all(axis=1)
+
+    def _with_state(self, flat):
+        """The policy input, or with `central_state` {"obs", "states"}: per row
+        the player's own observation, its teammates' (in slot order after its
+        own), with "full" the opponents' as well (in their slot order), then
+        the opponent's kind and the episode's clock in [0, 1] ("kind": the row's
+        own observation and those two only). A value network
+        on it knows what the policy has to guess: against a snapshot the same
+        position is worth less than against an idle team. The row's own
+        observation always comes first, so the critic knows whose value it is
+        asked for and what that actor sees."""
+        if not self.central_state:
+            return flat
+        m, ts, d = self.num_matches, self.team_size, self.obs_dim
+        teams = self.controlled // ts
+        view = flat.reshape(m, teams, ts, d)
+        own_only = self.central_state == "kind"
+        parts = [np.roll(view, -shift, axis=2)
+                 for shift in range(1 if own_only else ts)]
+        rows = m * self.controlled
+        cols = [p.reshape(rows, d) for p in parts]
+        if self.central_state == "full":
+            # the other team's observations: controlled rows too in self-play,
+            # the league's or the random opponent's inputs otherwise
+            other = view[:, ::-1] if teams == 2 else self._flat_away[:, None]
+            other = np.broadcast_to(
+                other.reshape(m, teams, 1, ts * d), (m, teams, ts, ts * d))
+            cols.append(other.reshape(rows, ts * d))
+        clock = (self._elapsed / self.max_steps).astype(np.float32)
+        states = np.concatenate(
+            cols + [np.repeat(self._opponent_kind, self.controlled, axis=0),
+                    np.repeat(clock, self.controlled)[:, None]], axis=1)
+        return {"obs": flat, "states": states}
 
     def _away_obs_dict(self, obs):
         ts = self.controlled
@@ -329,6 +468,38 @@ class SoccerSelfPlay(IVecEnv):
         batch = self.num_matches * self.controlled
         return rew.reshape(batch).astype(np.float32), per_player_reward
 
+    def _potential(self, side):
+        """phi = -w * distance(ball, opponent goal) per player, (M, P).
+
+        Both keys are in the player's own egocentric frame, so the norm of
+        their difference is the true distance; its change per step matches
+        `stats_vel_ball_to_goal * dt` (checked on envpool 1.2.8).
+        """
+        dist = np.linalg.norm(
+            side["ball_ego_position"] - side["opponent_goal_mid"], axis=-1)
+        # same guard as the features: diverged physics must not reach the reward
+        dist = np.clip(np.nan_to_num(dist, nan=0.0, posinf=0.0), 0.0, 1e3)
+        return -self.ball_potential_w * dist
+
+    def _potential_reward(self, terminated, done):
+        """potential_gamma * phi(s') - phi(s) for every player, (M, P).
+
+        phi(s') is 0 when the match TERMINATED (a goal with
+        terminate_on_goal): there is no next state. At a time-out it keeps
+        its value, because the trainer bootstraps that row from V(s'). With
+        terminate_on_goal off a goal re-kicks off inside the episode and the
+        jump of the ball is paid like any other move: the scoring team gives
+        back what it earned on the way to the goal, so only the goal reward
+        remains. The autoreset step pays 0.
+        """
+        phi_next = self._potential(self._side_obs)
+        target = np.where(terminated[:, None], 0.0, phi_next)
+        shaping = self.potential_gamma * target - self._phi
+        shaping[self._fresh] = 0.0
+        self._phi = phi_next
+        self._fresh = done.copy()
+        return shaping
+
     # --- IVecEnv -------------------------------------------------------------
 
     def reset(self):
@@ -336,10 +507,17 @@ class SoccerSelfPlay(IVecEnv):
         # validate the block layout once: every env contributes exactly
         # `players` contiguous rows, in `info["env_id"]` order
         check_player_layout(info, self.num_matches, self.players)
-        (obs,) = self._sorted(obs, info)
+        order = match_order(info["env_id"], self.num_matches)
         self._goal_diff[:] = 0
-        self._last_obs_dict = obs
-        return self._flatten_obs(obs)
+        self._side_obs = self._side(obs, order)
+        self._spell_kickoff = self._is_kickoff(self._side_obs)
+        self._new_episode[:] = False
+        self._net_goals[:] = self._kickoff_spells[:] = self._kickoff_net[:] = 0
+        if self.ball_potential_w:
+            self._phi = self._potential(self._side_obs)
+            self._fresh[:] = False
+        self._elapsed[:] = 0
+        return self._with_state(self._flatten_obs(obs, order))
 
     def step(self, actions):
         # actions are written env-major: envpool reads them against
@@ -347,10 +525,14 @@ class SoccerSelfPlay(IVecEnv):
         acts = np.asarray(actions, dtype=np.float64).reshape(
             self.num_matches, self.controlled, self.act_dim)
         if self.controlled < self.players:
-            if self.league is not None and self._last_obs_dict is not None:
+            if self.league is not None and self._side_obs is not None:
                 away = self.league.actions(
-                    self._away_obs_dict(self._last_obs_dict),
-                    self._flat_away)
+                    self._away_obs_dict(self._side_obs), self._flat_away)
+                # matches that ended on the last step: this action answered
+                # their terminal observation, and envpool now resets them.
+                # Opponents with memory start the new episode without a past.
+                if self._new_episode.any():
+                    self.league.episode_ended(self._new_episode)
             else:
                 away = self._away_rng.uniform(
                     -1, 1,
@@ -359,14 +541,20 @@ class SoccerSelfPlay(IVecEnv):
             acts = np.concatenate([acts, away], axis=1)
         obs, reward, terminated, truncated, info = self.env.step(
             acts.reshape(self.rows, self.act_dim))
-        obs, reward, terminated, truncated = self._sorted(
-            obs, info, reward, terminated, truncated)
-        self._last_obs_dict = obs
+        order = match_order(info["env_id"], self.num_matches)
+        flat_obs = self._flatten_obs(obs, order)
+        self._side_obs = self._side(obs, order)
+        reward = _by_match(
+            reward.reshape(self.num_matches, self.players), order)
+        terminated = _by_match(terminated, order)
+        truncated = _by_match(truncated, order)
         self._anneal_step += 1
         done = terminated | truncated  # (M,)
 
-        flat_obs = self._flatten_obs(obs)
-        rew, per_player_reward = self._shaped_reward(obs, reward)
+        rew, per_player_reward = self._shaped_reward(self._side_obs, reward)
+        if self.ball_potential_w:
+            shaping = self._potential_reward(terminated, done)
+            rew += shaping[:, :self.controlled].reshape(-1).astype(np.float32)
 
         # Progress metric: in self-play the goal-diff averages ~0, so report
         # GOALS per episode — any side for "self", home-only for "random"
@@ -378,6 +566,34 @@ class SoccerSelfPlay(IVecEnv):
             self._goal_diff += np.maximum(per_player_reward[:, 0], 0)
         self._ret_goal_diff[:] = self._goal_diff
         self._goal_diff *= 1 - done
+        # `goal_diff` is signed in every mode: against opponents that all
+        # policies share it ranks them even when their shaped rewards differ
+        self._net_goals += per_player_reward[:, 0]
+        net_goals = self._net_goals.copy()
+        self._net_goals *= 1 - done
+        vs_snapshot = (self.league.snapshot_matches() if self.league is not None
+                       else np.zeros(self.num_matches, dtype=bool))
+        # goals that end a spell begun with a kick-off, counted apart: their
+        # mean result does not depend on how many spawns a game holds or on
+        # the share of kick-offs among them (`kickoff_prob`)
+        goal = per_player_reward[:, 0]
+        decided = (goal != 0) & self._spell_kickoff
+        self._kickoff_spells += decided
+        self._kickoff_net += goal * decided
+        kickoff_spells = self._kickoff_spells.copy()
+        kickoff_net = self._kickoff_net.copy()
+        self._kickoff_spells *= 1 - done
+        self._kickoff_net *= 1 - done
+        # a new spell starts where a goal left the game running (this
+        # observation already shows the respawn) and on the first observation
+        # of a new episode
+        opened = ((goal != 0) & ~done) | self._new_episode
+        if opened.any():
+            self._spell_kickoff[opened] = self._is_kickoff(
+                self._side_obs)[opened]
+        # the clock restarts with the first observation of a new episode
+        self._elapsed = np.where(self._new_episode, 0, self._elapsed + 1)
+        self._new_episode = done.copy()
 
         # rows are match-major, player-minor (row = match * controlled +
         # player), so repeating each match's done per player keeps the
@@ -388,23 +604,30 @@ class SoccerSelfPlay(IVecEnv):
         info_out = {
             "time_outs": np.repeat(truncated, self.controlled),
             "scores": np.repeat(self._ret_goal_diff, self.controlled),
+            "goal_diff": np.repeat(net_goals, self.controlled),
+            "vs_snapshot": np.repeat(vs_snapshot, self.controlled),
+            "kickoff_spells": np.repeat(kickoff_spells, self.controlled),
+            "kickoff_goal_diff": np.repeat(kickoff_net, self.controlled),
         }
         # envpool resets on the NEXT step: the obs returned with done=True is
         # the terminal obs; the following step() ignores its action and
         # returns the new episode's first obs with a zero reward. That row is
         # not a transition -- the trainer drops it via the next_step mask.
-        return flat_obs, rew, done_p, info_out
+        return self._with_state(flat_obs), rew, done_p, info_out
 
     def get_number_of_agents(self):
         return 1  # independent actors, not rl_games' multi-agent path
 
     def get_env_info(self):
-        return {
+        info = {
             "observation_space": self.observation_space,
             "action_space": self.action_space,
             "agents": 1,
             "autoreset_mode": "next_step",  # see step(): reset-step rows are masked
         }
+        if self.central_state:
+            info["state_space"] = self.state_space
+        return info
 
     def get_env_state(self):
         # resume state: the dense anneal and the opponent RNGs live in this
@@ -431,7 +654,77 @@ class SoccerSelfPlay(IVecEnv):
             self.league.rng.set_state(league_rng)
 
 
+def snapshot_goal_difference(infos, done_indices, num_agents, algo):
+    """PBT objective (`pbt.objective_fn`): the goal difference of each finished
+    game against a frozen snapshot of the population.
+
+    Members of a population that mutates the shaping weights earn rewards on
+    different scales, so reward cannot rank them. They do share the snapshot
+    pool, so the signed result against it can. Games against the scripted and
+    random teams do not count: returned as (values, the done indices that
+    count), the form rl_games.common.pbt.objectives.game_score uses.
+    """
+    values = np.asarray(infos["goal_diff"], dtype=np.float64)
+    return values, _snapshot_games(infos, done_indices, num_agents)
+
+
+def snapshot_kickoff_result(infos, done_indices, num_agents, algo):
+    """PBT objective (`pbt.objective_fn`): the mean result of a kick-off in
+    each finished game against a snapshot of the population, +1 for a goal
+    scored and -1 for one conceded: twice the share of kick-off goals, minus 1.
+
+    The goal difference of a game grows with the number of spawns it holds,
+    and random spawns are decided faster than kick-offs. Members that mix the
+    two in different proportions (`kickoff_prob`) would be ranked by their mix.
+    This rate counts only the spells that began with a kick-off, so it ranks
+    them on the same play. A game without a decided kick-off is NaN, which PBT
+    leaves out.
+    """
+    spells = np.asarray(infos["kickoff_spells"], dtype=np.float64)
+    net = np.asarray(infos["kickoff_goal_diff"], dtype=np.float64)
+    values = np.full(spells.shape, np.nan)
+    np.divide(net, spells, out=values, where=spells > 0)
+    return values, _snapshot_games(infos, done_indices, num_agents)
+
+
+def snapshot_balanced_result(infos, done_indices, num_agents, algo):
+    """PBT objective (`pbt.objective_fn`): the mean result of a kick-off and
+    the mean result of a random spawn (+1 a goal scored, -1 one conceded) in
+    each finished game against a snapshot of the population, averaged.
+
+    Both halves are rates, so neither a member's own share of kick-offs
+    (`kickoff_prob`) nor the faster pace of random spawns moves the value, and
+    play from both kinds of start counts the same. A game that decided only
+    one kind is NaN, which PBT leaves out. Needs `opponent: league`, where
+    `scores` counts the home goals.
+    """
+    goals_for = np.asarray(infos["scores"], dtype=np.float64)
+    net = np.asarray(infos["goal_diff"], dtype=np.float64)
+    kick_spells = np.asarray(infos["kickoff_spells"], dtype=np.float64)
+    kick_net = np.asarray(infos["kickoff_goal_diff"], dtype=np.float64)
+    spells = 2 * goals_for - net  # goals for plus goals against
+    random_spells = spells - kick_spells
+    both = (kick_spells > 0) & (random_spells > 0)
+    values = np.full(net.shape, np.nan)
+    values[both] = 0.5 * (kick_net[both] / kick_spells[both]
+                          + (net - kick_net)[both] / random_spells[both])
+    return values, _snapshot_games(infos, done_indices, num_agents)
+
+
+def _snapshot_games(infos, done_indices, num_agents):
+    """The done indices of the finished games played against a snapshot."""
+    snapshot = np.asarray(infos["vs_snapshot"], dtype=bool)
+    done = (done_indices.cpu().numpy() if hasattr(done_indices, "cpu")
+            else np.asarray(done_indices)).reshape(-1)
+    return done[snapshot[done // max(1, int(num_agents))]]
+
+
 def _scatter(array, dest):
     out = np.empty_like(array)
     out[dest] = array
     return out
+
+
+def _by_match(array, order):
+    """Move the per-match blocks of `array` (leading axis) to env-major order."""
+    return array if order is None else _scatter(array, order)

@@ -93,6 +93,15 @@ class TeamController:
             return np.zeros((m, t, act_dim))
         raise ValueError(self.kind)
 
+    def episode_ended(self, done):
+        """`done`: (M,) bool, the matches whose episode has ended. A checkpoint
+        with memory forgets their past; call it after `act` has answered the
+        terminal observation. Other controllers have nothing to forget."""
+        done = np.asarray(done, dtype=bool)
+        state = None if self.net is None else self.net._states.get(None)
+        if state is not None and done.any():
+            self.net.reset(np.repeat(done, state[0].shape[1] // len(done)))
+
 
 def team_obs_dict(obs, num_matches, players, team):
     """Slice the per-key obs to one team (0=home first half, 1=away)."""

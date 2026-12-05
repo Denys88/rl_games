@@ -33,9 +33,11 @@ YAML = os.path.join(REPO, "rl_games/configs/dm_control/boxhead_soccer_2v2_selfpl
 PLAYERS = 4
 TEAM = PLAYERS // 2
 ACT = 3
-# 3-D positions (the scripted opponents read x, y); every other key is 1-D
+# 3-D positions (the scripted opponents read x, y; the ball potential reads
+# the distance to the opponent goal); every other key is 1-D
 _DIMS = {k: 1 for k in obs_keys(PLAYERS)}
-_DIMS["ball_ego_position"] = _DIMS["team_goal_mid"] = 3
+for _k in ("ball_ego_position", "team_goal_mid", "opponent_goal_mid"):
+    _DIMS[_k] = 3
 _STATS = ("stats_vel_ball_to_goal", "stats_closest_vel_to_ball")
 
 
@@ -50,13 +52,26 @@ class FakeNativeSoccer:
     Episodes truncate at max_episode_steps; `goal_at` = {match: episode_step}
     scores a goal there for `scoring_team` (0 = home): reward +1 for that
     team's players, -1 for the other's, terminated=True (terminate_on_goal).
+    A tuple of steps scores at each of them; with terminate_on_goal=False the
+    game goes on after a goal, as in the continuing game.
 
     `rotate` shifts the order the match blocks are returned in by one place
     per step, reproducing envpool's thread-completion ordering.
+
+    `per_match` = {key: one value or vector per match} overrides that key for
+    every player of the match, to tell the matches apart in keys the adapter
+    reads raw (shaping inputs, scripted-opponent inputs). A callable is given
+    the per-match episode step and returns those values, for a key that
+    changes during the episode.
+
+    `per_player` = {key: callable} overrides that key with a value per player:
+    the callable is given the per-match episode step and returns (matches,
+    players, d). The team-play rewards read positions that differ by player.
     """
 
     def __init__(self, num_envs, seed=0, max_episode_steps=600, team_size=2,
-                 goal_at=None, rotate=True, scoring_team=0, **kwargs):
+                 goal_at=None, rotate=True, scoring_team=0, per_match=None,
+                 per_player=None, **kwargs):
         self.num_envs = num_envs
         self.players = 2 * team_size
         self.team_size = team_size
@@ -64,6 +79,8 @@ class FakeNativeSoccer:
         self.goal_at = goal_at or {}
         self.scoring_team = scoring_team  # 0 = home scores, 1 = away scores
         self.rotate = rotate
+        self.per_match = per_match or {}
+        self.per_player = per_player or {}
         self.kwargs = kwargs
         box = gymnasium.spaces.Box
         # native spaces are ONE player's: (stack, d), no players axis
@@ -101,6 +118,15 @@ class FakeNativeSoccer:
         closest = np.zeros((m, p))
         closest[:, 0] = closest[:, self.team_size] = 1.0
         obs["stats_closest_vel_to_ball"] = closest.reshape(m * p, 1)
+        for k, values in self.per_match.items():
+            if callable(values):
+                values = values(self.t)
+            v = np.asarray(values, dtype=float).reshape(m, 1, -1)
+            obs[k] = np.broadcast_to(v, (m, p, v.shape[-1])).reshape(
+                obs[k].shape).copy()
+        for k, values in self.per_player.items():
+            obs[k] = np.asarray(values(self.t), dtype=float).reshape(
+                obs[k].shape)
         return obs
 
     def _info(self, env_order):
@@ -135,11 +161,12 @@ class FakeNativeSoccer:
                 self.t[e] = 0
                 continue
             self.t[e] += 1
-            if self.goal_at.get(e) == self.t[e]:
+            goals = self.goal_at.get(e, ())
+            if self.t[e] in (goals if isinstance(goals, tuple) else (goals,)):
                 sign = 1.0 if self.scoring_team == 0 else -1.0
                 reward[e, :self.team_size] = sign
                 reward[e, self.team_size:] = -sign
-                term[e] = True
+                term[e] = self.kwargs.get("terminate_on_goal", True)
             trunc[e] = self.t[e] >= self.max_steps
             self.pending_reset[e] = term[e] or trunc[e]
         if self.rotate:
@@ -223,6 +250,34 @@ def test_actions_are_written_env_major_not_in_batch_order(fake_envpool):
             env.env.last_actions.reshape(8, ACT), a)
 
 
+def test_shaping_inputs_stay_with_their_match_across_rotating_batches(
+        fake_envpool):
+    # the ball stands still in match 0 and moves toward the opponent goal at
+    # 2 and 4 m/s in matches 1 and 2
+    env = make_env(num_actors=12, opponent="self", rotate=True,
+                   per_match={"stats_vel_ball_to_goal": [0.0, 2.0, 4.0]})
+    env.reset()
+    for _ in range(5):
+        _, rew, _, _ = env.step(np.zeros((12, ACT)))
+        # chase 0.25 * 1 - time 0.05, plus ball 0.5 * (0, 2, 4)
+        np.testing.assert_allclose(
+            rew, [0.2] * 4 + [1.2] * 4 + [2.2] * 4, rtol=1e-6)
+
+
+def test_scripted_opponents_read_their_own_match_across_rotating_batches(
+        fake_envpool):
+    # the ball is to the left of every player in matches 0 and 2 and to the
+    # right in match 1, so the away chasers steer -1, +1, -1 every step
+    env = make_env(num_actors=6, opponent="league", league_types=["chaser"],
+                   rotate=True, per_match={
+                       "ball_ego_position": [[1, 1, 0], [1, -1, 0], [1, 1, 0]]})
+    env.reset()
+    for _ in range(5):
+        env.step(np.zeros((6, ACT)))
+        steer = env.env.last_actions[:, TEAM:, 1]
+        assert steer.tolist() == [[-1, -1], [1, 1], [-1, -1]]
+
+
 # --- autoreset contract ----------------------------------------------------
 
 def test_declares_next_step_autoreset_on_the_single_agent_path(fake_envpool):
@@ -259,6 +314,21 @@ def test_done_rows_align_with_player_rows(fake_envpool):
     assert info["scores"][2:4].tolist() == [0, 0]
 
 
+def test_time_outs_stay_with_their_match_across_rotating_batches(fake_envpool):
+    # match 1 ends on a goal at step 2 of every episode. At step 5 it scores
+    # again while matches 0 and 2 hit the 5-step cap: all three are done, and
+    # only the capped ones are time-outs (the rows the trainer bootstraps)
+    env = make_env(num_actors=6, opponent="random", goal_at={1: 2},
+                   max_episode_steps=5, rotate=True)
+    env.reset()
+    a = np.zeros((6, ACT))
+    for _ in range(4):
+        env.step(a)
+    _, _, done, info = env.step(a)
+    assert done.all()
+    assert info["time_outs"].tolist() == [True, True, False, False, True, True]
+
+
 def test_away_goal_is_a_negative_home_reward_not_a_score(fake_envpool):
     # the away team scoring gives the home rows -1; goal_w_concede is 0 by
     # default, so it must not subtract from the shaped reward, and it must
@@ -272,6 +342,288 @@ def test_away_goal_is_a_negative_home_reward_not_a_score(fake_envpool):
     assert info["scores"].tolist() == [0, 0]  # conceding is not a home goal
 
 
+def test_goal_diff_counts_goals_for_and_against(fake_envpool):
+    # `scores` reports home goals only; `goal_diff` is the signed result of
+    # the episode, the yardstick for ranking policies on equal opponents
+    won = make_env(num_actors=2, opponent="random", goal_at={0: 1},
+                   scoring_team=0, max_episode_steps=10)
+    won.reset()
+    _, _, _, info = won.step(np.zeros((2, ACT)))
+    assert info["goal_diff"].tolist() == [1, 1]
+    assert not info["vs_snapshot"].any()  # a random opponent is no snapshot
+    lost = make_env(num_actors=2, opponent="random", goal_at={0: 1},
+                    scoring_team=1, max_episode_steps=10)
+    lost.reset()
+    _, _, done, info = lost.step(np.zeros((2, ACT)))
+    assert done.all() and info["goal_diff"].tolist() == [-1, -1]
+    _, _, _, info = lost.step(np.zeros((2, ACT)))  # the reset step
+    assert info["goal_diff"].tolist() == [0, 0]  # a new episode starts level
+
+
+def test_vs_snapshot_marks_only_matches_against_a_loaded_snapshot(
+        fake_envpool, tmp_path):
+    # 2 matches: match 0 plays the idle team, match 1 the newest snapshot
+    env = make_env(num_actors=4, opponent="league",
+                   league_types=["zero", "league_latest"],
+                   league_ckpt_dir=str(tmp_path), league_refresh=1)
+    env.reset()
+    _, _, _, info = env.step(np.zeros((4, ACT)))
+    # no snapshot yet: league_latest plays the weak-random warmup
+    assert info["vs_snapshot"].tolist() == [False] * 4
+    write_ckpt(str(tmp_path / "snap.pth"), scale=0.1, mtime=1000,
+               obs_dim=env.obs_dim)
+    _, _, _, info = env.step(np.zeros((4, ACT)))
+    assert info["vs_snapshot"].tolist() == [False, False, True, True]
+
+
+def test_snapshot_goal_difference_counts_only_finished_snapshot_games():
+    # the PBT objective: every member plays the same snapshots, so the goal
+    # difference against them ranks members whose shaped rewards differ
+    from rl_games.envs.dmc_soccer_selfplay import snapshot_goal_difference
+    infos = {"goal_diff": np.array([2., 2., -1., -1., 3., 3.]),
+             "vs_snapshot": np.array([False, False, True, True, True, True])}
+    done = torch.tensor([[0], [1], [2], [3]])  # matches 0 and 1 finished
+    values, counted = snapshot_goal_difference(infos, done, 1, None)
+    assert np.asarray(values).tolist() == [2, 2, -1, -1, 3, 3]
+    assert np.asarray(counted).tolist() == [2, 3]
+
+
+# goal mids as a player sees them: at a kick-off it faces the centre spot, the
+# point halfway between the goals; after a random spawn the spot lies aside
+OPPONENT_GOAL = [30.0, 0.0, 0.0]
+OWN_GOAL_KICKOFF, OWN_GOAL_RANDOM = [-10.0, 0.0, 0.0], [-10.0, 5.0, 0.0]
+
+
+def test_kickoff_spells_count_only_goals_after_a_kick_off(fake_envpool):
+    # both matches score at step 2. Match 0 started from a kick-off, match 1
+    # from a random spawn: only match 0's goal is a kick-off result
+    env = make_env(num_actors=4, opponent="random", goal_at={0: 2, 1: 2},
+                   max_episode_steps=10,
+                   per_match={"opponent_goal_mid": [OPPONENT_GOAL] * 2,
+                              "team_goal_mid": [OWN_GOAL_KICKOFF,
+                                                OWN_GOAL_RANDOM]})
+    env.reset()
+    a = np.zeros((4, ACT))
+    env.step(a)
+    _, _, done, info = env.step(a)
+    assert done.all()
+    assert info["kickoff_spells"].tolist() == [1, 1, 0, 0]
+    assert info["kickoff_goal_diff"].tolist() == [1, 1, 0, 0]
+    assert info["goal_diff"].tolist() == [1, 1, 1, 1]
+    # the next episode counts from zero, and its first spawn is read again
+    for _ in range(3):  # the reset step, then steps 1 and 2
+        _, _, done, info = env.step(a)
+    assert done.all()
+    assert info["kickoff_spells"].tolist() == [1, 1, 0, 0]
+
+
+@pytest.mark.parametrize("scoring_team, sign", [(0, 1), (1, -1)])
+def test_kickoff_spells_follow_each_respawn_of_a_continuing_game(
+        fake_envpool, scoring_team, sign):
+    # one match, goals at steps 2, 4 and 6 of a game that goes on after a
+    # goal. The observation of a goal step shows the respawn: a kick-off at
+    # the first spawn and after the second goal, a random spawn after the
+    # first. So the first and third goals end kick-off spells and the second
+    # ends a random-spawn spell.
+    def own_goal(t):
+        return np.where(np.isin(t, [0, 4])[:, None],
+                        OWN_GOAL_KICKOFF, OWN_GOAL_RANDOM)
+
+    env = make_env(num_actors=2, opponent="random", goal_at={0: (2, 4, 6)},
+                   scoring_team=scoring_team, terminate_on_goal=False,
+                   max_episode_steps=7,
+                   per_match={"opponent_goal_mid": [OPPONENT_GOAL],
+                              "team_goal_mid": own_goal})
+    env.reset()
+    a = np.zeros((2, ACT))
+    for _ in range(7):
+        _, _, done, info = env.step(a)
+    assert done.all()
+    assert info["goal_diff"].tolist() == [3 * sign] * 2
+    assert info["kickoff_spells"].tolist() == [2, 2]
+    assert info["kickoff_goal_diff"].tolist() == [2 * sign] * 2
+
+
+def test_snapshot_kickoff_result_is_the_mean_kick_off_outcome():
+    # +1 a goal for, -1 a goal against, averaged over the kick-offs a game
+    # decided: it does not grow with the number of spawns in a game, so
+    # members that mix kick-offs and random spawns differently stay comparable
+    from rl_games.envs.dmc_soccer_selfplay import snapshot_kickoff_result
+    infos = {
+        "kickoff_goal_diff": np.array([2., 2., -1., -1., 0., 0., 1., 1.]),
+        "kickoff_spells": np.array([4., 4., 1., 1., 0., 0., 2., 2.]),
+        "vs_snapshot": np.array([False, False, True, True, True, True,
+                                 True, True]),
+    }
+    done = torch.tensor([[0], [1], [2], [3], [4], [5]])
+    values, counted = snapshot_kickoff_result(infos, done, 1, None)
+    values = np.asarray(values)
+    np.testing.assert_allclose(values[[0, 2, 6]], [0.5, -1.0, 0.5])
+    assert np.isnan(values[4])  # no kick-off decided: PBT leaves the game out
+    assert np.asarray(counted).tolist() == [2, 3, 4, 5]
+
+
+def test_snapshot_balanced_result_averages_both_kinds_of_start():
+    # half the mean result of the kick-offs a game decided, half that of its
+    # random spawns: neither a member's share of kick-offs nor the faster
+    # pace of random spawns moves it
+    from rl_games.envs.dmc_soccer_selfplay import snapshot_balanced_result
+    infos = {
+        # goals for, and for minus against, per game
+        "scores": np.array([3., 3., 1., 1., 2., 2., 0., 0.]),
+        "goal_diff": np.array([2., 2., 1., 1., 2., 2., 0., 0.]),
+        # of those, the spells that began with a kick-off
+        "kickoff_spells": np.array([2., 2., 1., 1., 0., 0., 0., 0.]),
+        "kickoff_goal_diff": np.array([0., 0., 1., 1., 0., 0., 0., 0.]),
+        "vs_snapshot": np.array([True] * 6 + [False] * 2),
+    }
+    done = torch.tensor([[0], [1], [2], [3], [4], [5], [6], [7]])
+    values, counted = snapshot_balanced_result(infos, done, 1, None)
+    values = np.asarray(values)
+    # game 0: 4 goals, 3 for and 1 against. Kick-offs: 2 decided, one each
+    # way = 0. Random spawns: 2 decided, both for = +1. Average 0.5
+    np.testing.assert_allclose(values[:2], 0.5)
+    # game 1 decided no random spawn, game 2 no kick-off: left out by PBT
+    assert np.isnan(values[2:6]).all()
+    assert np.asarray(counted).tolist() == [0, 1, 2, 3, 4, 5]
+
+
+# --- the critic's own input (central_state) -----------------------------------
+
+def test_central_state_adds_the_teammates_view_the_opponent_and_the_clock(
+        fake_envpool):
+    # the policy sees one player's observation. With central_state the env
+    # also returns a wider input for a central value network: that player's
+    # observation, its teammate's, which kind of opponent the match is
+    # against, and how far the episode has run
+    from rl_games.envs.dmc_soccer_opponents import OpponentLeague
+    env = make_env(num_actors=4, opponent="league",
+                   league_types=["zero", "chaser"], central_state=True,
+                   max_episode_steps=10)
+    width = env.obs_dim
+    kinds = len(OpponentLeague.DEFAULT_TYPES)
+    assert env.get_env_info()["state_space"].shape == (2 * width + kinds + 1,)
+    out = env.reset()
+    assert set(out) == {"obs", "states"}
+    obs, states = out["obs"], out["states"]
+    assert obs.shape == (4, width) and states.shape == (4, 2 * width + kinds + 1)
+    # rows 0 and 1 are the two players of match 0, rows 2 and 3 of match 1
+    np.testing.assert_array_equal(states[:, :width], obs)
+    np.testing.assert_array_equal(states[[0, 1, 2, 3], width:2 * width],
+                                  obs[[1, 0, 3, 2]])
+    kind = states[:, 2 * width:2 * width + kinds]
+    zero = OpponentLeague.DEFAULT_TYPES.index("zero")
+    chaser = OpponentLeague.DEFAULT_TYPES.index("chaser")
+    assert kind.sum(axis=1).tolist() == [1, 1, 1, 1]
+    assert kind[:, zero].tolist() == [1, 1, 0, 0]
+    assert kind[:, chaser].tolist() == [0, 0, 1, 1]
+    assert states[:, -1].tolist() == [0, 0, 0, 0]  # the clock at a reset
+    a = np.zeros((4, ACT))
+    for t in range(1, 4):
+        out, _, _, _ = env.step(a)
+        np.testing.assert_allclose(out["states"][:, -1], t / 10)
+        np.testing.assert_array_equal(out["states"][:, :width], out["obs"])
+
+
+def test_central_state_clock_restarts_with_the_episode(fake_envpool):
+    # match 0 scores at step 2 and is reset by the following step: its clock
+    # starts over with the new episode's first observation
+    env = make_env(num_actors=4, opponent="random", goal_at={0: 2},
+                   central_state=True, max_episode_steps=10)
+    env.reset()
+    a = np.zeros((4, ACT))
+    clocks = [env.step(a)[0]["states"][:, -1].tolist() for _ in range(4)]
+    np.testing.assert_allclose(clocks, [[0.1, 0.1, 0.1, 0.1],
+                                        [0.2, 0.2, 0.2, 0.2],
+                                        [0.0, 0.0, 0.3, 0.3],
+                                        [0.1, 0.1, 0.4, 0.4]])
+    # a random opponent is one of the kinds, a self-play match is none
+    from rl_games.envs.dmc_soccer_opponents import OpponentLeague
+    kinds = len(OpponentLeague.DEFAULT_TYPES)
+    kind = env.reset()["states"][:, -1 - kinds:-1]
+    assert kind[:, OpponentLeague.DEFAULT_TYPES.index("random")].all()
+    both = make_env(num_actors=4, opponent="self", central_state=True)
+    assert not both.reset()["states"][:, -1 - kinds:-1].any()
+
+
+def test_central_state_full_adds_what_both_opponents_see(fake_envpool):
+    # "full": the critic's input holds all four players' observations, the
+    # row's own first, then its teammate's, then the two opponents', so it
+    # knows what every actor on the pitch sees
+    from rl_games.envs.dmc_soccer_opponents import OpponentLeague
+    env = make_env(num_actors=4, opponent="league",
+                   league_types=["zero", "chaser"], central_state="full",
+                   max_episode_steps=10)
+    width = env.obs_dim
+    kinds = len(OpponentLeague.DEFAULT_TYPES)
+    assert env.get_env_info()["state_space"].shape == (4 * width + kinds + 1,)
+    out = env.reset()
+    obs, states = out["obs"], out["states"]
+    assert states.shape == (4, 4 * width + kinds + 1)
+    np.testing.assert_array_equal(states[:, :width], obs)
+    np.testing.assert_array_equal(states[:, width:2 * width], obs[[1, 0, 3, 2]])
+    away = env._flat_away  # (matches, 2 away players, width)
+    assert not np.array_equal(away[0, 0], obs[0])  # another player's view
+    np.testing.assert_array_equal(
+        states[:, 2 * width:4 * width],
+        np.repeat(away.reshape(2, 2 * width), 2, axis=0))
+    kind = states[:, 4 * width:4 * width + kinds]
+    assert kind[:, OpponentLeague.DEFAULT_TYPES.index("zero")].tolist() == [1, 1, 0, 0]
+    assert states[:, -1].tolist() == [0, 0, 0, 0]
+    out, _, _, _ = env.step(np.zeros((4, ACT)))
+    np.testing.assert_array_equal(
+        out["states"][:, 2 * width:4 * width],
+        np.repeat(env._flat_away.reshape(2, 2 * width), 2, axis=0))
+    np.testing.assert_allclose(out["states"][:, -1], 0.1)
+    # in self-play all four players are rows: each gets the other team's two
+    both = make_env(num_actors=8, opponent="self", central_state="full")
+    o = both.reset()
+    s, ob = o["states"], o["obs"]  # rows 0..3: match 0's home 0, home 1, away 0, away 1
+    np.testing.assert_array_equal(s[0, 2 * width:4 * width], np.concatenate([ob[2], ob[3]]))
+    np.testing.assert_array_equal(s[1, 2 * width:4 * width], np.concatenate([ob[2], ob[3]]))
+    np.testing.assert_array_equal(s[2, 2 * width:4 * width], np.concatenate([ob[0], ob[1]]))
+    np.testing.assert_array_equal(s[6, 2 * width:4 * width], np.concatenate([ob[4], ob[5]]))
+
+
+def test_central_state_kind_adds_only_the_opponent_kind_and_the_clock(fake_envpool):
+    # "kind": the smallest wider input, the row's own observation plus what the
+    # policy cannot see: which kind of opponent the match is against, and the clock
+    from rl_games.envs.dmc_soccer_opponents import OpponentLeague
+    env = make_env(num_actors=4, opponent="league",
+                   league_types=["zero", "chaser"], central_state="kind",
+                   max_episode_steps=10)
+    width = env.obs_dim
+    kinds = len(OpponentLeague.DEFAULT_TYPES)
+    assert env.get_env_info()["state_space"].shape == (width + kinds + 1,)
+    out = env.reset()
+    obs, states = out["obs"], out["states"]
+    assert states.shape == (4, width + kinds + 1)
+    np.testing.assert_array_equal(states[:, :width], obs)
+    kind = states[:, width:width + kinds]
+    assert kind[:, OpponentLeague.DEFAULT_TYPES.index("zero")].tolist() == [1, 1, 0, 0]
+    assert kind[:, OpponentLeague.DEFAULT_TYPES.index("chaser")].tolist() == [0, 0, 1, 1]
+    out, _, _, _ = env.step(np.zeros((4, ACT)))
+    np.testing.assert_array_equal(out["states"][:, :width], out["obs"])
+    np.testing.assert_allclose(out["states"][:, -1], 0.1)
+
+
+def test_central_state_true_is_the_team_state_and_unknown_values_fail(fake_envpool):
+    from rl_games.envs.dmc_soccer_opponents import OpponentLeague
+    kinds = len(OpponentLeague.DEFAULT_TYPES)
+    for value in (True, "team"):
+        env = make_env(num_actors=4, opponent="random", central_state=value)
+        assert env.reset()["states"].shape == (4, 2 * env.obs_dim + kinds + 1)
+    with pytest.raises(AssertionError, match="central_state"):
+        make_env(num_actors=4, opponent="random", central_state="everything")
+
+
+def test_without_central_state_the_observation_is_a_plain_array(fake_envpool):
+    env = make_env(num_actors=4, opponent="random")
+    assert isinstance(env.reset(), np.ndarray)
+    assert isinstance(env.step(np.zeros((4, ACT)))[0], np.ndarray)
+    assert "state_space" not in env.get_env_info()
+
+
 def test_missing_native_keys_point_at_the_envpool_requirement(fake_envpool):
     # a build without the native per-player soccer keys must say so
     real = fake_envpool.make_gymnasium
@@ -283,6 +635,12 @@ def test_missing_native_keys_point_at_the_envpool_requirement(fake_envpool):
     fake_envpool.make_gymnasium = crippled
     with pytest.raises(AssertionError, match=r"envpool >= 1\.2\.7"):
         make_env(num_actors=8, opponent="self")
+
+
+def test_unknown_opponent_setting_is_rejected(fake_envpool):
+    # "leauge" used to build a random-away env with no league and no message
+    with pytest.raises(AssertionError, match="leauge"):
+        make_env(num_actors=4, opponent="leauge")
 
 
 def test_default_env_id_is_the_native_one(fake_envpool):
@@ -347,12 +705,85 @@ def test_config_player_uses_the_vecenv_registry():
     assert cfg["player"]["use_vecenv"] is True
 
 
+def test_shipped_config_plays_on_the_device_it_trains_on():
+    # the trainer reads `device`, the player `device_name` (default cuda): a
+    # CPU config without it fails --play on a CPU-only torch build
+    with open(YAML) as f:
+        cfg = yaml.safe_load(f)["params"]["config"]
+    assert cfg.get("device_name", "cuda") == cfg["device"]
+
+
 def test_shipped_config_names_the_native_env(fake_envpool):
     with open(YAML) as f:
         env_cfg = yaml.safe_load(f)["params"]["config"]["env_config"]
     assert env_cfg["env_name"] == NATIVE_ENV_ID
     assert env_cfg["team_size"] == 2
     assert "players_per_match" not in env_cfg  # the fork's key is gone
+
+
+# --- ball potential ----------------------------------------------------------
+
+def potential_env(speeds, **kwargs):
+    """The opponent goal is 30 m straight ahead of every player and the ball
+    starts 10 m ahead, rolling `speeds[match]` m per step toward the goal: the
+    ball-to-goal distance is 20 - speed * episode_step. Only the potential
+    term pays: w = 2 per metre, gamma = 0.9, every other shaping weight 0."""
+    speeds = np.asarray(speeds, dtype=float)
+
+    def ball(t):
+        return np.stack([10.0 + speeds * t, 0.0 * t, 0.0 * t], axis=1)
+
+    return make_env(
+        num_actors=4 * len(speeds), opponent="self",
+        per_match={"ball_ego_position": ball,
+                   "opponent_goal_mid": [[30.0, 0.0, 0.0]] * len(speeds)},
+        ball_potential_w=2.0, potential_gamma=0.9,
+        vel_ball_w=0.0, vel_player_w=0.0, time_w=0.0, **kwargs)
+
+
+def test_ball_potential_pays_the_discounted_change_in_distance(fake_envpool):
+    # phi = -2 * distance. Match 0: 20 -> 19 -> 18 m; match 1 stands at 20 m.
+    env = potential_env([1.0, 0.0])
+    env.reset()
+    a = np.zeros((8, ACT))
+    _, rew, _, _ = env.step(a)
+    # 0.9 * (-38) + 40 = 5.8 for match 0; 0.9 * (-40) + 40 = 4 for match 1
+    np.testing.assert_allclose(rew, [5.8] * 4 + [4.0] * 4, rtol=1e-6)
+    _, rew, _, _ = env.step(a)
+    # 0.9 * (-36) + 38 = 5.6
+    np.testing.assert_allclose(rew, [5.6] * 4 + [4.0] * 4, rtol=1e-6)
+
+
+def test_ball_potential_is_zero_past_a_goal_that_ends_the_episode(fake_envpool):
+    env = potential_env([1.0], goal_at={0: 3})
+    env.reset()
+    a = np.zeros((4, ACT))
+    env.step(a)
+    env.step(a)
+    _, rew, done, _ = env.step(a)  # the goal, from 18 m: phi(s') = 0
+    assert done.all()
+    # home scores: 150 + (0.9 * 0 + 36); away: the same 36, no concede penalty
+    np.testing.assert_allclose(rew, [186.0, 186.0, 36.0, 36.0], rtol=1e-6)
+    # autoreset step: a new kick-off at 20 m, not a move from 17 m (which
+    # would pay 0.9 * (-40) + 34 = -2)
+    _, rew, _, _ = env.step(a)
+    np.testing.assert_array_equal(rew, 0.0)
+    _, rew, _, _ = env.step(a)  # first step of the new episode: 20 -> 19 m
+    np.testing.assert_allclose(rew, 5.8, rtol=1e-6)
+
+
+def test_ball_potential_keeps_the_real_distance_at_a_time_out(fake_envpool):
+    # the trainer bootstraps a time-out from V(s'), so phi(s') must stay
+    env = potential_env([1.0], max_episode_steps=3)
+    env.reset()
+    a = np.zeros((4, ACT))
+    env.step(a)
+    env.step(a)
+    _, rew, done, info = env.step(a)  # 18 -> 17 m, and the cap
+    assert done.all() and info["time_outs"].all()
+    np.testing.assert_allclose(rew, 0.9 * -34.0 + 36.0, rtol=1e-6)  # 5.4
+    _, rew, _, _ = env.step(a)  # autoreset step
+    np.testing.assert_array_equal(rew, 0.0)
 
 
 # --- resume state ------------------------------------------------------------
@@ -418,14 +849,14 @@ def test_set_env_state_tolerates_older_checkpoints(fake_envpool, state):
 OBS_DIM = 2
 
 
-def write_ckpt(path, scale, mtime):
+def write_ckpt(path, scale, mtime, obs_dim=OBS_DIM):
     """Minimal rl_games actor checkpoint FrozenPolicy accepts: one hidden
     Linear of 3 units, all weights = scale, pinned to a distinct mtime (same-
     second rewrites are indistinguishable on coarse filesystems)."""
     model = {
-        "running_mean_std.running_mean": torch.zeros(OBS_DIM),
-        "running_mean_std.running_var": torch.ones(OBS_DIM),
-        "a2c_network.actor_mlp.0.weight": torch.full((3, OBS_DIM), scale),
+        "running_mean_std.running_mean": torch.zeros(obs_dim),
+        "running_mean_std.running_var": torch.ones(obs_dim),
+        "a2c_network.actor_mlp.0.weight": torch.full((3, obs_dim), scale),
         "a2c_network.actor_mlp.0.bias": torch.zeros(3),
         "a2c_network.mu.weight": torch.full((3, 3), scale),
         "a2c_network.mu.bias": torch.zeros(3),
@@ -488,6 +919,7 @@ def test_league_load_failure_warns_once_per_path_and_error(tmp_path, capsys):
     bad = str(tmp_path / "bad.pth")
     write_garbage(bad, mtime=1000)
     league = OpponentLeague(1, types=["league_latest"], ckpt_dir=str(tmp_path))
+    capsys.readouterr()  # the dir-already-holds-checkpoints warning
     league._refresh_league()
     league._refresh_league()
     out = capsys.readouterr().out
@@ -530,6 +962,298 @@ def test_league_warns_once_when_ckpt_dir_missing(tmp_path, capsys):
     OpponentLeague(1, types=["league_latest"],
                    ckpt_dir=str(tmp_path))._refresh_league()
     assert capsys.readouterr().out == ""
+
+
+def test_league_warns_at_construction_when_ckpt_dir_holds_checkpoints(
+        tmp_path, capsys):
+    # a fixed league_ckpt_dir carries the previous run's snapshots into a
+    # fresh run, which then plays them from its first step
+    write_ckpt(str(tmp_path / "older.pth"), scale=0.1, mtime=1000)
+    write_ckpt(str(tmp_path / "newest.pth"), scale=0.1, mtime=1010)
+    OpponentLeague(1, types=["league_latest"], ckpt_dir=str(tmp_path))
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 1
+    assert "2 checkpoint" in out and "newest.pth" in out
+    # no league type plays them: nothing to warn about
+    OpponentLeague(1, types=["chaser"], ckpt_dir=str(tmp_path))
+    assert capsys.readouterr().out == ""
+
+
+def test_league_rejects_a_checkpoint_of_another_obs_width(tmp_path, capsys):
+    # a dir shared with a team_size: 1 run holds 70-wide snapshots under a
+    # 113-wide 2v2 run; a newer one must not replace a usable opponent
+    write_ckpt(str(tmp_path / "ours.pth"), scale=0.1, mtime=1000)
+    league = OpponentLeague(1, types=["league_latest"], ckpt_dir=str(tmp_path),
+                            refresh_every=1, obs_dim=OBS_DIM)
+    a_ours = away_actions(league)
+    capsys.readouterr()
+    write_ckpt(str(tmp_path / "wider.pth"), scale=0.2, mtime=1010,
+               obs_dim=OBS_DIM + 1)
+    a_after = away_actions(league)
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 1 and "wider.pth" in out
+    assert league._latest.path.endswith("ours.pth")
+    np.testing.assert_array_equal(a_after, a_ours)
+
+
+def test_stale_checkpoint_of_another_obs_width_does_not_stop_training(
+        fake_envpool, tmp_path):
+    # league_ckpt_dir left over from a run with another team_size: its
+    # snapshot cannot read this env's observations
+    write_ckpt(str(tmp_path / "stale.pth"), scale=0.1, mtime=1000)
+    env = make_env(num_actors=2, opponent="league",
+                   league_types=["league_latest"],
+                   league_ckpt_dir=str(tmp_path))
+    assert env.obs_dim != OBS_DIM
+    env.reset()
+    env.step(np.zeros((2, ACT)))  # FrozenPolicy.act raised a shape error here
+    assert env.league._latest is None
+    # no usable snapshot: the weak-random warmup plays the away team
+    away = env.env.last_actions[:, TEAM:]
+    assert 0 < np.abs(away).max() <= 0.3
+
+
+def test_frozen_policy_plays_the_players_deterministic_action(
+        fake_envpool, tmp_path):
+    """FrozenPolicy re-implements the actor by hand (normalizer, ELU MLP, mean
+    action): on a checkpoint the trainer wrote it must return the action the
+    rl_games player returns for the shipped config."""
+    from rl_games.envs.dmc_soccer_opponents import FrozenPolicy
+    from rl_games.torch_runner import Runner
+
+    with open(YAML) as f:
+        cfg = yaml.safe_load(f)
+    c = cfg["params"]["config"]
+    c.update(num_actors=8, horizon_length=8, minibatch_size=64,
+             train_dir=str(tmp_path))
+    c["env_config"]["opponent"] = "self"  # no league needed here
+    del c["env_config"]["league_ckpt_dir"]
+    runner = Runner()
+    runner.load(cfg)
+    agent = runner.algo_factory.create(
+        runner.algo_name, base_name="run", params=runner.params)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        # a fresh model has an identity normalizer and small means: move them
+        # so the normalizer, its +/-5 clamp and the action clamp all matter
+        rms = agent.model.running_mean_std
+        rms.running_mean.copy_(torch.randn_like(rms.running_mean))
+        rms.running_var.copy_(torch.rand_like(rms.running_var) + 0.5)
+        agent.model.a2c_network.mu.weight.mul_(20.0)
+    agent.save(str(tmp_path / "snapshot"))
+    ckpt = str(tmp_path / "snapshot.pth")
+
+    player = runner.create_player()
+    player.restore(ckpt)
+    player.has_batch_dimension = True
+    obs = 3.0 * torch.randn(256, rms.running_mean.shape[0])
+    expected = player.get_action(obs, is_deterministic=True).cpu().numpy()
+    got = FrozenPolicy(ckpt).act(obs.numpy())
+
+    saturated = np.abs(expected) == 1.0
+    assert saturated.any() and not saturated.all()  # both clamp branches
+    np.testing.assert_allclose(got, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("rnn", [
+    dict(name="lstm", units=32, layers=1),
+    dict(name="lstm", units=32, layers=2, layer_norm=True,
+         concat_input=True, concat_output=True),
+    dict(name="lstm", units=32, layers=1, before_mlp=True),
+], ids=["after_mlp", "two_layers_norm_concat", "before_mlp"])
+def test_frozen_policy_plays_an_lstm_players_actions_step_by_step(
+        fake_envpool, tmp_path, rnn):
+    """A snapshot of a policy with memory (network.rnn) must play what the
+    rl_games player plays at every step of a sequence: its hidden state
+    carries from step to step, one per row."""
+    from rl_games.envs.dmc_soccer_opponents import FrozenPolicy
+    from rl_games.torch_runner import Runner
+
+    with open(YAML) as f:
+        cfg = yaml.safe_load(f)
+    cfg["params"]["network"]["rnn"] = rnn
+    c = cfg["params"]["config"]
+    c.update(num_actors=8, horizon_length=8, minibatch_size=64, seq_length=8,
+             train_dir=str(tmp_path))
+    c["env_config"]["opponent"] = "self"
+    del c["env_config"]["league_ckpt_dir"]
+    runner = Runner()
+    runner.load(cfg)
+    agent = runner.algo_factory.create(
+        runner.algo_name, base_name="run", params=runner.params)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        rms = agent.model.running_mean_std
+        rms.running_mean.copy_(torch.randn_like(rms.running_mean))
+        rms.running_var.copy_(torch.rand_like(rms.running_var) + 0.5)
+        agent.model.a2c_network.mu.weight.mul_(20.0)
+    agent.save(str(tmp_path / "snapshot"))
+    ckpt = str(tmp_path / "snapshot.pth")
+
+    rows = 6
+    player = runner.create_player()
+    player.restore(ckpt)
+    player.has_batch_dimension = True
+    player.batch_size = rows
+    player.init_rnn()
+    frozen = FrozenPolicy(ckpt)
+    width = rms.running_mean.shape[0]
+    for step in range(5):
+        obs = 3.0 * torch.randn(rows, width)
+        expected = player.get_action(obs, is_deterministic=True).cpu().numpy()
+        np.testing.assert_allclose(frozen.act(obs.numpy()), expected,
+                                   atol=1e-5, err_msg=f"step {step}")
+    # the memory is in use: the same observation, another answer than at the
+    # start of an episode
+    obs = (3.0 * torch.randn(rows, width)).numpy()
+    fresh = FrozenPolicy(ckpt).act(obs)
+    # rows 0 and 1 start a new episode, the others play on
+    frozen.reset(np.array([True, True, False, False, False, False]))
+    played = frozen.act(obs)
+    np.testing.assert_allclose(played[:2], fresh[:2], atol=1e-6)
+    assert np.abs(played[2:] - fresh[2:]).max() > 1e-3
+
+
+def write_lstm_ckpt(path, mtime, obs_dim=OBS_DIM, hidden=4):
+    """A minimal rl_games actor checkpoint with memory: one hidden Linear of 3
+    units, then an LSTM of `hidden` units, then the mean head."""
+    gen = torch.Generator().manual_seed(1)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen)
+
+    model = {
+        "running_mean_std.running_mean": torch.zeros(obs_dim),
+        "running_mean_std.running_var": torch.ones(obs_dim),
+        "a2c_network.actor_mlp.0.weight": rand(3, obs_dim),
+        "a2c_network.actor_mlp.0.bias": torch.zeros(3),
+        "a2c_network.rnn.rnn.weight_ih_l0": rand(4 * hidden, 3),
+        "a2c_network.rnn.rnn.weight_hh_l0": rand(4 * hidden, hidden),
+        "a2c_network.rnn.rnn.bias_ih_l0": torch.zeros(4 * hidden),
+        "a2c_network.rnn.rnn.bias_hh_l0": torch.zeros(4 * hidden),
+        "a2c_network.mu.weight": rand(3, hidden),
+        "a2c_network.mu.bias": torch.zeros(3),
+    }
+    torch.save({"model": model}, path)
+    os.utime(path, (mtime, mtime))
+
+
+def test_league_snapshots_with_memory_keep_one_past_per_match(tmp_path):
+    # two matches play the newest snapshot, two play an older one; with a
+    # single snapshot in the pool both groups use the same policy object, and
+    # their pasts must not mix
+    write_lstm_ckpt(str(tmp_path / "snap.pth"), mtime=1000)
+    league = OpponentLeague(4, types=["league_latest", "league_old"],
+                            ckpt_dir=str(tmp_path), refresh_every=1,
+                            obs_dim=OBS_DIM)
+    gen = np.random.RandomState(0)
+
+    def step(flat):
+        obs = {"ball_ego_position": np.ones((4, TEAM, 3)),
+               "team_goal_mid": np.ones((4, TEAM, 3))}
+        return league.actions(obs, flat.astype(np.float32))
+
+    history = [gen.randn(4, TEAM, OBS_DIM) for _ in range(3)]
+    for flat in history:
+        step(flat)
+    probe = gen.randn(4, TEAM, OBS_DIM)
+    with_past = step(probe)
+    # a league that saw only the probe: what a match without a past plays
+    fresh_league = OpponentLeague(4, types=["league_latest", "league_old"],
+                                  ckpt_dir=str(tmp_path), refresh_every=1,
+                                  obs_dim=OBS_DIM)
+    league, kept = fresh_league, league
+    no_past = step(probe)
+    league = kept
+    assert np.abs(with_past - no_past).min(axis=(1, 2)).max() > 1e-4
+    # matches 0 (newest) and 1 (older) have the same history only if their
+    # observations were the same: here they differ, so do their actions
+    same = [gen.randn(1, TEAM, OBS_DIM).repeat(4, axis=0) for _ in range(3)]
+    league = OpponentLeague(4, types=["league_latest", "league_old"],
+                            ckpt_dir=str(tmp_path), refresh_every=1,
+                            obs_dim=OBS_DIM)
+    for flat in same:
+        out = step(flat)
+    # identical histories in all four matches: identical actions, whichever
+    # group a match is in
+    np.testing.assert_allclose(out, out[:1].repeat(4, axis=0), atol=1e-6)
+
+
+def test_team_controller_forgets_finished_matches(tmp_path):
+    # the evaluation tools' controller: a checkpoint with memory must start
+    # each new episode without a past
+    path = str(tmp_path / "snap.pth")
+    write_lstm_ckpt(path, mtime=1000)
+    gen = np.random.RandomState(0)
+    team = tools.TeamController("checkpoint", path)
+    for _ in range(3):
+        team.act(gen.randn(2, TEAM, OBS_DIM), None)
+    team.episode_ended(np.array([True, False]))
+    probe = gen.randn(2, TEAM, OBS_DIM)
+    played = team.act(probe, None)
+    fresh = tools.TeamController("checkpoint", path).act(probe, None)
+    np.testing.assert_allclose(played[0], fresh[0], atol=1e-6)
+    assert np.abs(played[1] - fresh[1]).max() > 1e-4
+    # a scripted team has nothing to forget
+    tools.TeamController("chaser").episode_ended(np.array([True, False]))
+
+
+def test_env_ends_the_opponents_episode_after_the_terminal_observation(
+        fake_envpool, tmp_path):
+    # match 1 ends at step 2. envpool resets it on the NEXT step, whose action
+    # still answers the terminal observation. The opponents' memory of that
+    # match must be cleared after that action and before the new episode's
+    # first observation is acted on.
+    env = make_env(num_actors=4, opponent="league",
+                   league_types=["league_latest"],
+                   league_ckpt_dir=str(tmp_path), goal_at={1: 2},
+                   max_episode_steps=10)
+    write_ckpt(str(tmp_path / "snap.pth"), scale=0.1, mtime=1000,
+               obs_dim=env.obs_dim)
+    calls = []
+    acted = env.league.actions
+
+    def actions(*args):
+        calls.append("act")
+        return acted(*args)
+
+    env.league.actions = actions
+    env.league.episode_ended = lambda done: calls.append(done.tolist())
+    env.reset()
+    a = np.zeros((4, ACT))
+    env.step(a)
+    _, _, done, _ = env.step(a)  # match 1 scores: done
+    assert done.tolist() == [False, False, True, True]
+    assert calls == ["act", "act"]  # nothing ended before this step
+    env.step(a)  # the reset step: act on the terminal observation, then forget
+    assert calls == ["act", "act", "act", [False, True]]
+    env.step(a)
+    assert calls[4:] == ["act"]  # and only once
+
+
+def test_league_forgets_the_past_of_a_finished_match(tmp_path):
+    write_lstm_ckpt(str(tmp_path / "snap.pth"), mtime=1000)
+
+    def make():
+        return OpponentLeague(2, types=["league_latest"],
+                              ckpt_dir=str(tmp_path), refresh_every=1,
+                              obs_dim=OBS_DIM)
+
+    def step(league, flat):
+        obs = {"ball_ego_position": np.ones((2, TEAM, 3)),
+               "team_goal_mid": np.ones((2, TEAM, 3))}
+        return league.actions(obs, flat.astype(np.float32))
+
+    gen = np.random.RandomState(0)
+    league = make()
+    for _ in range(3):
+        step(league, gen.randn(2, TEAM, OBS_DIM))
+    league.episode_ended(np.array([True, False]))  # match 0 starts over
+    probe = gen.randn(2, TEAM, OBS_DIM)
+    played = step(league, probe)
+    fresh = step(make(), probe)
+    np.testing.assert_allclose(played[0], fresh[0], atol=1e-6)
+    assert np.abs(played[1] - fresh[1]).max() > 1e-4
 
 
 @pytest.mark.parametrize("every, calls, expected", [
@@ -582,6 +1306,17 @@ def _has_native_soccer():
 real_envpool = pytest.mark.skipif(
     not _has_native_soccer(),
     reason=f"envpool with native {NATIVE_ENV_ID} is not installed")
+
+
+def feature_columns(env, key):
+    """Columns of observation key `key` in the adapter's flat features."""
+    start = 0
+    for k in obs_keys(env.players):
+        width = int(np.prod(env.env.observation_space[k].shape))
+        if k == key:
+            return slice(start, start + width)
+        start += width
+    raise KeyError(key)
 
 
 @real_envpool
@@ -646,15 +1381,16 @@ def test_real_home_and_away_actions_are_routed_by_row(team_size):
     try:
         env.reset()
         n = 4 * team_size
+        cols = feature_columns(env, "prev_action")
         for t in range(4):
             a = np.full((n, 3), 0.25 * (t + 1))
-            env.step(a)
-            prev = env._last_obs_dict["prev_action"].reshape(
-                env.num_matches, players, 3)
-            np.testing.assert_allclose(
-                prev[:, :env.controlled].reshape(n, 3), a, atol=1e-6)
+            obs, _, _, _ = env.step(a)
+            # home rows: the returned features carry the action just sent
+            np.testing.assert_allclose(obs[:, cols], a, atol=1e-6)
             # the "zero" league type plays all-zero actions for the away team
-            np.testing.assert_allclose(prev[:, env.controlled:], 0.0, atol=1e-6)
+            away = env._flat_away[..., cols]
+            assert away.shape == (env.num_matches, players - env.controlled, 3)
+            np.testing.assert_allclose(away, 0.0, atol=1e-6)
     finally:
         del env
 
@@ -678,11 +1414,10 @@ def test_real_env_state_round_trip_reproduces_the_away_team():
         src.step(a)
         dst.step(a)
         # the away team is drawn from the restored RNG: identical actions
-        shape = (src.num_matches, src.players, 3)
+        cols = feature_columns(src, "prev_action")
+        assert np.abs(src._flat_away[..., cols]).max() > 0
         np.testing.assert_allclose(
-            src._last_obs_dict["prev_action"].reshape(shape)[:, src.controlled:],
-            dst._last_obs_dict["prev_action"].reshape(shape)[:, dst.controlled:],
-            atol=1e-6)
+            src._flat_away[..., cols], dst._flat_away[..., cols], atol=1e-6)
         assert dst.get_env_state()["anneal_step"] == 7
     finally:
         del src, dst

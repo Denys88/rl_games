@@ -17,8 +17,12 @@ params:
           name: default
         sigma_init:
           name: const_initializer
-          val: -0.7  # sigma ~0.5; entropy bonus is off, start exploration sane
+          val: -1.204  # learned sigma starts at 0.3
         fixed_sigma: True
+        # noise floor: the action std is min_sigma + the learned sigma, so it
+        # starts at 0.5 and cannot fall below 0.2. Without the floor the
+        # learned sigma shrinks and takes the adaptive learning rate with it
+        min_sigma: 0.2
     mlp:
       units: [512, 256, 128]
       activation: elu
@@ -36,6 +40,7 @@ params:
     normalize_advantage: True
     value_bootstrap: True
     device: cpu
+    device_name: cpu  # the player (--play) reads this key, not `device`
 
     # 256 matches x 2 home players = 512 actors sharing one policy;
     # away teams are played by the opponent league (8 types per rollout)
@@ -44,8 +49,14 @@ params:
       # native envpool (>= 1.2.7) dm_control soccer; no fork needed
       env_name: DmcSoccerBoxhead-v1
       team_size: 2                 # 2v2: 4 players per match
-      terminate_on_goal: True      # a goal ends the match (sparse credit)
-      max_episode_steps: 600
+      # continuing game: after a goal the players and the ball respawn and
+      # the episode goes on to the cap (45 s at the 0.025 s control step).
+      # Level in play with ending the episode at a goal, and faster to train
+      terminate_on_goal: False
+      max_episode_steps: 1800
+      # a 60% pitch trains a stronger team per frame (see the doc). It needs
+      # an envpool with the option, which 1.2.8 does not have yet:
+      # pitch_scale: 0.6
       # opponent league for robustness: scripted + random + frozen past
       # checkpoints (lagged self-play), one type per match
       opponent: league
@@ -59,12 +70,10 @@ params:
       vel_player_w: 0.25
       time_w: 0.05
       team_chase: true
-      # anneal dense terms 1.0 -> 0.15 over 1M vectorized step() calls, NOT
-      # agent frames (1M steps = epoch 15625 at horizon 64), so the goal
-      # reward dominates once chase/dribble are bootstrapped; the counter is
-      # saved with the env state and survives a resume
-      dense_anneal_steps: 1000000
-      dense_floor: 0.15
+      # the dense terms keep their full weight for the whole run: annealing
+      # them (dense_anneal_steps > 0, down to dense_floor) made long runs
+      # decline
+      dense_anneal_steps: 0
       seed: 7
 
     horizon_length: 64
@@ -81,6 +90,7 @@ params:
     learning_rate: 3e-4
     lr_schedule: adaptive
     kl_threshold: 0.008
+    max_lr: 1.0e-3
     gamma: 0.995
     tau: 0.95
     grad_norm: 1.0

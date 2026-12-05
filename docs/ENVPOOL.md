@@ -12,6 +12,8 @@ Requires envpool >= 1.2.7 on Python 3.12+ (1.2.6+ ship cp312+ wheels only); Pyth
 
 macOS: Apple Silicon wheels are published (`macosx_11_0_arm64` since envpool 1.0.0). envpool 1.2.6+ need macOS 13+ (`macosx_13_0_arm64`, Python 3.12+); 1.2.5 needs macOS 11+ (Python 3.11–3.14). On macOS 11/12 with Python 3.12+ install `envpool==1.2.5` instead of the extra, which requires >= 1.2.7 there. No Intel (x86_64) macOS wheels at any envpool version — torch >= 2.7 ships none either.
 
+Headless Linux: `import envpool` fails with `libEGL.so.1: cannot open shared object file` until `libegl1` is installed (`apt-get install -y libegl1`). Seen on Ubuntu 24.04 with envpool 1.2.7 and 1.2.8.
+
 ## Quick start
 
 ```bash
