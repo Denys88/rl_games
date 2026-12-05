@@ -1,0 +1,107 @@
+params:
+  seed: 7
+  algo:
+    name: a2c_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: False
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: default
+        sigma_init:
+          name: const_initializer
+          val: -1.204  # learned sigma starts at 0.3
+        fixed_sigma: True
+        # noise floor: the action std is min_sigma + the learned sigma, so it
+        # starts at 0.5 and cannot fall below 0.2. Without the floor the
+        # learned sigma shrinks and takes the adaptive learning rate with it
+        min_sigma: 0.2
+    mlp:
+      units: [512, 256, 128]
+      activation: elu
+      initializer:
+        name: default
+
+  config:
+    name: boxhead_soccer_2v2_selfplay
+    full_experiment_name: boxhead_soccer_2v2_selfplay
+    env_name: dmc_soccer_selfplay
+    reward_shaper:
+      scale_value: 0.1
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    device: cpu
+    device_name: cpu  # the player (--play) reads this key, not `device`
+
+    # 256 matches x 2 home players = 512 actors sharing one policy;
+    # away teams are played by the opponent league (8 types per rollout)
+    num_actors: 512
+    env_config:
+      # native envpool (>= 1.2.7) dm_control soccer; no fork needed
+      env_name: DmcSoccerBoxhead-v1
+      team_size: 2                 # 2v2: 4 players per match
+      # continuing game: after a goal the players and the ball respawn and
+      # the episode goes on to the cap (45 s at the 0.025 s control step).
+      # Level in play with ending the episode at a goal, and faster to train
+      terminate_on_goal: False
+      max_episode_steps: 1800
+      # a 60% pitch trains a stronger team per frame (see the doc). It needs
+      # an envpool with the option, which 1.2.8 does not have yet:
+      # pitch_scale: 0.6
+      # opponent league for robustness: scripted + random + frozen past
+      # checkpoints (lagged self-play), one type per match
+      opponent: league
+      league_ckpt_dir: runs/boxhead_soccer_2v2_selfplay/nn
+      league_refresh: 500
+      # reward shaping (see docs/DMC_SOCCER_SELFPLAY.md for the failure
+      # modes each choice prevents)
+      goal_w_score: 150.0
+      goal_w_concede: 0.0
+      vel_ball_w: 0.5
+      vel_player_w: 0.25
+      time_w: 0.05
+      team_chase: true
+      # the dense terms keep their full weight for the whole run: annealing
+      # them (dense_anneal_steps > 0, down to dense_floor) made long runs
+      # decline
+      dense_anneal_steps: 0
+      seed: 7
+
+    horizon_length: 64
+    minibatch_size: 8192
+    mini_epochs: 4
+    ppo: True
+    e_clip: 0.2
+    clip_value: True
+    critic_coef: 2.0
+    # entropy bonus OFF: with mastered dense rewards its gradient dominates
+    # and inflates sigma without bound -> the policy decays into noise.
+    # League opponents + dense shaping already explore.
+    entropy_coef: 0.0
+    learning_rate: 3e-4
+    lr_schedule: adaptive
+    kl_threshold: 0.008
+    max_lr: 1.0e-3
+    gamma: 0.995
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: True
+    bounds_loss_coef: 0.001
+    max_epochs: 20000
+    save_best_after: 200
+    save_frequency: 200
+    score_to_win: 1000000
+
+    player:
+      # --play must build the env through the vecenv registry: the
+      # dmc_soccer_selfplay entry has no single-env creator
+      use_vecenv: True
