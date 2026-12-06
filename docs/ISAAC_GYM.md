@@ -122,15 +122,38 @@ _runner.player_factory.register_builder(
 
 ## Models and Networks
 
-The terminology and implementation of models and networks in RL Games version `1.6.1` can be confusing for new users. Below is a high-level overview of their functionality and relationships:
+The terminology and implementation of models and networks in RL Games can be confusing for new users. Below is a high-level figure and overview of their functionality and relationships:
 
-- **Network Builder:** Network builder classes, such as `A2CBuilder` and `SACBuilder`, are subclasses of `NetworkBuilder` and can be found in `algos_torch.network_builder`. The core component of a network builder is the nested `Network` class (the "inner network" class), which is typically derived from `torch.nn.Module`. This class receives a dictionary of tensors, such as observations and other necessary inputs, and outputs a tuple of tensors from which actions can be generated. The `forward` function of the `Network` class handles this transformation.
+```text
+YAML params
+  ├── params['network'] ──► model_builder.NetworkBuilder.load(params['network'])
+  │                            └─► network_factory.create(name) ──► NetworkBuilder subclass
+  │                                (e.g. A2CBuilder, SACBuilder)     (calls .load(params['network']))
+  │                                                                        │
+  └── params['model']   ──► model_builder.ModelBuilder.load(params) ◄──────┘
+                               └─► model_factory.create(name, network=...)
+                                      │
+                                      ▼
+Agent / Player:
+  load_networks(params) ──► self.config['network'] = builder.load(params)
+  self.network  = self.config['network']  (BaseModel subclass, e.g. ModelA2CContinuousLogStd)
+                    │  holds self.network_builder (NetworkBuilder subclass)
+                    │
+                    ▼  self.network.build(build_config)
+  self.model    = BaseModelNetwork (nn.Module, e.g. ModelA2CContinuousLogStd.Network)
+                    ├── RunningMeanStd / RunningMeanStdObs (obs and value standardization)
+                    ├── Action distribution, log_prob, entropy, and KL methods
+                    └── self.a2c_network / self.sac_network  (via network_builder.build(...))
+                          └── NetworkBuilder.BaseNetwork (nn.Module, e.g. A2CBuilder.Network)
+```
 
-- **Model:** Model classes, like `ModelA2C` and `ModelSACContinuous`, inherit from `BaseModel` in `algos_torch.models`. They are similar to network builders, as each contains a nested `Network` class (the "model network" class) and a `build` function to construct an instance of this network.
+- **Network Builder (`rl_games.algos_torch.network_builder.NetworkBuilder`):** Network builder classes, such as `A2CBuilder` and `SACBuilder`, are subclasses of `NetworkBuilder` in `algos_torch.network_builder`. Each defines a nested `Network` class (subclassing `NetworkBuilder.BaseNetwork`, which inherits from `torch.nn.Module`) and a `build` method. This inner network receives a dictionary of tensors (such as observations and optional RNN states) and outputs raw network tensors (for example logits or `mu`, `sigma`, and `value`) from its `forward` method.
 
-- **Model & Network in Algorithm:** In a default agent or player algorithm, `self.model` refers to an instance of the model network class, while `self.network` refers to an instance of the model class.
+- **Model (`rl_games.algos_torch.models.BaseModel`):** Model classes, like `ModelA2C`, `ModelA2CContinuousLogStd`, and `ModelSACContinuous`, inherit from `BaseModel` in `algos_torch.models`. Each wraps a `NetworkBuilder` instance as `self.network_builder`, defines a nested `Network` class (inheriting from `BaseModelNetwork`), and implements `build(config)` to construct `self.Network` around the inner network returned by `self.network_builder.build(...)`. The `BaseModelNetwork` wrapper adds input/value `RunningMeanStd` standardization, action distribution sampling, log-probabilities, entropy, and KL divergence, storing the inner network as `self.a2c_network` or `self.sac_network`.
 
-- **Model Builder:** The `ModelBuilder` class, located in `algos_torch.model_builder`, is responsible for loading and managing models. It provides a `load` function, which creates a model instance based on the specified name.
+- **Model & Network in Algorithm:** In an agent or player, `load_networks(params)` stores `self.config['network'] = builder.load(params)`, initialization assigns `self.network = self.config['network']` (the `BaseModel` instance), and the subclass `__init__` calls `self.model = self.network.build(...)` (the `BaseModelNetwork` `nn.Module` instance).
+
+- **Model Builder (`rl_games.algos_torch.model_builder.ModelBuilder`):** Located in `algos_torch.model_builder`, `ModelBuilder` owns `model_factory` and a `model_builder.NetworkBuilder` wrapper owning `network_factory`. Its `load(params)` method resolves `params['network']` first via `network_factory`, then passes that builder instance to `model_factory.create(model_name, network=...)`.
 
 Customizing models requires implementing a custom network builder and model class. These custom classes should be registered in the `Runner` class within `train.py`. A good reference example is the AMP implementation, as shown below.
 
