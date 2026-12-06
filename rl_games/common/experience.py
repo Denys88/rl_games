@@ -329,6 +329,26 @@ class NStepFolder:
         self.pending.popleft()
         return out
 
+    @staticmethod
+    def _copy_step(step, device):
+        copied = {}
+        for key, value in step.items():
+            if isinstance(value, dict):
+                value = NStepFolder._copy_step(value, device)
+            elif isinstance(value, torch.Tensor):
+                value = value.detach().to(device=device, copy=True)
+            copied[key] = value
+        return copied
+
+    def state_dict(self):
+        return {'n_step': self.n_step, 'gamma': self.gamma,
+                'pending': [self._copy_step(step, 'cpu') for step in self.pending]}
+
+    def load_state_dict(self, state, device):
+        self.pending.clear()
+        if state is not None:
+            self.pending.extend(self._copy_step(step, device) for step in state['pending'])
+
     def _fold(self):
         last = self.pending[-1]
         ret, term, trunc = last['reward'], last['terminated'], last['truncated']
@@ -526,10 +546,16 @@ class VectorizedReplayBuffer:
         }
         if self.discounts is not None:
             state['discounts'] = self.discounts.cpu()
+        if self.folder is not None:
+            state['n_step_folder'] = self.folder.state_dict()
         return state
 
     def load_state_dict(self, state):
         """Restore the replay buffer state from a checkpoint."""
+        folder_state = state.get('n_step_folder')
+        if folder_state is not None and folder_state['pending']:
+            if (folder_state['n_step'], folder_state['gamma']) != (self.n_step, self.gamma):
+                raise ValueError('pending replay steps require matching n_step and gamma')
         self.obses.copy_(state['obses'].to(self.device))
         self.next_obses.copy_(state['next_obses'].to(self.device))
         self.actions.copy_(state['actions'].to(self.device))
@@ -546,6 +572,8 @@ class VectorizedReplayBuffer:
                 self.discounts.fill_(self.gamma)
         self.idx = state['idx']
         self.full = state['full']
+        if self.folder is not None:
+            self.folder.load_state_dict(folder_state, self.device)
 
 
 class MemoryEfficientReplayBuffer:
