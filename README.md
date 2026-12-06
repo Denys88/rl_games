@@ -12,7 +12,7 @@ Trains directly on <a href="https://github.com/isaac-sim/IsaacLab">Isaac Lab</a>
 <a href="https://discord.gg/hnYRq7DsQh"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-> **2.0.0 (unreleased):** gymnasium only, Python >= 3.11, EnvPool restored (1.2.6 on Python 3.12+, 1.2.5 on 3.11). See [docs/GYMNASIUM_COMPATIBILITY.md](docs/GYMNASIUM_COMPATIBILITY.md) for the API changes.
+> **2.0.0 (unreleased):** gymnasium only, Python >= 3.11, EnvPool restored (1.2.6 on Python 3.12+, 1.2.5 on 3.11). See [docs/GYMNASIUM_COMPATIBILITY.md](docs/GYMNASIUM_COMPATIBILITY.md) for the API changes and the [release notes](#release-notes) for everything that changed since 1.6.5.
 
 ## Trained with rl_games
 
@@ -271,9 +271,19 @@ python runner.py --train --file rl_games/configs/atari/ppo_breakout_torch.yaml -
 
 ## Population Based Training
 
-rl_games includes the [DexPBT](https://arxiv.org/abs/2305.12127)-lineage PBT observers
-(previously maintained downstream in IsaacGymEnvs and Isaac Lab), usable with any backend
-via `rl_games.common.pbt` — see [docs/PBT.md](docs/PBT.md).
+rl_games includes the [DexPBT](https://arxiv.org/abs/2305.12127)-lineage PBT observer
+(originally from IsaacGymEnvs; Isaac Lab's `isaaclab_rl` maintains its own port) in
+`rl_games.common.pbt`, for the PPO agents (`a2c_continuous`, `a2c_discrete`).
+[examples/pbt/](examples/pbt/) is a runnable CartPole population and the template for a train
+script; a population of 4 runs on CPU in under a minute:
+
+```bash
+bash examples/pbt/run_population.sh --members 4
+```
+
+See [docs/PBT.md](docs/PBT.md) for writing a train script, the replacement rules, restarts (in
+place, through a supervisor or in the running process), multi-GPU members, dead and finished
+members, and the config reference.
 
 ## Multi GPU
 
@@ -428,6 +438,48 @@ Additional environment supported properties and functions
 
 
 ## Release Notes
+
+2.0.0
+
+* Requirements and packaging:
+  * Gymnasium only: `gym`, the cule and diambra integrations and `OldGymWrapper` are removed (#335, #376). `GymnasiumVecEnv` runs Gymnasium vector envs and custom env creators, including dict observations, seeds, terminal observations and time limits (#386, #408, #409, #416). With `next_step` autoreset, the reset-only step is left out of PPO batches, the SAC replay and the player's statistics (#356, #362, #424).
+  * Python 3.11 to 3.14, torch 2.7 or newer, numpy 1.26 or 2.x.
+  * Poetry and `setup.py` are replaced by `pyproject.toml` with uv, and `uv.lock` is committed (#343, #355).
+  * EnvPool 1.2.6 on Python 3.12 and newer, 1.2.5 on Python 3.11 (#351, #375).
+* Changed defaults and behaviour. Check these before comparing runs with 1.6.x:
+  * `torch_compile` is off by default; it was on in 1.6.5 (#372).
+  * Adaptive LR schedule: the default ceiling `max_lr` is 1e-3 instead of 1e-2. `min_lr` and `max_lr` are config keys (#360, #372).
+  * The KL that drives the adaptive schedule is exact; the old formula's 1e-5 terms biased it at small sigma (#381).
+  * `normalize_input`: the observation normalizer starts from a prior worth one PPO epoch of samples. `normalize_input_init_count: 1` gives the old start (#371).
+  * `normalize_value`: the stored value predictions are normalized with the same running statistics as the returns, which shifts the `clip_value` window (#381).
+  * Multi-GPU PPO averages gradients with `DistributedDataParallel` (`multi_gpu_grad_sync: 'flat_allreduce'` keeps the old path) and synchronizes the running normalization statistics across ranks (`multi_gpu_sync_stats`, on by default) (#363, #369).
+  * A state-dependent sigma head (`fixed_sigma: false`) with `sigma_init: const_initializer` starts from a uniform std: the initial value goes to the bias, not to the weights (#360).
+  * `seed: 0` seeds the run; it was treated as no seed (#367).
+  * Restoring a PPO checkpoint (`--checkpoint`, a PBT restart): the adaptive learning rate continues from the checkpoint, and `weight_decay` comes from the config. 1.6.5 started the adaptive learning rate over from the config's `learning_rate` and kept the checkpoint's `weight_decay`. A changed `learning_rate` or `entropy_coef` scales the checkpoint's scheduled value, and rank 0 prints the values a changed config gave the learner; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md#hyperparameters-when-a-checkpoint-is-restored) (#367, #382).
+  * Atari through EnvPool with `has_lives: True`: `scores/mean` counts a game the time limit ends as a game of its own. Before, its points were added to the next game's score. Configs with `has_lives: False` are not affected; see [docs/ENVPOOL.md](docs/ENVPOOL.md) (#382).
+  * `RayVecEnv` with `concat_infos=False` returns one merged info dict, so `value_bootstrap` applies to Ray envs (#356).
+  * SAC: the observation normalizer updates once per env frame, `log_prob` includes the action-scale Jacobian, and `utd_ratio` sets the updates per env frame (`num_updates_per_step` is still read). SAC curves differ from 1.6.5 (#356).
+  * The `continuous_a2c` model and the `rnd_curiosity` network are removed; neither could be built (#377).
+* New:
+  * Population Based Training in the core library, `rl_games.common.pbt`: the DexPBT and threshold replacement rules, restarts in place, through a supervisor or in the running process, and members on several GPUs. `examples/pbt` is a runnable CartPole population; see [docs/PBT.md](docs/PBT.md) (#359, #382).
+  * MJLab support, with configs and results for Unitree Go1 and G1, WujiHand and MicroDuck, and live viewer play with runtime commands; see [docs/MJLAB.md](docs/MJLAB.md) (#347, #360, #372, #381).
+  * Apple Silicon: training on MPS with `device: mps` (#351).
+  * Triton kernel for GAE, used when Triton is installed; `RLG_NO_TRITON=1` turns it off (#346, #358).
+  * SAC: multi-GPU data-parallel training (`multi_gpu: True`), FlashSAC options, CUDA-graph updates (`update_cuda_graph`) and the replay buffer in checkpoints (`save_replay_buffer`) (#340, #395, #396). MuJoCo results are in [docs/SAC_BENCHMARKS.md](docs/SAC_BENCHMARKS.md).
+  * PPO options: `mixed_precision: fp16` and `bf16`, `sigma_parametrization` (`exp`, `softplus`, `linear`), `min_sigma`, `max_sigma`, `logstd_bounds`, `kl_reference`, `kl_schedule_source` and `lr_multiplier`; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md) (#360, #362, #381, #383, #422).
+  * `stop_fn`: a custom stop callback for training (#350).
+  * `capability_manifest`: a config block stored in checkpoints and restored on load (#366).
+  * `DiscretizeActions` wrapper: a Box action space as a tuple of Discrete spaces (#361).
+  * MyoSuite configs on EnvPool, and `max_steps` for the player (#370).
+  * A PPO checkpoint without a central value network restores into an agent that has one (#450).
+* Fixes:
+  * PPO: `normalize_rms_advantage` trains again (#365); action masks for multi-discrete heads of different sizes (#361); normalization of dict observations (#364); frame-based LR schedules anneal, and the ranks of a multi-GPU run keep the same learning rate (#355); a resume no longer overwrites the best checkpoint (#355); NaN from advantage normalization of a single transition and from the smoothed clip (#406, #407).
+  * Recurrent training: `seq_len` is read as a fallback for `seq_length` (#367); minibatches that would split sequences are rejected (#394); the multi-agent central value keeps dones with their env and its state through bootstrap queries (#391, #405).
+  * SAC: checkpoints save what restore reads (#355); replay buffer fixes for batches larger than the capacity, NumPy 2 and prioritized sampling (#384, #392, #393, #397); the player runs without autograd (#421).
+  * Player: action masks of vector envs (#410), the `env_config` seed reaches the envs (#426), discrete action shapes (#420), balanced reward statistics (#412), evaluation checkpoints and evaluation without `dir_to_monitor` (#411, #432).
+  * `RayVecEnv` with a single worker batches dict observations (#385).
+  * Networks: recurrent Impala policies (#419, #423), `IdentityRNN` (#417), noisy dense layers (#400), spatial softargmax on rectangular maps (#401), `CoordConv2d` memory (#414), MLP widths with `norm_only_first_layer` (#413), two-hot targets (#404), signed transforms (#403), the bias correction of moving statistics (#402), `RunningMeanStd` on empty batches (#399).
+  * Experiment sweeps visit every group (#398).
 
 1.6.5
 
