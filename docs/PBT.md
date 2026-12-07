@@ -178,6 +178,15 @@ with, so the train script passes that same dict to `runner.load` afterwards (Isa
 and `examples/pbt` do). Env keys and `extra_params` keep their values, with a notice. The first
 workspace yaml records the values.
 
+**Starting from a trained checkpoint.** A member often trains on a fraction of the batch the
+checkpoint was trained with, because the envs are split among the members. Under
+`lr_schedule: adaptive` the schedule holds the KL of an epoch's updates near `kl_threshold`,
+whatever the batch. A quarter of the envs at the same `horizon_length` is a quarter of the frames
+per epoch, so at the same threshold the policy moves about four times as far per frame, and a
+trained policy can lose its level. Start with `kl_threshold` scaled by the per-member batch over
+the checkpoint's batch, and check that its `mutation_bounds` contain the scaled value: PBT does not
+search outside the bounds.
+
 ## Replacement rules
 
 ### dexpbt
@@ -205,6 +214,13 @@ an objective of 11 + success and success gaps of a few hundredths, the default 0
 of about 0.55, and every replacement becomes a self-mutation. `replace_threshold_absolute: 0.02`
 decides there as on success alone, and no constant offset changes a decision. When `replace_rule`
 is unset, rank 0's notice of the resolved rule shows the margin in use.
+
+Size the margin from the objective's noise. A member's `decisions.jsonl` has its objective at
+every iteration: how far it moves between consecutive iterations without a replacement, beyond its
+trend, is the noise of one reading. With a margin below that, members are replaced on noise, also
+one that leads on average. Set `replace_threshold_absolute` above the noise, or average more
+episodes (`objective_window` above the env count) until the noise is below the differences worth
+selecting on.
 
 The checkpoint summary's `Status` column shows how the deciding member sees each member:
 
@@ -311,6 +327,12 @@ synchronized reset of a (re)start, when the first episodes to end are the short 
 swings for many episode lengths (4096 envs, half the episodes running to a 600-step limit and half
 failing after 20-100 steps: std 0.12 over the next 6000 steps, against 0.009 per env).
 
+An objective that some envs never report needs a window. That is the case when an objective
+function counts only the episodes of certain envs: in self-play, the matches against a frozen
+snapshot and not those against scripted opponents, when each env keeps its kind of opponent. At 0
+the member waits for the other envs at every boundary (`waits for objective ...: S of E envs have a
+finished episode`, with the same S each time) and is never ranked.
+
 An iteration runs only when the objective is known: at 0, every env of every rank has finished an
 episode since the process start (or the last in-process change); with a window, every rank's window
 is full and every rank has counted a finite episode since the previous iteration. At 0 a NaN,
@@ -348,6 +370,12 @@ checkpoint stays its newest.
 Prefer a true task metric over raw reward when reward shaping is non-stationary. With a
 curriculum, rank curriculum progress first (e.g. progress + 0.01 * success, as DexPBT's tolerance
 curriculum did): members at different levels face different tasks.
+
+An objective read from training episodes is measured with the exploration noise on. A member with
+a larger action std usually scores lower on `episode_return`, and on any metric of training play,
+whatever its mean policy is worth. A population that mutates the size of the noise (`min_sigma`,
+for one) on such an objective is selected toward less noise. Use an objective that does not depend
+on the noise, or keep those settings out of `pbt.mutation`.
 
 ## Restarts
 
