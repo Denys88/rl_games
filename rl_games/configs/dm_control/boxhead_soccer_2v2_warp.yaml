@@ -1,0 +1,91 @@
+params:
+  seed: 7
+  algo:
+    name: a2c_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: False
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: default
+        sigma_init:
+          name: const_initializer
+          val: -1.204  # learned sigma starts at 0.3
+        fixed_sigma: True
+        min_sigma: 0.2  # noise floor, see boxhead_soccer_2v2_selfplay.yaml
+    mlp:
+      units: [512, 256, 128]
+      activation: elu
+      initializer:
+        name: default
+
+  config:
+    name: boxhead_soccer_2v2_warp
+    full_experiment_name: boxhead_soccer_2v2_warp
+    # the recipe of boxhead_soccer_2v2_selfplay.yaml with the game on the GPU
+    # (MuJoCo Warp, docs/DMC_SOCCER_WARP.md) and 2,048 matches
+    env_name: dmc_soccer_warp
+    reward_shaper:
+      scale_value: 0.1
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    device: cuda:0
+    device_name: cuda:0
+
+    # 2,048 matches x 2 home players = 4,096 actors sharing one policy
+    num_actors: 4096
+    env_config:
+      device: cuda:0
+      team_size: 2
+      terminate_on_goal: False
+      max_episode_steps: 1800
+      # the game the recipe settled on: a 60% pitch, the ball kept in by the
+      # field box, the players by walls 2.5 m beyond the lines, random spawns
+      pitch_scale: 0.6
+      enable_field_box: True
+      player_margin: 2.5
+      opponent: league
+      league_ckpt_dir: runs/boxhead_soccer_2v2_warp/nn
+      league_refresh: 62
+      goal_w_score: 150.0
+      goal_w_concede: 0.0
+      vel_ball_w: 0.5
+      vel_player_w: 0.25
+      time_w: 0.05
+      team_chase: true
+      dense_anneal_steps: 0
+      seed: 7
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 4
+    ppo: True
+    e_clip: 0.2
+    clip_value: True
+    critic_coef: 2.0
+    entropy_coef: 0.0
+    learning_rate: 3e-4
+    lr_schedule: adaptive
+    kl_threshold: 0.008
+    max_lr: 1.0e-3
+    gamma: 0.995
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: True
+    bounds_loss_coef: 0.001
+    max_epochs: 20000
+    save_best_after: 50
+    save_frequency: 50
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True

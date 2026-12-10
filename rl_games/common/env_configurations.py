@@ -311,6 +311,9 @@ configurations = {
     'dmc_soccer_selfplay' : {
         'vecenv_type': 'DMC_SOCCER_SELFPLAY'
     },
+    'dmc_soccer_warp' : {
+        'vecenv_type': 'DMC_SOCCER_WARP'
+    },
     'ray' : {
         'env_creator' : lambda **kwargs : gym.make(kwargs.pop('name'), **kwargs),
         'vecenv_type' : 'RAY'

@@ -219,6 +219,10 @@ class OpponentLeague:
 
     SCRIPTED_TYPES = ("chaser", "chaser_weak", "keeper")
 
+    # what loads a snapshot; a subclass may keep the weights elsewhere (the GPU
+    # league keeps them on the env's device)
+    policy_class = FrozenPolicy
+
     def __init__(self, num_matches, types=None, ckpt_dir=None,
                  refresh_every=500, rng=None, act_dim=3, obs_dim=None):
         self.types = list(types or self.DEFAULT_TYPES)
@@ -266,7 +270,7 @@ class OpponentLeague:
         checkpoint, key mismatch, another observation width), reported once
         per (path, exception type)."""
         try:
-            net = FrozenPolicy(path)
+            net = self.policy_class(path)
             width = net.mean.shape[0]
             if self.obs_dim is not None and width != self.obs_dim:
                 raise ValueError(
