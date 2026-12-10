@@ -1104,6 +1104,18 @@ default, which `rl_games.common.pbt.MultiObserver` forwards:
 Isaac Lab's `isaaclab_rl` `MultiObserver` is an older copy that inherits both as silent no-ops:
 exit records and in-process transfers need rl_games' `MultiObserver`.
 
+**Learner interface.** What the observer needs from a learner, beyond its counters and its writer,
+is declared on `rl_games.interfaces.base_algorithm.BaseAlgorithm`:
+
+- `check_pbt_support()`: called at `after_init`. The default raises `NotImplementedError` naming
+  the algorithm; PPO returns, SAC inherits the default.
+- `load_state_in_process(state)`: loads another member's checkpoint into the running learner for
+  an in-process transfer and starts its envs, episodes and RNN states over. The default raises.
+- `SET_PARAMS`, the keys `set_param` takes (below; empty by default), and `pbt_state` and
+  `pbt_history`, which the learner's checkpoints carry.
+
+The observer runs the check for learners built on `BaseAlgorithm`.
+
 **set_param.** `algo.set_param(name, value)` changes a running learner's hyperparameter with its
 config key's meaning and updates the config too, so the next checkpoint's `config_hparams` holds
 the new `learning_rate` and `entropy_coef`. The in-process modes build on it.
