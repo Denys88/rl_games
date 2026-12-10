@@ -28,6 +28,7 @@ from rl_games.common.pbt import pbt_utils
 from rl_games.common.pbt.mutation import clamp_to_bounds, mutate
 from rl_games.common.pbt.pbt_cfg import (  # noqa: F401 (PbtCfg: public here since #359)
     PbtCfg, load_objective_fn, rule_notices, settings_hash, validate)
+from rl_games.interfaces.base_algorithm import BaseAlgorithm
 
 _UNINITIALIZED_VALUE = pbt_utils.UNINITIALIZED_VALUE
 
@@ -104,23 +105,6 @@ def _flush_stdio():
                 stream.flush()
         except (OSError, ValueError):
             pass
-
-
-@contextlib.contextmanager
-def _uncompiled(algo):
-    """The learner's actor-critic and central value models as the modules torch.compile wraps,
-    for a load of checkpoint keys without '_orig_mod.' (`torch_ext.load_checkpoint` strips it), as
-    a restarted process restores before the runner compiles. The compiled models share their
-    parameters, so they compute with what was loaded."""
-    holders = [algo] + ([algo.central_value_net] if algo.has_central_value else [])
-    models = [holder.model for holder in holders]
-    for holder, model in zip(holders, models):
-        holder.model = getattr(model, "_orig_mod", model)
-    try:
-        yield
-    finally:
-        for holder, model in zip(holders, models):
-            holder.model = model
 
 
 class PbtAlgoObserver(AlgoObserver):
@@ -389,15 +373,12 @@ class PbtAlgoObserver(AlgoObserver):
             algo: rl_games algorithm object (provides writer, train_dir, frame counter, etc.).
 
         Raises:
-            NotImplementedError: for SAC, which never calls `after_steps` (PBT would do nothing).
+            NotImplementedError: for a learner that does not support PBT (`check_pbt_support`), such
+                as SAC, which never calls `after_steps`: PBT would silently do nothing.
             RuntimeError: on rank 0, when another process may still run this member.
         """
-        from rl_games.algos_torch.sac_agent import SACAgent  # lazy: only this check needs the SAC module
-
-        if isinstance(algo, SACAgent):
-            raise NotImplementedError(
-                "PBT supports the PPO agents (a2c_continuous, a2c_discrete); SAC never calls the observer's "
-                "after_steps, so PBT would silently do nothing")
+        if isinstance(algo, BaseAlgorithm):
+            algo.check_pbt_support()
         self.algo = algo
         self.population = self._population(algo)
         algo.pbt_state = self._pbt_state()
@@ -834,11 +815,10 @@ class PbtAlgoObserver(AlgoObserver):
 
         The changed values are set first (`algo.set_param`), so the restore compares the new
         values with the pre-mutation ones restart.pth stores (see `_pbt_iteration`). Every rank
-        loads the whole state itself (weights, normalizers, optimizer, scaler, central value net):
-        ranks given the weights alone would step apart. Compiled models load through the modules
-        they wrap (`_uncompiled`). The member keeps its epoch, frame and best reward (it writes
-        into its own run directory), and `restart_info()` returns the transfer's payload from
-        then on, already in the env's `set_env_state`. What belonged to the old policy starts
+        loads the whole state itself (the learner's `load_state_in_process`): ranks given the
+        weights alone would step apart. The member keeps its epoch, frame and best reward (it
+        writes into its own run directory), and `restart_info()` returns the transfer's payload
+        from then on, already in the env's `set_env_state`. What belonged to the old policy starts
         over: the envs, its episodes, the RNN states, the objective and grace windows.
         """
         algo = self.algo
@@ -846,19 +826,8 @@ class PbtAlgoObserver(AlgoObserver):
             algo.set_param(key[len(_CONFIG_PREFIX):], changed[key])
         # rank 0 keeps the values its decision drew (see _apply_in_process)
         new_params = dict(self.pbt_params, **(self.new_params if self.distributed_args.rank == 0 else changed))
-        best = algo.last_mean_rewards
         pbt_utils._set_restart_info(payload)
-        state = torch_ext.load_checkpoint(payload["checkpoint"])
-        with _uncompiled(algo):
-            algo.set_full_state_weights(state, set_epoch=False)
-        algo.last_mean_rewards = best
-        algo.reset_envs()
-        envs = algo.num_agents * algo.num_actors
-        algo.init_current_rewards(envs, (envs, algo.value_size))
-        algo.clear_stats(clean_rewards=False)
-        if algo.has_central_value and algo.central_value_net.is_rnn:
-            critic = algo.central_value_net
-            critic.rnn_states = [s.to(critic.ppo_device) for s in critic.model.get_default_rnn_state()]
+        algo.load_state_in_process(torch_ext.load_checkpoint(payload["checkpoint"]))
         self.restart_count += 1
         self._set_pbt_params(new_params)
         self._reset_objective_window()
