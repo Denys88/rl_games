@@ -414,6 +414,11 @@ def _create_dmc_soccer_warp(config_name, num_actors, **kwargs):
     return SoccerWarp(config_name, num_actors, **kwargs)
 register('DMC_SOCCER_WARP', _create_dmc_soccer_warp)
 
+def _create_dmc_soccer_wp(config_name, num_actors, **kwargs):
+    from rl_games.envs.dmc_soccer_wp import SoccerWp
+    return SoccerWp(config_name, num_actors, **kwargs)
+register('DMC_SOCCER_WP', _create_dmc_soccer_wp)
+
 def _create_pufferlib(config_name, num_actors, **kwargs):
     from rl_games.envs.pufferlib_vecenv import PufferLibVecEnv
     return PufferLibVecEnv(config_name, num_actors, **kwargs)
