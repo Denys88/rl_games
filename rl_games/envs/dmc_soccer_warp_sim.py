@@ -40,6 +40,7 @@ ACTION_DIM = 3                      # roll, steer, kick
 PLAYER_CLEARANCE = 1.7              # two spawned players' roots are at least this far apart
 BALL_CLEARANCE = 1.2                # a spawned ball's centre from a player's root
 POST_CLEARANCE = (1.15, 0.6)        # a player's root, the ball's centre, from a goal post
+MAX_VELOCITY = 1.0e4               # no generalized velocity of real play comes near it: beyond, the match blew up
 
 # model fields that depend on the pitch size and matter to the physics; each world carries its own
 PITCH_FIELDS = ('geom_pos', 'geom_quat', 'geom_size', 'geom_rbound', 'geom_aabb', 'site_pos')
@@ -477,9 +478,10 @@ class SoccerWarpSim:
         self.pitch = torch.zeros(m, dtype=torch.long, device=self.device)               # each match's pitch in the bank
         self.steps = torch.zeros(m, dtype=torch.long, device=self.device)
         self.done = torch.zeros(m, dtype=torch.bool, device=self.device)                # ended on the last step
+        self.broken = torch.zeros(m, dtype=torch.bool, device=self.device)              # cut short by a blow-up on the last step
         self.kickoff_spawn = torch.zeros(m, dtype=torch.bool, device=self.device)
         self.prev_action = torch.zeros(m, p, ACTION_DIM, dtype=self.dtype, device=self.device)
-        self.diverged = 0                                                               # matches cut short by non-finite physics
+        self.diverged = 0                                                               # matches cut short by a blow-up
         self.home = torch.arange(p, device=self.device) < team_size                     # (P,) bool
         self.side = torch.where(self.home, -1.0, 1.0).to(self.dtype)                    # a kick-off's own half
         self._upright = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=self.dtype, device=self.device)
@@ -618,17 +620,20 @@ class SoccerWarpSim:
             self.off_court.zero_()
         self.steps += 1
 
+        # a blow-up: a state that is not finite, or a velocity no play reaches (the ball spins at a few hundred
+        # rad/s at most). The match is cut short and nothing in it counts: its sensors can read anything.
+        broken = ~(torch.isfinite(self.qpos).all(dim=1) & torch.isfinite(self.qvel).all(dim=1)) | (self.qvel.abs().amax(dim=1) > MAX_VELOCITY)
+        self.broken = broken & ~resetting
         conceded_home, conceded_away = self.goals[:, 0] != 0, self.goals[:, 1] != 0
-        scored = (conceded_home | conceded_away) & ~resetting
+        scored = (conceded_home | conceded_away) & ~resetting & ~self.broken
         home_scored = ~conceded_home                                  # the home goal is checked first, as upstream
         sign = torch.where(self.home[None] == home_scored[:, None], 1.0, -1.0).to(self.dtype)
         reward = sign * scored[:, None]
         terminated = scored & self.terminate_on_goal
         truncated = (self.steps >= self.max_steps) & ~resetting
-        broken = ~torch.isfinite(self.qpos).all(dim=1) & ~resetting
-        if broken.any():
-            self.diverged += int(broken.sum())
-            truncated |= broken
+        if self.broken.any():
+            self.diverged += int(self.broken.sum())
+            truncated |= self.broken
         self.done = terminated | truncated
 
         respawn = (scored & ~terminated).nonzero().squeeze(1)
