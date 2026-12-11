@@ -31,7 +31,8 @@ weights (`weights`), and the goals of every match are counted by side (`tally`, 
 rl_games.envs.dmc_soccer_wp_population trains several policies on in one batch.
 
 A match whose physics state is non-finite or far outside the game is cut short as a time-out in the same
-step and restarted, and observations and rewards are bounded, so a diverged contact cannot reach training.
+step and restarted. That step counts no goal and pays nothing, and observations and rewards are bounded
+whatever the state, so a diverged contact cannot reach training.
 
 Not supported here (refused): central_state, ball_potential_w, the scripted 'smart' team, recurrent league
 snapshots, physics: mujoco.
@@ -322,6 +323,7 @@ def k_game(players: int, team_size: int, controlled: int, nq: int, nv: int, nban
            kickoff: wp.array(dtype=wp.int32), restart_flag: wp.array(dtype=wp.int32), home_goal: wp.array(dtype=float),
            a_goals: wp.array(dtype=float), a_net: wp.array(dtype=float), a_kspells: wp.array(dtype=float),
            a_knet: wp.array(dtype=float), spell_kickoff: wp.array(dtype=wp.int32), diverged: wp.array(dtype=wp.int32),
+           broken_match: wp.array(dtype=wp.int32),
            o_done: wp.array(dtype=wp.uint8), o_timeout: wp.array(dtype=wp.uint8), o_vs: wp.array(dtype=wp.uint8),
            o_scores: wp.array(dtype=float), o_goal_diff: wp.array(dtype=float), o_kspells: wp.array(dtype=float),
            o_knet: wp.array(dtype=float), row_of: wp.array2d(dtype=wp.int32), tally: wp.array2d(dtype=wp.int32)):
@@ -332,9 +334,23 @@ def k_game(players: int, team_size: int, controlled: int, nq: int, nv: int, nban
     steps[w] = steps[w] + 1
     was_reset = resetting[w]
 
+    # broken: a state that is not finite, or finite but far outside the game. Normal play stays under 50 in
+    # every velocity and under 1,300 in every coordinate (a wheel's angle); a physics blow-up passes through
+    # large finite values a step or more before it turns non-finite. A broken match is cut short in this step,
+    # counts no goal and pays nothing (k_reward).
+    broken = int(0)
+    if was_reset == 0:
+        for i in range(nq):
+            if not wp.isfinite(qpos[w, i]) or wp.abs(qpos[w, i]) > 1.0e5:
+                broken = 1
+        for i in range(nv):
+            if not wp.isfinite(qvel[w, i]) or wp.abs(qvel[w, i]) > 1.0e3:
+                broken = 1
+    broken_match[w] = broken
+
     # the home goal is checked first, as upstream: +1 when the home team scores, -1 when it concedes
     home = float(0.0)
-    if was_reset == 0:
+    if was_reset == 0 and broken == 0:
         if goals[w, 0] != 0:
             home = -1.0
         elif goals[w, 1] != 0:
@@ -349,16 +365,6 @@ def k_game(players: int, team_size: int, controlled: int, nq: int, nv: int, nban
     if was_reset == 0:
         if steps[w] >= max_steps:
             truncated = 1
-        # broken: a state that is not finite, or finite but far outside the game. Normal play stays under 50 in
-        # every velocity and under 1,300 in every coordinate (a wheel's angle); a physics blow-up passes through
-        # large finite values a step or more before it turns non-finite.
-        broken = int(0)
-        for i in range(nq):
-            if not wp.isfinite(qpos[w, i]) or wp.abs(qpos[w, i]) > 1.0e5:
-                broken = 1
-        for i in range(nv):
-            if not wp.isfinite(qvel[w, i]) or wp.abs(qvel[w, i]) > 1.0e3:
-                broken = 1
         if broken == 1:
             truncated = 1
             wp.atomic_add(diverged, 0, 1)
@@ -543,9 +549,11 @@ def k_reward(team_size: int, controlled: int, ball_geom: int, ball_vel: wp.vec3i
              dense: wp.array(dtype=float),
              root_body: wp.array(dtype=wp.int32), pitch: wp.array(dtype=wp.int32), bank_arena: wp.array2d(dtype=wp.vec3),
              geom_xpos: wp.array2d(dtype=wp.vec3), sensordata: wp.array2d(dtype=float), xpos: wp.array2d(dtype=wp.vec3),
-             cvel: wp.array2d(dtype=wp.spatial_vector), home_goal: wp.array(dtype=float), reward: wp.array(dtype=float)):
+             cvel: wp.array2d(dtype=wp.spatial_vector), home_goal: wp.array(dtype=float),
+             broken_match: wp.array(dtype=wp.int32), reward: wp.array(dtype=float)):
     """The shaped reward of the controlled players: goals, the ball's speed towards the goal to score in
-    (one-sided), the speed towards the ball of the team's player nearest to it, a cost per step."""
+    (one-sided), the speed towards the ball of the team's player nearest to it, a cost per step. Nothing in the
+    step that cuts a match short as broken."""
     w = wp.tid()
     ball = geom_xpos[w, ball_geom]
     velocity = wp.vec3(sensordata[w, ball_vel[0]], sensordata[w, ball_vel[1]], sensordata[w, ball_vel[2]])
@@ -578,9 +586,12 @@ def k_reward(team_size: int, controlled: int, ball_geom: int, ball_vel: wp.vec3i
                 if team_chase == 0 and i != nearest:
                     chase = 0.0
                 # fix(): finite and within 1e3 whatever the state; a legitimate reward is under 250
-                reward[row[w, p]] = fix(weights[k, 0] * wp.max(goal, 0.0) - weights[k, 1] * wp.max(-goal, 0.0)
-                                        + scale * weights[k, 2] * wp.max(progress, 0.0) + scale * weights[k, 3] * chase
-                                        - weights[k, 4])
+                value = float(0.0)
+                if broken_match[w] == 0:
+                    value = fix(weights[k, 0] * wp.max(goal, 0.0) - weights[k, 1] * wp.max(-goal, 0.0)
+                                + scale * weights[k, 2] * wp.max(progress, 0.0) + scale * weights[k, 3] * chase
+                                - weights[k, 4])
+                reward[row[w, p]] = value
 
 
 class SoccerWp(IVecEnv):
@@ -730,6 +741,7 @@ class SoccerWp(IVecEnv):
             self._prev_action, self._home_goal = zeros((m, p, 3)), zeros(m)
             self._a_goals, self._a_net, self._a_kspells, self._a_knet = (zeros(m) for _ in range(4))
             self._diverged, self._dense, self._net_ready = zeros(1, wp.int32), wp.ones(1, dtype=float), zeros(2, wp.int32)
+            self._broken = zeros(m, wp.int32)                # 1 in the step that cuts a match short as broken
             self._weights = wp.array(np.tile(np.asarray([w_score, w_concede, w_ball, w_player, w_time], np.float32), (teams, 1)), dtype=float)
             self._tally = zeros((m, 2), wp.int32)
             wp.launch(k_seed, dim=m, inputs=[seed], outputs=[self._rng])
@@ -763,7 +775,7 @@ class SoccerWp(IVecEnv):
             self._launch_game = (k_game, m, [
                 p, team_size, c, nq, nv, nbank, int(self.max_steps), int(sim.terminate_on_goal), int(sim.field_box),
                 int(self.opponent == 'self')] + spawn_args + tables + [t_kind, t_net_id, self._net_ready, self._resetting] + state + [
-                self._diverged, self.done_array, self._timeout, self._vs, self._scores, self._goal_diff, self._kspells, self._knet,
+                self._diverged, self._broken, self.done_array, self._timeout, self._vs, self._scores, self._goal_diff, self._kspells, self._knet,
                 t_dest, self._tally])
             ball_body = int(model.geom_bodyid[lay.ball_geom])
             free_under_world = (model.body_parentid[ball_body] == 0 and model.body_jntnum[ball_body] == 1
@@ -789,7 +801,7 @@ class SoccerWp(IVecEnv):
             self._launch_reward = (k_reward, m, [
                 team_size, c, lay.ball_geom, ball_vel, int(team_chase), self._weights, t_team, t_dest, self._dense,
                 t_root_body, self._pitch, b_arena, data.geom_xpos, data.sensordata, data.xpos, data.cvel, self._home_goal,
-                self.reward_array])
+                self._broken, self.reward_array])
 
         # --- the same memory, seen from torch ---------------------------------------------------------------
         view = wp.to_torch

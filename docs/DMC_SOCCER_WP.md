@@ -49,8 +49,8 @@ and the physics passes, and does not use its torch `step` and `observe`.
   `SoccerWarpSim`'s passes unchanged.
 - **A broken match never reaches training.** A match whose positions or velocities are not finite, or finite
   but far outside the game (a position beyond 1e5, a velocity beyond 1e3; play stays under 50), is cut short
-  as a time-out in the same step and restarted, and every reward is made finite and kept within +-1e3. See
-  "A non-finite reward" below for why.
+  as a time-out in the same step and restarted. That step counts no goal and pays nothing; every other
+  reward is made finite and kept within +-1e3. See "A non-finite reward" below for why.
 
 `env_config` keys are those of `dmc_soccer_warp`. New: `fused`, `cuda_graph` (default true; false launches
 the kernels one by one) and `population` (below). Refused with an error: `central_state`,
@@ -150,7 +150,8 @@ and clips its observations, but does not bound the reward.
 
 On this env the hole was shown directly, before the guard: velocities of 1e3 to 1e5 written into a few
 matches stayed finite through a step and paid rewards up to 3.5e6 (a goal is 150). The guard above closes it
-here (`test_an_exploded_physics_state_never_reaches_the_outputs`). `dmc_soccer_warp` does not have it.
+here (`test_an_exploded_physics_state_never_reaches_the_outputs`,
+`test_a_broken_match_pays_nothing_and_counts_no_goal`). `dmc_soccer_warp` does not have it.
 
 ## A population in one batch
 

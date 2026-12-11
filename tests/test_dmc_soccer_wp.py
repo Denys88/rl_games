@@ -414,6 +414,36 @@ def test_an_exploded_physics_state_never_reaches_the_outputs():
     print(f"    64 matches, 56 with an injected state: {mine.health()['diverged']} cut short as broken, outputs finite and bounded throughout")
 
 
+def test_a_broken_match_pays_nothing_and_counts_no_goal():
+    """The step that cuts a match short as broken pays its players nothing and counts no goal, whatever the
+    state says. Two cases: the ball at rest in a goal while a player moves at 2e4, and the ball itself flying at
+    2e4, whose speed towards a goal is worth the reward's bound of 1e3 (a goal is 150). The same ball in a goal
+    in a healthy match is counted and paid."""
+    mine = SoccerWp('test', 32 * 4, **dict(SELF, max_episode_steps=400))
+    mine.reset()
+    sim, lay = mine.sim, mine.sim.layout
+    in_goal = torch.arange(0, 24, device=DEVICE)                 # matches 0 to 23: the ball at rest in the away goal
+    box = mine.pitch[in_goal].long()
+    sim.qpos[in_goal, lay.ball_q:lay.ball_q + 3] = 0.5 * (sim.physics._bank_lower[box, 1] + sim.physics._bank_upper[box, 1])
+    sim.qvel[in_goal, lay.ball_d:lay.ball_d + 6] = 0.0
+    sim.qvel[0:8, lay.root_d[0, 0]] = 2e4                        # matches 0 to 7: and a player far outside the game's speeds
+    sim.qvel[24:28, lay.ball_d] = 2e4                            # matches 24 to 27: the ball far outside them
+    index = torch.arange(32, device=DEVICE)
+    broken, scored = (index < 8) | ((index >= 24) & (index < 28)), (index >= 8) & (index < 24)
+    mine.observe_now(new_pitch=False)
+    obs, reward, done, infos = mine.step(torch.zeros(128, 3, device=DEVICE))
+    rows = mine.row_of.long()                                    # rows[match]: its two home players, then the away ones
+    assert done[rows[broken]].all() and infos['time_outs'][rows[broken]].all(), 'a broken match was not cut short at once'
+    assert not done[rows[~broken]].any(), 'a healthy match was cut short'
+    assert mine.health()['diverged'] == 12, f"{mine.health()['diverged']} matches counted as broken, 12 were"
+    assert int(mine.tally[broken].sum()) == 0, f'{int(mine.tally[broken].sum())} goals counted in broken matches'
+    paid = reward[rows[broken]]
+    assert (paid == 0).all(), f'broken matches paid {float(paid.min()):.2f} to {float(paid.max()):.2f}'
+    assert (mine.tally[scored, 0] == 1).all() and int(mine.tally[scored, 1].sum()) == 0, 'a goal in a healthy match was not counted'
+    assert (reward[rows[scored][:, :2]] > 140).all(), 'a goal in a healthy match was not paid to the home players'
+    print(f'    32 matches: 12 broken ones paid nothing and counted no goal, 16 healthy ones counted and paid theirs')
+
+
 POPULATION = {'teams': 3, 'pairs': [[0, 1, 8], [1, 2, 8], [2, 0, 8], [0, 0, 4], [1, 1, 4]]}   # 32 matches
 
 
