@@ -140,20 +140,24 @@ The shipped config uses 8,192 matches and 32 steps.
 ### A non-finite reward
 
 Two of the fifteen `dmc_soccer_warp` runs of that test stopped with
-`RuntimeError: normal expects all elements of std >= 0.0`, after 117M and 478M frames: the reward of one
-step went non-finite and the policy's action noise was NaN in the next epoch. They are not in the table (the
-8,192-match, 16-step arm got a third seed; the 16,384-match, 8-step arm has one). The env cuts a match short
-when its physics state is not finite, but a state on its way to a blow-up stays finite for a step or more,
-and its reward is not bounded. This env had the same hole: velocities of 1e3 to 1e5 written into a few
-matches stayed finite through a step and paid rewards up to 3.5e6 (a goal is 150). The guard above closes
-it here (`test_an_exploded_physics_state_never_reaches_the_outputs`). `dmc_soccer_warp` does not have it.
+`RuntimeError: normal expects all elements of std >= 0.0`, after 117M and 497M frames. They are not in the
+table (the 8,192-match, 16-step arm got a third seed; the 16,384-match, 8-step arm has one). In the last
+epoch of each run the mean episode reward and every loss are NaN and some matches were cut short (mean
+episode length 1,798 and 1,779 of 1,800); every logged curve is finite before that epoch, and the next
+rollout fails on the NaN action noise. So the env handed out a non-finite reward. Which physics event
+produced it was not isolated: `dmc_soccer_warp` cuts a match short when a position is not finite and zeroes
+and clips its observations, but does not bound the reward.
+
+On this env the hole was shown directly, before the guard: velocities of 1e3 to 1e5 written into a few
+matches stayed finite through a step and paid rewards up to 3.5e6 (a goal is 150). The guard above closes it
+here (`test_an_exploded_physics_state_never_reaches_the_outputs`). `dmc_soccer_warp` does not have it.
 
 ## A population in one batch
 
 A process per PBT member costs speed when the members share a card: the same 16,384 matches step at 1,316k
-frames/s as one batch, 1,081k as two processes, 839k as four and 576k as eight. Each process runs the physics
-at a batch where the card is far from full, and the processes take turns. The population trainer keeps
-every member in one batch instead.
+frames/s as one batch, 1,081k as two processes, 839k as four and 576k as eight. Together the processes reach
+about 90% of what one of them steps alone at its batch size (639k at 2,048 matches, 1,214k at 8,192), as
+taking turns on the card would give. The population trainer keeps every member in one batch instead.
 
 ### The env side: `population`
 
