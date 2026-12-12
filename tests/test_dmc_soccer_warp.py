@@ -438,6 +438,41 @@ def test_non_finite_physics_ends_the_match_and_the_next_episode_is_clean():
     assert gpu.diverged == 1
 
 
+@needs_warp
+@pytest.mark.parametrize('field, value', [('qvel', float('nan')), ('qvel', float('inf')), ('qvel', 1e6)])
+def test_a_velocity_that_is_not_finite_or_absurd_ends_the_match(field, value):
+    """A blow-up shows in the velocities before the positions: finite but absurd first, then not finite."""
+    gpu = S.SoccerWarpSim(4, physics='warp', seed=2, **GAME)
+    gpu.reset()
+    zero = torch.zeros(4, 4, 3, device=gpu.device)
+    gpu.step(zero)
+    getattr(gpu, field)[2, gpu.layout.ball_d] = value
+    _, reward, _, truncated = gpu.step(zero)
+    assert truncated.tolist() == [False, False, True, False] and gpu.diverged == 1
+    assert gpu.broken.tolist() == [False, False, True, False]
+    assert (reward[2] == 0).all()
+    gpu.step(zero)
+    assert not gpu.broken.any()
+
+
+@needs_warp
+@pytest.mark.parametrize('field, value', [('qpos', float('nan')), ('qvel', float('nan')), ('qvel', 1e6)])
+def test_the_vecenv_pays_nothing_for_a_match_whose_physics_broke(field, value):
+    """The dense reward is read off velocity sensors: in a match that blew up they are NaN or of any size."""
+    from rl_games.envs.dmc_soccer_warp import SoccerWarp
+    env = SoccerWarp('test', 8, physics='warp', opponent='random', **GAME)             # 4 matches, 2 learners each
+    env.reset()
+    env.step(torch.zeros(8, 3))
+    lay = env.sim.layout
+    getattr(env.sim, field)[1, lay.ball_q if field == 'qpos' else lay.ball_d] = value
+    obs, reward, dones, infos = env.step(torch.zeros(8, 3))
+    reward, dones = torch.as_tensor(reward).reshape(4, 2), torch.as_tensor(dones).reshape(4, 2)
+    assert torch.isfinite(reward).all()
+    assert (reward[1] == 0).all() and dones[1].all() and not dones[[0, 2, 3]].any()
+    assert torch.as_tensor(infos['time_outs']).reshape(4, 2)[1].all()
+    assert (reward[[0, 2, 3]].abs() < 10).all()
+
+
 @pytest.mark.parametrize('central_state, views', [('team', 2), ('full', 4), ('kind', 1)])
 def test_the_central_state_is_built_as_in_the_selfplay_env(central_state, views):
     env = make_env(num_actors=4, opponent='league', central_state=central_state, max_episode_steps=10)

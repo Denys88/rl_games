@@ -380,6 +380,8 @@ class SoccerWarp(IVecEnv):
         reward = self._shaped_reward(obs, goal)
         if self.ball_potential_w:
             reward = reward + self._potential_reward(obs, terminated, done)[:, :c].float()
+        # the dense terms are velocity sensors: in a match whose physics blew up they are NaN or of any size
+        reward = torch.where(self.sim.broken[:, None], 0.0, reward)
 
         home = goal[:, 0].float()                           # +1 when the home team scores, -1 when it concedes
         self._goals += home.abs() if self.opponent == 'self' else home.clamp_min(0)

@@ -81,7 +81,7 @@ as upstream.
 | An episode's pitch is one of `pitch_grid`² sizes (cell centres of the size range), not a draw from the continuous range | not measured separately; the game-level numbers below use the default 8 x 8 |
 | A spawn is rejected on distances (players 1.7 m apart, the ball 1.2 m from a player, both clear of the goal posts), not on the contacts of the spawned pose; the ball is spawned upright | none expected: the ball's orientation is not observed |
 | A throw-in on a reduced pitch does not lift the ball over a player standing on the spot | only without the field box |
-| A match whose state becomes non-finite is truncated and counted in `sim.diverged` | 0 in every run so far |
+| A match whose state becomes non-finite, or whose velocities pass 10,000, is truncated, pays no reward on that step and is counted in `sim.diverged` | 0 in every run here; 2 of 15 runs of 524M frames on Viktor's workstation ended on a NaN reward before the reward was guarded |
 
 Not differences: the observations (below), the rewards, the kick-off rule, the respawn after a goal
 (limb velocities are kept, as upstream), the step cap and the next-step autoreset.
@@ -112,8 +112,10 @@ terminate_on_goal=False)`, four players chasing the ball with noise, 4,000 contr
 
 ## Long runs
 
-A match whose state becomes non-finite is truncated, restarted and counted (`sim.diverged`); MuJoCo Warp
-also flags, per match, a contact or constraint buffer that overflowed. `SoccerWarpSim.health()` reports
+A match whose physics blows up (a state that is not finite, or a generalized velocity above 10,000) is
+truncated, restarted and counted (`sim.diverged`, `sim.broken` for the last step), and the vecenv pays its
+players nothing on that step: the dense reward is read off velocity sensors, which are NaN or of any size in
+such a match. MuJoCo Warp also flags, per match, a contact or constraint buffer that overflowed. `SoccerWarpSim.health()` reports
 both, and the vecenv prints a warning every 2,000 steps when either happened and stays silent otherwise.
 The physics clock of a match restarts with its episode, since a float32 clock stops advancing after some
 hours.
