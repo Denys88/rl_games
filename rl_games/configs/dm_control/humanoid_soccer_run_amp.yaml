@@ -1,0 +1,108 @@
+# CMU humanoids learn to run from ball to ball in the GPU soccer sim, from scratch, with AMP: the task reward
+# is the speed towards the ball, the style reward comes from a discriminator trained on CMU jogging and running
+# clips. These are the settings of the run the results in docs/DMC_SOCCER_HUMANOID.md come from (measured at
+# 500M, 1B and 2B frames; it runs from 500M on and keeps getting faster to 2B).
+#
+#   LD_LIBRARY_PATH=/usr/lib/wsl/lib python runner.py --train --file rl_games/configs/dm_control/humanoid_soccer_run_amp.yaml
+params:
+  seed: 7
+  algo:
+    name: amp_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: True
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: random_uniform_initializer   # MimicKit: actor_init_output_scale 0.01
+          a: -0.01
+          b: 0.01
+        sigma_init:
+          name: const_initializer
+          val: -2.996                         # action std 0.05; kept there by amp.freeze_sigma below
+        fixed_sigma: True
+    mlp:
+      units: [1024, 512]
+      activation: relu
+      initializer:
+        name: default
+
+  config:
+    name: humanoid_soccer_run_amp
+    env_name: dmc_soccer_warp
+    env_config:
+      walker_type: humanoid
+      team_size: 1                     # 1v1: two learners a match, both chasing the ball
+      disable_walker_contacts: True    # the two do not block each other in the run stage
+      episode_seconds: 10.0
+      action_center: mean_pose         # actions are offsets from the reference clips' mean pose
+      disc_obs_steps: 10               # the discriminator sees 0.3 s of motion
+      ball_reach_radius: 1.0           # a root within 1 m of the ball: the ball goes somewhere at least 4 m away
+      motion:
+        min_mean_speed: 2.0            # jog and run clips only (57 clips, 75 s); the default 0.7 lets walks in
+      reward:
+        speed_to_ball: 1.0
+        speed_cap: 4.0                 # m/s: about the fastest reference clips
+      report: True                     # a line of falls and speed every health_every steps
+      device: cuda:0
+    device: cuda:0
+    device_name: cuda:0
+    num_actors: 8192             # players: 4,096 matches
+
+    reward_shaper:
+      scale_value: 1.0
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    clip_actions: False          # the env clamps to [-1, 1], the joints' ranges
+    bounds_loss_coef: 10
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 5
+    ppo: True
+    e_clip: 0.2
+    clip_value: False
+    critic_coef: 5
+    entropy_coef: 0.0
+    learning_rate: 5e-5
+    lr_schedule: None
+    kl_threshold: 0.008
+    gamma: 0.99
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: False
+
+    # MimicKit's data/agents/amp_task_humanoid_agent.yaml; see docs/AMP.md
+    amp:
+      disc_units: [1024, 512]
+      disc_optimizer: sgd
+      disc_learning_rate: 2.5e-4
+      disc_weight_decay: 1.0e-4
+      disc_epochs: 2
+      disc_minibatch_size: 16384
+      disc_buffer_size: 200000
+      disc_replay_samples: 1000
+      disc_logit_reg: 0.01
+      disc_grad_penalty: 5.0
+      disc_reward_scale: 2.0
+      task_reward_weight: 0.5
+      disc_reward_weight: 0.5
+      freeze_sigma: True         # MimicKit: actor_std_type FIXED
+
+    games_to_track: 4096         # episodes averaged in rewards/step and episode_lengths/step
+    max_frames: 2000000000
+    max_epochs: -1
+    save_best_after: 50
+    save_frequency: 200
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True

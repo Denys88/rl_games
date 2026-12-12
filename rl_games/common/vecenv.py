@@ -410,6 +410,9 @@ def _create_dmc_soccer_selfplay(config_name, num_actors, **kwargs):
 register('DMC_SOCCER_SELFPLAY', _create_dmc_soccer_selfplay)
 
 def _create_dmc_soccer_warp(config_name, num_actors, **kwargs):
+    if kwargs.get('walker_type', 'boxhead') == 'humanoid':
+        from rl_games.envs.dmc_soccer_humanoid import HumanoidSoccer
+        return HumanoidSoccer(config_name, num_actors, **kwargs)
     from rl_games.envs.dmc_soccer_warp import SoccerWarp
     return SoccerWarp(config_name, num_actors, **kwargs)
 register('DMC_SOCCER_WARP', _create_dmc_soccer_warp)

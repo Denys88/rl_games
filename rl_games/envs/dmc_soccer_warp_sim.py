@@ -200,7 +200,7 @@ class MujocoPhysics:
     """The matches stepped on the CPU by MuJoCo itself, one MjData per match, float64. The state lives in the
     tensors below (views of numpy arrays); it is copied into MuJoCo before each call and read back after."""
 
-    STATE = ('qpos', 'qvel', 'ctrl', 'sensordata', 'qacc_warmstart')
+    STATE = ('qpos', 'qvel', 'ctrl', 'sensordata', 'qacc_warmstart', 'xfrc_applied')
     DERIVED = ('xpos', 'xmat', 'cvel', 'geom_xpos')
 
     def __init__(self, models, num_matches, substeps, layout, threads=1):
@@ -213,6 +213,7 @@ class MujocoPhysics:
         view = lambda name: torch.from_numpy(self._np[name])
         self.qpos, self.qvel, self.ctrl, self.sensordata = view('qpos'), view('qvel'), view('ctrl'), view('sensordata')
         self.warmstart, self.xpos, self.xmat = view('qacc_warmstart'), view('xpos'), view('xmat')
+        self.xfrc = view('xfrc_applied')            # (M, bodies, 6): a force and a torque on each body, world frame
         self.cvel, self.geom_xpos = view('cvel'), view('geom_xpos')
         self.goals = torch.zeros(num_matches, 2, dtype=torch.int32)
         self.off_court = torch.zeros(num_matches, dtype=torch.int32)
@@ -322,6 +323,7 @@ class WarpPhysics:
         self.qpos, self.qvel, self.ctrl = wp.to_torch(d.qpos), wp.to_torch(d.qvel), wp.to_torch(d.ctrl)
         self.sensordata, self.xpos, self.xmat = wp.to_torch(d.sensordata), wp.to_torch(d.xpos), wp.to_torch(d.xmat)
         self.cvel, self.geom_xpos, self.warmstart = wp.to_torch(d.cvel), wp.to_torch(d.geom_xpos), wp.to_torch(d.qacc_warmstart)
+        self.xfrc = wp.to_torch(d.xfrc_applied)     # (M, bodies, 6): a force and a torque on each body, world frame
         self.goals, self.off_court = wp.to_torch(self._goals), wp.to_torch(self._off_court)
         # per match, the buffers that overflowed and the solver limits that were hit since the flags were cleared
         self.overflow, self.time = wp.to_torch(d.overflow), wp.to_torch(d.time)

@@ -1,0 +1,126 @@
+# The run-stage humanoid learns to get up: the run config continued from a run checkpoint with ASE's recovery
+# episodes (a share of episodes starts on the ground, a share of falls is left alone), the CMU get-up clips in
+# the discriminator's reference data and as starts, a reward for the height of the head, and a pull on the
+# chest of recovering players that is taken away over the first 600M frames. See docs/DMC_SOCCER_HUMANOID.md.
+#
+# The run checkpoint's normalisers have to be loosened first, or the height and tilt of a player on the ground
+# are clipped away:
+#
+#   python -m rl_games.envs.dmc_soccer_humanoid_tools loosen --checkpoint RUN_STAGE_CHECKPOINT.pth --out LOOSE.pth
+#   LD_LIBRARY_PATH=/usr/lib/wsl/lib python runner.py --train --file rl_games/configs/dm_control/humanoid_soccer_getup_amp.yaml \
+#       --checkpoint LOOSE.pth
+#
+# The reported policy came from these settings by way of 366M frames without the pull (where it learned only
+# to stand up from a crouch) and then 904M with it; as one run from the run checkpoint it is untried.
+params:
+  seed: 7
+  algo:
+    name: amp_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: True
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: random_uniform_initializer   # MimicKit: actor_init_output_scale 0.01
+          a: -0.01
+          b: 0.01
+        sigma_init:
+          name: const_initializer
+          val: -2.996                         # action std 0.05; kept there by amp.freeze_sigma below
+        fixed_sigma: True
+    mlp:
+      units: [1024, 512]
+      activation: relu
+      initializer:
+        name: default
+
+  config:
+    name: humanoid_soccer_getup_amp
+    env_name: dmc_soccer_warp
+    env_config:
+      walker_type: humanoid
+      team_size: 1                     # 1v1: two learners a match, both chasing the ball
+      disable_walker_contacts: True    # the two do not block each other in the run stage
+      episode_seconds: 10.0
+      action_center: mean_pose         # actions are offsets from the reference clips' mean pose
+      disc_obs_steps: 10               # the discriminator sees 0.3 s of motion
+      ball_reach_radius: 1.0           # a root within 1 m of the ball: the ball goes somewhere at least 4 m away
+      motion:
+        min_mean_speed: 2.0            # jog and run clips only (57 clips, 75 s); the default 0.7 lets walks in
+      fall_init_prob: 0.1              # ASE: this share of episodes starts on the ground
+      recovery_episode_prob: 0.2       # ASE: after this share of falls the next episode starts where the player lies
+      recovery_steps: 250              # 7.5 s on the ground before the fall rule applies again (ASE: 2 s; the CMU clips are slower)
+      demo_clips: get_up               # the 7 CMU get-up clips: reference windows, and starts with demo_init_prob
+      njmax: 400                       # constraint room a match: two players lying on the ground need up to 315 (the default is 200)
+      demo_share: 0.3                  # of the reference windows
+      demo_init_prob: 0.2              # this share of episodes starts on a frame inside a get-up clip
+      recovery_assist: 1.5             # recovering players are pulled up by the chest with 1.5 of their weight (head under 0.5 m; none from 1 m)
+      recovery_assist_steps: 73000     # and the pull is taken away linearly over 73,000 env steps (600M frames)
+      reward:
+        speed_to_ball: 1.0
+        speed_cap: 4.0                 # m/s: about the fastest reference clips
+        head_height: 1.0               # 0 with the head on the ground, 1 on one's feet
+      report: True                     # a line of falls and speed every health_every steps
+      device: cuda:0
+    device: cuda:0
+    device_name: cuda:0
+    num_actors: 8192             # players: 4,096 matches
+
+    reward_shaper:
+      scale_value: 1.0
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    clip_actions: False          # the env clamps to [-1, 1], the joints' ranges
+    bounds_loss_coef: 10
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 5
+    ppo: True
+    e_clip: 0.2
+    clip_value: False
+    critic_coef: 5
+    entropy_coef: 0.0
+    learning_rate: 5e-5
+    lr_schedule: None
+    kl_threshold: 0.008
+    gamma: 0.99
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: False
+
+    # MimicKit's data/agents/amp_task_humanoid_agent.yaml; see docs/AMP.md
+    amp:
+      disc_units: [1024, 512]
+      disc_optimizer: sgd
+      disc_learning_rate: 2.5e-4
+      disc_weight_decay: 1.0e-4
+      disc_epochs: 2
+      disc_minibatch_size: 16384
+      disc_buffer_size: 200000
+      disc_replay_samples: 1000
+      disc_logit_reg: 0.01
+      disc_grad_penalty: 5.0
+      disc_reward_scale: 2.0
+      task_reward_weight: 0.5
+      disc_reward_weight: 0.5
+      freeze_sigma: True         # MimicKit: actor_std_type FIXED
+
+    games_to_track: 4096         # episodes averaged in rewards/step and episode_lengths/step
+    max_frames: 3000000000        # counted from the checkpoint's own frames: 1B more than a 2B run checkpoint (600M with the pull, 400M without)
+    max_epochs: -1
+    save_best_after: 50
+    save_frequency: 200
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True
