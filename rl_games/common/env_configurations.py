@@ -314,6 +314,9 @@ configurations = {
     'dmc_soccer_warp' : {
         'vecenv_type': 'DMC_SOCCER_WARP'
     },
+    'dmc_soccer_wp' : {
+        'vecenv_type': 'DMC_SOCCER_WP'
+    },
     'mimickit' : {
         'vecenv_type': 'MIMICKIT'
     },
