@@ -314,6 +314,9 @@ configurations = {
     'dmc_soccer_warp' : {
         'vecenv_type': 'DMC_SOCCER_WARP'
     },
+    'mimickit' : {
+        'vecenv_type': 'MIMICKIT'
+    },
     'ray' : {
         'env_creator' : lambda **kwargs : gym.make(kwargs.pop('name'), **kwargs),
         'vecenv_type' : 'RAY'
