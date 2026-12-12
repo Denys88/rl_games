@@ -145,13 +145,17 @@ table (the 8,192-match, 16-step arm got a third seed; the 16,384-match, 8-step a
 epoch of each run the mean episode reward and every loss are NaN and some matches were cut short (mean
 episode length 1,798 and 1,779 of 1,800); every logged curve is finite before that epoch, and the next
 rollout fails on the NaN action noise. So the env handed out a non-finite reward. Which physics event
-produced it was not isolated: `dmc_soccer_warp` cuts a match short when a position is not finite and zeroes
-and clips its observations, but does not bound the reward.
+broke the state was not isolated. `dmc_soccer_warp` then cut a match short when a position was not finite
+and zeroed and clipped its observations, but did not guard that step's reward. It has its own guard since:
+a match whose state is not finite, or with a velocity beyond 1e4, counts no goal and pays nothing on that
+step (see `DMC_SOCCER_WARP.md`, "Long runs"). The runs of the table were made before it.
 
 On this env the hole was shown directly, before the guard: velocities of 1e3 to 1e5 written into a few
 matches stayed finite through a step and paid rewards up to 3.5e6 (a goal is 150). The guard above closes it
 here (`test_an_exploded_physics_state_never_reaches_the_outputs`,
-`test_a_broken_match_pays_nothing_and_counts_no_goal`). `dmc_soccer_warp` does not have it.
+`test_a_broken_match_pays_nothing_and_counts_no_goal`). The two envs treat a broken match alike and draw the
+line in different places: this one also cuts on a position beyond 1e5, puts the velocity line at 1e3 instead
+of 1e4, and keeps every other reward within +-1e3.
 
 ## A population in one batch
 
@@ -240,7 +244,8 @@ teams, every decision, every member's values).
   and a member 0.26 goals per game behind the leader was replaced by a copy of it in place.
 - **No standalone speed number yet:** that run shared its card with four other training processes.
 - **No strength result yet.** A full-length run (8 learners, 4.5B frames each) and an 8-member run of
-  rl_games' process-per-member PBT on the same recipe and env are in progress.
+  rl_games' process-per-member PBT on the same recipe and env have finished; their comparison is not
+  written up here yet.
 - For comparison, rl_games' process-per-member PBT on this env: 4 members of 8,192 matches on one card train
   at 219k frames/s each, 874k in all; 8 members at 112k each, 897k in all.
 
