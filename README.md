@@ -463,6 +463,7 @@ Additional environment supported properties and functions
   * The `continuous_a2c` model and the `rnd_curiosity` network are removed; neither could be built (#377).
 * New:
   * Population Based Training in the core library, `rl_games.common.pbt`: the DexPBT and threshold replacement rules, restarts in place, through a supervisor or in the running process, and members on several GPUs. `examples/pbt` is a runnable CartPole population; see [docs/PBT.md](docs/PBT.md) (#359, #382).
+  * PBT with SAC members on one rank: SAC calls the observer's hooks, its checkpoints carry the PBT state, `actor_lr`, `critic_lr`, `alpha_lr` and `critic_tau` change in the running learner, and a transfer in process keeps the member's replay buffer; see [docs/PBT.md](docs/PBT.md#sac-members) (#456, #460).
   * MJLab support, with configs and results for Unitree Go1 and G1, WujiHand and MicroDuck, and live viewer play with runtime commands; see [docs/MJLAB.md](docs/MJLAB.md) (#347, #360, #372, #381).
   * Apple Silicon: training on MPS with `device: mps` (#351).
   * Triton kernel for GAE, used when Triton is installed; `RLG_NO_TRITON=1` turns it off (#346, #358).

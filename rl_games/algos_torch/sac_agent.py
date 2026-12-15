@@ -1,3 +1,5 @@
+import copy
+import math
 import os
 import time
 import numpy as np
@@ -11,7 +13,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from rl_games.algos_torch import model_builder, sac_helper, torch_ext
 from rl_games.common import vecenv, schedulers, experience
-from rl_games.common.a2c_common import merge_rank_stats, print_statistics, seed_stats_sync_snapshot
+from rl_games.common.a2c_common import EXIT_REASONS, merge_rank_stats, print_statistics, seed_stats_sync_snapshot
 from rl_games.interfaces.base_algorithm import BaseAlgorithm
 
 
@@ -228,6 +230,13 @@ class SACAgent(BaseAlgorithm):
         self._head_stats = {}
 
         self.algo_observer = config['features']['observer']
+        self.algo_observer.before_init(base_name, config, self.experiment_name)
+        # PBT lineage of the current weights and the member's identity (set by its observer):
+        # checkpoints carry them as 'pbt_history' and 'pbt'
+        self.pbt_history = []
+        self.pbt_state = None
+        # the frames one epoch adds on this rank (the PBT observer reads it before they are added)
+        self.curr_frames = self.num_actors * self.num_steps_per_episode
 
 
         # ────────────────────────────────────
@@ -588,6 +597,13 @@ class SACAgent(BaseAlgorithm):
         if self.save_replay_buffer:
             state['replay_buffer'] = self.replay_buffer.state_dict()
 
+        # the rates this run was configured with: a restore says when its own config changes them
+        state['config_hparams'] = {key: float(getattr(self, key)) for key in self.LR_PARAMS}
+        if self.pbt_history:
+            state['pbt_history'] = list(self.pbt_history)
+        if self.pbt_state:
+            state['pbt'] = copy.deepcopy(self.pbt_state)
+
         # If the config declares a `capability_manifest`, store it in the
         # checkpoint as-is so the metadata travels with the policy.
         # rl_games never interprets its contents.
@@ -607,6 +623,10 @@ class SACAgent(BaseAlgorithm):
         self.actor_optimizer.load_state_dict(weights['actor_optimizer'])
         self.critic_optimizer.load_state_dict(weights['critic_optimizer'])
         self.log_alpha_optimizer.load_state_dict(weights['log_alpha_optimizer'])
+
+        self._restore_learning_rates(weights)
+        self.pbt_history = list(weights.get('pbt_history', []))
+        self.pbt_state = copy.deepcopy(weights.get('pbt'))
 
         if 'log_alpha' in weights:
             self.log_alpha.data.copy_(weights['log_alpha'].to(self._device))
@@ -656,11 +676,107 @@ class SACAgent(BaseAlgorithm):
         checkpoint = torch_ext.load_checkpoint(fn)
         self.set_full_state_weights(checkpoint, set_epoch=set_epoch)
 
+    # the config keys set_param changes in a running learner
+    LR_PARAMS = ('actor_lr', 'critic_lr', 'alpha_lr')
+    SET_PARAMS = LR_PARAMS + ('critic_tau',)
+
+    def _lr_optimizer(self, key):
+        return {'actor_lr': self.actor_optimizer, 'critic_lr': self.critic_optimizer,
+                'alpha_lr': self.log_alpha_optimizer}[key]
+
+    @staticmethod
+    def _write_lr(optimizer, value):
+        for group in optimizer.param_groups:
+            if torch.is_tensor(group['lr']):
+                group['lr'].fill_(value)  # device LR read by a captured step
+            else:
+                group['lr'] = value
+
+    def _restore_learning_rates(self, weights):
+        """The learning rates after the optimizer states were loaded: the config's.
+
+        load_state_dict brings the checkpoint's rates back, so an edited or mutated actor_lr,
+        critic_lr or alpha_lr would be lost. Under the cosine schedule the next update sets each
+        rate from its base value. Rank 0 prints one line when a rate differs from the one the
+        checkpoint was trained with (`config_hparams`, else the optimizer's under a constant
+        schedule)."""
+        stored = weights.get('config_hparams') or {}
+        changes = []
+        for key in self.LR_PARAMS:
+            optimizer, value = self._lr_optimizer(key), float(getattr(self, key))
+            if key in stored:
+                old = float(stored[key])
+            elif self.lr_schedule != 'cosine':
+                old = float(optimizer.param_groups[0]['lr'])
+            else:
+                old = value
+            if not math.isclose(old, value, rel_tol=1e-6, abs_tol=0.0):
+                changes.append(f"{key} {old:g} -> {value:g}")
+            if self.lr_schedule != 'cosine':
+                self._write_lr(optimizer, value)
+        if changes and self.global_rank == 0:
+            print("restore: the config changes the checkpoint's " + ", ".join(changes))
+
     def get_param(self, param_name):
-        pass
+        if param_name in self.SET_PARAMS:
+            return getattr(self, param_name)
+        raise NotImplementedError(f"Can't get param {param_name}")
 
     def set_param(self, param_name, param_value):
-        pass
+        """Change a hyperparameter of the running learner, and the config value with it (the next
+        checkpoint's `config_hparams`). Keys: SET_PARAMS.
+
+        actor_lr, critic_lr, alpha_lr: the rate under a constant schedule, the base rate of the
+        cosine schedule (the next update applies it). critic_tau: the target network's rate; a
+        captured update (update_cuda_graph) holds it as a constant and is captured again."""
+        if param_name not in self.SET_PARAMS:
+            raise NotImplementedError(f"Can't set param {param_name}")
+        value = float(param_value)
+        setattr(self, param_name, value)
+        self.config[param_name] = value
+        if param_name == 'critic_tau':
+            if self.graph_step is not None:
+                self.graph_step.reset()
+        elif self.lr_schedule != 'cosine':
+            self._write_lr(self._lr_optimizer(param_name), value)
+
+    def check_pbt_support(self):
+        """SAC runs under PBT on one rank, with checkpoints that hold no replay buffer."""
+        if self.multi_gpu:
+            raise NotImplementedError(
+                "PBT does not support SAC members with multi_gpu yet: the observer's decisions and the "
+                "in-process changes have not been qualified with SAC's data-parallel update")
+        if self.save_replay_buffer:
+            raise ValueError(
+                "PBT saves a checkpoint of every member at every iteration and keeps up to 50 of them: "
+                "set save_replay_buffer: False for a SAC member (a restarted member refills its buffer, "
+                "see resume_refill_frames)")
+
+    def load_state_in_process(self, state):
+        """Load `state`, another member's full checkpoint, into the running learner (a PBT
+        transfer in process): its networks, normalizer, optimizers, temperature and counters of
+        updates. The learner keeps its epoch, frame and best reward, and its own replay buffer:
+        SAC learns off-policy from it, and it is not refilled. The envs are reset, so what
+        belonged to the old policy starts over: its episodes, the n-step windows that were still
+        open, the held exploration noise. The memory-efficient replay reads each next obs from
+        the following rows, which a reset outside an episode end breaks: it is emptied and
+        refilled (`resume_refill_frames`), as after a restart."""
+        best = self.last_mean_rewards
+        self.set_full_state_weights(state, set_epoch=False)
+        self.last_mean_rewards = best
+        if isinstance(self.replay_buffer, experience.MemoryEfficientReplayBuffer):
+            self.replay_buffer.clear()
+            self._refill_frames_left = self.resume_refill_frames
+        else:
+            self.replay_buffer.clear_pending()
+            self._refill_frames_left = 0
+        self.obs = self.env_reset()
+        self.init_tensors()
+        self.game_rewards.clear()
+        self.game_lengths.clear()
+        self.algo_observer.after_clear_stats()
+        if self.held_noise is not None:
+            self.held_noise.eps = self.held_noise.left = None  # fresh draws for the new episodes
 
     def get_masked_action_values(self, obs, action_masks):
         raise NotImplementedError("Masked action values are not supported in SAC agent")
@@ -1345,10 +1461,13 @@ class SACAgent(BaseAlgorithm):
 
         while True:
             self.epoch_num += 1
+            self.algo_observer.before_steps()
             step_time, play_time, update_time, epoch_total_time, actor_losses, entropies, alphas, alpha_losses, critic1_losses, critic2_losses = self.train_epoch()
 
             total_time += epoch_total_time
             self._sync_obs_stats()
+            # once per epoch, before its frames are added (PBT decides here)
+            self.algo_observer.after_steps()
 
             # frames of every rank
             curr_frames = self.num_frames_per_epoch * self.world_size
@@ -1399,6 +1518,7 @@ class SACAgent(BaseAlgorithm):
             # Exits and periodic saves run EVERY epoch; only reward/length stats
             # and the best-checkpoint comparison are gated on completed episodes.
             should_exit = False
+            exit_reason = None  # the first of EXIT_REASONS that holds, in that order
             # -inf watermark until the first episode completes (str() -> '-inf' in checkpoint names)
             mean_rewards = -np.inf
 
@@ -1419,6 +1539,7 @@ class SACAgent(BaseAlgorithm):
                         print('Maximum reward achieved. Network won!')
                         self.save(os.path.join(self.nn_dir, self.config['name'] + '_ep_' + str(self.epoch_num) + '_rew_' + str(mean_rewards)))
                         should_exit = True
+                        exit_reason = exit_reason or 'score_to_win'
 
             checkpoint_name = self.config['name'] + '_ep_' + str(self.epoch_num) + '_rew_' + str(mean_rewards)
 
@@ -1431,23 +1552,30 @@ class SACAgent(BaseAlgorithm):
                     + '_rew_' + str(mean_rewards).replace('[', '_').replace(']', '_')))
                 print('MAX EPOCHS NUM!')
                 should_exit = True
+                exit_reason = exit_reason or 'max_epochs'
 
             if self.frame >= self.max_frames and self.max_frames != -1:
                 self.save(os.path.join(self.nn_dir, 'last_' + self.config['name'] + '_frame_' + str(self.frame) \
                     + '_rew_' + str(mean_rewards).replace('[', '_').replace(']', '_')))
                 print('MAX FRAMES NUM!')
                 should_exit = True
+                exit_reason = exit_reason or 'max_frames'
 
             if not should_exit and self.stop_fn is not None and self.stop_fn(self):
                 self.save(os.path.join(self.nn_dir, 'last_' + self.config['name'] + '_custom_stop_ep_' + str(self.epoch_num)))
                 print('Custom stop callback returned True. Stopping training.')
                 should_exit = True
+                exit_reason = exit_reason or 'stop_fn'
 
             update_time = 0
 
             if self.multi_gpu:  # rank 0 decides (score_to_win and stop_fn read its episodes)
-                flag = torch.tensor([float(should_exit)], device=self._device)
+                # the reason's index + 1, 0: keep training
+                flag = torch.tensor([float(EXIT_REASONS.index(exit_reason) + 1 if should_exit else 0)],
+                                    device=self._device)
                 dist.broadcast(flag, 0)
                 should_exit = bool(flag.item())
+                exit_reason = EXIT_REASONS[int(flag.item()) - 1] if should_exit else None
             if should_exit:
+                self.algo_observer.after_train(exit_reason)
                 return self.last_mean_rewards, self.epoch_num

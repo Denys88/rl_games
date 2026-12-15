@@ -1,6 +1,6 @@
 """The learner interface PBT calls (`rl_games.interfaces.base_algorithm.BaseAlgorithm`):
 `check_pbt_support()` and `load_state_in_process()`, whose defaults raise and name the algorithm,
-and the attributes PBT sets or reads on a learner. PPO implements it; SAC inherits the defaults."""
+and the attributes PBT sets or reads on a learner. PPO and SAC implement it."""
 
 import pytest
 
@@ -55,16 +55,16 @@ def test_the_base_class_declares_what_pbt_sets_and_reads():
     assert BaseAlgorithm.pbt_state is None and BaseAlgorithm.pbt_history is None
 
 
-def test_ppo_implements_the_interface_and_sac_inherits_the_defaults():
+def test_ppo_and_sac_implement_the_interface():
     for name in ("check_pbt_support", "load_state_in_process"):
         assert getattr(A2CBase, name) is not getattr(BaseAlgorithm, name), name
-        assert getattr(SACAgent, name) is getattr(BaseAlgorithm, name), name
+        assert getattr(SACAgent, name) is not getattr(BaseAlgorithm, name), name
     assert "learning_rate" in A2CBase.SET_PARAMS
-    assert SACAgent.SET_PARAMS == ()
+    assert "actor_lr" in SACAgent.SET_PARAMS
 
 
 def test_the_observer_rejects_a_learner_without_pbt_support_by_name(tmp_path):
-    """Not only SAC: any learner on BaseAlgorithm that does not implement the interface."""
+    """Any learner on BaseAlgorithm that does not implement the interface."""
     from tests.test_pbt_config import observer
 
     with pytest.raises(NotImplementedError, match="ToyAgent"):
