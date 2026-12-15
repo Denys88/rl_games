@@ -144,7 +144,7 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 
 dm_control's model asks for MuJoCo's noslip pass (5 iterations). MuJoCo Warp has no such pass, so with
 `physics: warp` the env runs without it, and a foot that carries weight creeps under a horizontal load: 5 to
-35 mm/s under a pull of 0.2 to 0.8 of body weight, where the noslip pass holds it to 0.1 mm/s or less. Raising
+35 mm/s under a pull of 0.2 to 0.8 of body weight, where the noslip pass holds it to about 0.1 mm/s. Raising
 `impratio` (the model's friction cone is already elliptic) reduces the creep in proportion: 10 gives about
 10 times less, 100 about 100 times less.
 
@@ -170,8 +170,26 @@ impratio 10, at pulls of 0.2 / 0.4 / 0.6: equal to the CPU at tolerance 0, whose
   the contacts slid 0.1 mm/s or less at impratio 10 as well. With `noslip_iterations: 0` and the model's solver
   tolerance (1e-8) the solver stops early and a higher impratio can make the sliding worse: at a pull of 0.2,
   6.4 mm/s at impratio 1, 7.8 at 10 and 14.0 at 100.
-- **Limits.** This is a standing humanoid under a steady pull. What `impratio` costs in steps a second and what
-  it does to training are not measured, and the configs do not set it yet.
+- **Limits.** The sliding speeds are those of a standing humanoid under a steady pull, the speeds below those of
+  random actions: a trained policy's contacts differ. What `impratio` does to training is not measured, and the
+  configs do not set it yet.
+
+What it costs on the GPU physics: the simulator alone, 4,096 matches (8,192 players) on one RTX PRO 6000
+Blackwell Max-Q, random actions, 200 control steps, twice (the two rounds agree within 3%). Two set-ups: a
+player that falls is put back on a reference frame (the default), or left lying (`recovery_episode_prob: 1`).
+MuJoCo Warp iterates its solver until the slowest match is done, and a higher impratio needs more iterations.
+
+Columns: the set-up. Cells: player steps a second, the change against impratio 1, and in brackets the solver's
+iterations (mean over the matches; the largest seen; the limit is 100).
+
+| impratio | players put back when they fall | players left lying |
+|---|---|---|
+| 1 | 101,900 (3.2; 14) | 87,900 (4.7; 14) |
+| 10 | 89,400, -12% (3.6; 16) | 72,700, -17% (5.6; 21) |
+| 100 | 79,900, -22% (3.9; 19) | 65,500, -25% (6.0; 23) |
+
+No match diverged in these runs; at impratio 100 one match of the 4,096 hit the line search's iteration limit
+once.
 
 ## Speed
 
