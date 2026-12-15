@@ -51,6 +51,14 @@ class SACAgent(BaseAlgorithm):
             self.num_warmup_steps = int(np.ceil(num_warmup_frames / frames_per_epoch))
         else:
             self.num_warmup_steps = self.config.get("num_warmup_steps", 1000)
+        # Frames (per rank) the restored policy collects before the first update after a restore
+        # of a checkpoint without a replay buffer. None: the warm-up length. 0: update at once.
+        self.resume_refill_frames = self.config.get("resume_refill_frames", None)
+        if self.resume_refill_frames is None:
+            self.resume_refill_frames = self.num_warmup_steps * self.num_actors * self.num_steps_per_episode
+        if self.resume_refill_frames < 0:
+            raise ValueError(f"resume_refill_frames must be >= 0, got {self.resume_refill_frames}")
+        self._refill_frames_left = 0
         self.batch_size = config["batch_size"]
         self.init_alpha = config["init_alpha"]
         self.learnable_temperature = config["learnable_temperature"]
@@ -614,6 +622,14 @@ class SACAgent(BaseAlgorithm):
 
         if 'replay_buffer' in weights:
             self.replay_buffer.load_state_dict(weights['replay_buffer'])
+            self._refill_frames_left = 0
+        else:
+            # the warm-up is keyed on the epoch, which was just restored: without this the first
+            # update would run on the first stored step
+            self._refill_frames_left = self.resume_refill_frames
+            if self._refill_frames_left > 0 and self.global_rank == 0:
+                print(f"SAC: the checkpoint has no replay buffer; the restored policy collects "
+                      f"{self._refill_frames_left} frames before the first update (resume_refill_frames)")
 
         if self.graph_step is not None:
             # new optimizer state tensors: recapture
@@ -1275,7 +1291,10 @@ class SACAgent(BaseAlgorithm):
             obs = next_obs_processed
             obs_aux = next_obs_aux
 
-            if not random_exploration:
+            refilling = self._refill_frames_left > 0
+            if refilling:
+                self._refill_frames_left -= self.num_actors
+            if not random_exploration and not refilling:
                 self.set_train()
 
                 update_time_start = time.perf_counter()
@@ -1355,8 +1374,9 @@ class SACAgent(BaseAlgorithm):
             if self.epoch_num > self.num_warmup_steps:
                 if len(actor_losses) > 0:
                     self.writer.add_scalar('losses/a_loss', torch_ext.mean_list(actor_losses).item(), self.frame)
-                self.writer.add_scalar('losses/c1_loss', torch_ext.mean_list(critic1_losses).item(), self.frame)
-                self.writer.add_scalar('losses/c2_loss', torch_ext.mean_list(critic2_losses).item(), self.frame)
+                if len(critic1_losses) > 0:
+                    self.writer.add_scalar('losses/c1_loss', torch_ext.mean_list(critic1_losses).item(), self.frame)
+                    self.writer.add_scalar('losses/c2_loss', torch_ext.mean_list(critic2_losses).item(), self.frame)
                 if len(entropies) > 0:
                     self.writer.add_scalar('losses/entropy', torch_ext.mean_list(entropies).item(), self.frame)
 
