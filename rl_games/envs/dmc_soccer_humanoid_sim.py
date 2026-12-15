@@ -62,9 +62,13 @@ def obs_layout(team_size):
     return layout
 
 
-def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_walker_contacts=True, noslip_iterations=None):
+def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_walker_contacts=True, noslip_iterations=None,
+                          impratio=None):
     """dm_control's humanoid soccer model compiled for every pitch size of the grid: a list of MjModel that
-    differ only in the pitch, and each one's pitch half sizes."""
+    differ only in the pitch, and each one's pitch half sizes. impratio overrides the model's own 1.0: MuJoCo's
+    `opt.impratio`, the ratio of friction to normal contact impedance."""
+    if impratio is not None and not float(impratio) > 0:
+        raise ValueError(f'impratio: above 0, got {impratio!r}')
     from dm_control.locomotion import soccer
     from dm_control.locomotion.soccer import (MINI_FOOTBALL_GOAL_SIZE, MINI_FOOTBALL_MAX_AREA_PER_HUMANOID,
                                               MINI_FOOTBALL_MIN_AREA_PER_HUMANOID, RGBA_BLUE, RGBA_RED, Humanoid,
@@ -90,6 +94,8 @@ def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_wa
         model = mujoco.MjModel.from_xml_string(root.to_xml_string(), root.get_assets())
         if noslip_iterations is not None:
             model.opt.noslip_iterations = noslip_iterations
+        if impratio is not None:
+            model.opt.impratio = float(impratio)
         models.append(model)
         sizes.append(arena._size)
     return models, np.asarray(sizes, dtype=np.float64)
@@ -161,13 +167,15 @@ class HumanoidSoccerSim:
 
     motion: a `MotionLibrary` on this sim's device and dtype, or the keyword arguments of one (None: its
     defaults). physics: 'warp' (the GPU) or 'mujoco' (the CPU reference, float64). nconmax and njmax: contact
-    and constraint room per match on the GPU (default 32 and 100 a player)."""
+    and constraint room per match on the GPU (default 32 and 100 a player). impratio: MuJoCo's `opt.impratio`
+    for both kinds of physics (None: the model's 1.0); above 1 a planted foot slides less on the GPU, which has
+    no noslip pass."""
 
     def __init__(self, num_matches, motion=None, team_size=1, device='cuda:0', seed=0, pitch_scale=1.0, pitch_grid=4,
                  disable_walker_contacts=True, episode_seconds=10.0, fall_head_height=0.9, fall_root_height=0.55,
                  physics='warp', noslip_iterations=None, threads=1, nconmax=None, njmax=None, cuda_graph=True,
                  ball_reach_radius=0.0, fall_init_prob=0.0, recovery_episode_prob=0.0, recovery_steps=0, fall_bank_size=1024,
-                 recovery_motion=None, recovery_init_prob=0.0, recovery_assist=0.0):
+                 recovery_motion=None, recovery_init_prob=0.0, recovery_assist=0.0, impratio=None):
         if physics not in ('warp', 'mujoco'):
             raise ValueError(f"physics: 'warp' or 'mujoco', got {physics!r}")
         for name, value in (('fall_init_prob', fall_init_prob), ('recovery_episode_prob', recovery_episode_prob),
@@ -207,7 +215,7 @@ class HumanoidSoccerSim:
         device = torch.device(device if physics == 'warp' else 'cpu')
 
         models, sizes = build_humanoid_models(team_size, pitch_scale, pitch_grid, disable_walker_contacts,
-                                              0 if physics == 'warp' else noslip_iterations)
+                                              0 if physics == 'warp' else noslip_iterations, impratio)
         self.mj_models, self.mj_model = models, models[0]
         self.layout = lay = HumanoidLayout(self.mj_model, team_size, device)
         self.player_weight = float(self.mj_model.body_subtreemass[int(lay.root_body[0])] * -self.mj_model.opt.gravity[2])    # N

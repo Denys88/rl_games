@@ -9,7 +9,8 @@ pytest.importorskip('h5py')
 pytest.importorskip('dm_control')
 
 from rl_games.envs import dmc_soccer_motion as motion_module                                    # noqa: E402
-from rl_games.envs.dmc_soccer_humanoid_sim import ACTION_DIM, CONTROL_TIMESTEP, HumanoidSoccerSim, obs_layout   # noqa: E402
+from rl_games.envs.dmc_soccer_humanoid_sim import (ACTION_DIM, CONTROL_TIMESTEP, HumanoidSoccerSim,              # noqa: E402
+                                                   build_humanoid_models, obs_layout)
 
 pytestmark = pytest.mark.skipif(not os.path.exists(motion_module.default_path()), reason='needs the CMU 2019 mocap file')
 
@@ -494,3 +495,91 @@ def test_stats_have_the_speed_over_the_ground(env):
     assert dones.sum() == 0                                   # so the sim still holds the state the step produced
     expected = env.sim.root_velocity()[..., :2].norm(dim=-1).mean()
     assert abs(env.pop_stats()['ground_speed'] - float(expected)) < 1e-9 and float(expected) > 0.5
+
+
+# --- impratio: a planted foot without the noslip pass -------------------------------------------------------------
+
+def test_impratio_reaches_every_model():
+    models, _ = build_humanoid_models(team_size=1, pitch_grid=2, impratio=10)
+    assert len(models) == 4 and all(model.opt.impratio == 10.0 for model in models)
+    models, _ = build_humanoid_models(team_size=1, pitch_grid=2)
+    assert len(models) == 4 and all(model.opt.impratio == 1.0 for model in models)        # the model's own
+
+
+def test_impratio_setting_reaches_the_physics(sim, env):
+    stepped = lambda game: [model.opt.impratio for model in game.physics.models]         # the models MujocoPhysics steps
+    assert stepped(sim) == [1.0] and stepped(env.sim) == [1.0]                            # not given: untouched
+    held = HumanoidSoccerSim(2, motion=MOTION, physics='mujoco', pitch_grid=1, seed=3, impratio=10)
+    assert stepped(held) == [10.0]
+    held.step(_zero(held))
+    assert torch.isfinite(held.qpos).all()
+    held_env = HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, seed=5, device='cpu', impratio=10)
+    assert stepped(held_env.sim) == [10.0]
+
+
+def test_impratio_must_be_positive():
+    for bad in (0, -2.0):
+        with pytest.raises(ValueError, match='impratio: above 0'):
+            build_humanoid_models(team_size=1, pitch_grid=1, impratio=bad)
+    with pytest.raises(ValueError, match='impratio: above 0'):
+        HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, impratio=0)
+
+
+def _foot_slide(impratio, pull=0.4, settle=1.5, lead=1.0, measure=1.5):
+    """How fast the feet of a standing humanoid slide under a forward pull of `pull` x its weight, half on each
+    foot: (mm/s along the pull at the foot contacts, each contact weighted by the load it carries; the load on
+    the feet as a share of the weight). Foot against pitch has friction 1.0, so a pull below 1.0 should be held.
+
+    Raw MuJoCo on the env's model with the noslip pass off and the solver's tolerance 0: the CPU set-up whose
+    sliding speeds match MuJoCo Warp's. The humanoid stands on its position servos (every target the joint's
+    zero angle); nothing balances it, so its trunk is kept from turning by a huge rotational inertia."""
+    import mujoco
+    import numpy as np
+    from dm_control.locomotion.soccer import RGBA_BLUE, Humanoid
+    model = build_humanoid_models(team_size=1, pitch_grid=1, impratio=impratio)[0][0]
+    model.opt.noslip_iterations, model.opt.tolerance = 0, 0.0
+    assert model.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC                 # rows of a contact: normal, tangent 1, tangent 2
+    obj = mujoco.mjtObj
+    body = lambda name: mujoco.mj_name2id(model, obj.mjOBJ_BODY, name)
+    pose = Humanoid(name='probe', marker_rgba=RGBA_BLUE, walker_id=0, visual=Humanoid.Visual.JERSEY, initializer=None).upright_pose
+    quat = np.asarray(pose.xquat, dtype=np.float64)
+    qpos = model.qpos0.copy()
+    for player, x in (('home0/', -3.0), ('away0/', 3.0)):                   # the free root joint carries the walker's name
+        q = int(model.jnt_qposadr[mujoco.mj_name2id(model, obj.mjOBJ_JOINT, player)])
+        qpos[q:q + 3], qpos[q + 3:q + 7] = (x, 0.0, pose.xpos[2]), quat / np.linalg.norm(quat)
+        model.body_inertia[body(player + 'root')] = 1.0e8
+    ball = int(model.jnt_qposadr[mujoco.mj_name2id(model, obj.mjOBJ_JOINT, 'soccer_ball/')])
+    qpos[ball:ball + 3] = (0.0, 5.0, 0.2)                                   # out of the way
+    joint = model.actuator_trnid[:, 0]
+    mid, half = 0.5 * (model.jnt_range[joint, 0] + model.jnt_range[joint, 1]), 0.5 * (model.jnt_range[joint, 1] - model.jnt_range[joint, 0])
+    data = mujoco.MjData(model)
+    data.qpos[:], data.ctrl[:] = qpos, np.clip(-mid / half, -1.0, 1.0)      # the servo's target is `mid + half * ctrl`
+    feet = [body(f'home0/{side}foot') for side in 'lr']
+    weight = float(model.body_subtreemass[body('home0/')] * -model.opt.gravity[2])
+    names = {f'home0/{side}{part}' for side in 'lr' for part in ('foot', 'toes')}
+    soles = {g for g in range(model.ngeom) if model.body(model.geom_bodyid[g]).name in names}
+    steps = lambda seconds: int(round(seconds / model.opt.timestep))
+    for _ in range(steps(settle)):
+        mujoco.mj_step(model, data)
+    data.xfrc_applied[feet, 0] = pull * weight / len(feet)
+    for _ in range(steps(lead)):
+        mujoco.mj_step(model, data)
+    load, along, force = 0.0, 0.0, np.zeros(6)
+    for _ in range(steps(measure)):
+        mujoco.mj_step(model, data)
+        for c in range(data.ncon):
+            contact = data.contact[c]
+            if (contact.geom1 in soles or contact.geom2 in soles) and contact.efc_address >= 0 and contact.dim >= 3:
+                mujoco.mj_contactForce(model, data, c, force)
+                tangent = data.efc_vel[contact.efc_address + 1:contact.efc_address + 3]       # the foot's speed over the ground, contact frame
+                sign = 1.0 if contact.geom2 in soles else -1.0
+                load += force[0]
+                along += force[0] * sign * (tangent[0] * contact.frame[3] + tangent[1] * contact.frame[6])    # its x part
+    return along / load * 1000, load / steps(measure) / weight
+
+
+def test_higher_impratio_holds_a_pulled_foot():
+    slide, load = _foot_slide(impratio=1)
+    assert slide > 8.0 and 0.95 < load < 1.05                 # measured: 15.3 mm/s
+    slide, load = _foot_slide(impratio=100)
+    assert abs(slide) < 3.0 and 0.95 < load < 1.05            # measured: 0.18 mm/s

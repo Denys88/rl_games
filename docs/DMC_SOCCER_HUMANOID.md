@@ -125,6 +125,7 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 | `report`, `health_every` | False, 2000 | print falls and speed every so many steps |
 | `seed`, `device` | 0, `cuda:0` | the env's own random stream (spawns, reference windows) and where it lives |
 | `noslip_iterations`, `threads` | None, 1 | CPU physics only: MuJoCo's noslip pass (default 5 iterations) and stepping threads |
+| `impratio` | None | ratio of friction to normal contact impedance, MuJoCo's `opt.impratio` (None: the model's own 1.0), for both kinds of physics; above 1 makes a planted foot hold on the GPU physics, which has no noslip pass. See [Feet sliding on the GPU physics](#feet-sliding-on-the-gpu-physics) |
 | `cuda_graph` | True | replay the control step as one CUDA graph |
 
 ## Facts about the model worth knowing
@@ -138,6 +139,39 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 - The pitch has four wall planes 1.2 m beyond the field lines that the players collide with. The goal frame
   is solid.
 - The model's soccer sensors measure in the root body's inertial frame, not the root body frame.
+
+## Feet sliding on the GPU physics
+
+dm_control's model asks for MuJoCo's noslip pass (5 iterations). MuJoCo Warp has no such pass, so with
+`physics: warp` the env runs without it, and a foot that carries weight creeps under a horizontal load: 5 to
+35 mm/s under a pull of 0.2 to 0.8 of body weight, where the noslip pass holds it to 0.1 mm/s or less. Raising
+`impratio` (the model's friction cone is already elliptic) reduces the creep in proportion: 10 gives about
+10 times less, 100 about 100 times less.
+
+The set-up: the model stands on its position servos with its trunk kept from turning, and a horizontal pull
+forward on its two feet, given as a share of its body weight, tries to slide them (foot against pitch has
+friction 1.0, so every pull below 1.0 should be held). Measured is the sliding speed at the foot contacts along
+the pull, on CPU MuJoCo, with the solver's tolerance at 0 for the rows without the noslip pass.
+
+Columns: the pull as a share of body weight. Cells: the sliding speed in mm/s; 0 is a foot that holds.
+
+| setting | 0.2 | 0.4 | 0.6 | 0.8 |
+|---|---|---|---|---|
+| noslip 5, impratio 1 (dm_control's own) | 0.0 | -0.1 | 0.0 | 0.1 |
+| noslip 0, impratio 1 | 5.3 | 15.3 | 26.8 | 35.5 |
+| noslip 0, impratio 10 | 0.7 | 1.5 | 2.7 | 3.6 |
+| noslip 0, impratio 100 | 0.1 | 0.2 | 0.3 | 0.4 |
+
+On MuJoCo Warp the foot bodies moved 5.0 / 16.3 / 27.9 mm/s at impratio 1 and 1.2 / 1.5 / 2.8 mm/s at
+impratio 10, at pulls of 0.2 / 0.4 / 0.6: equal to the CPU at tolerance 0, whose foot bodies moved
+5.0 / 16.3 / 28.0 and 1.2 / 1.5 / 2.8 mm/s.
+
+- **On the CPU, keep the noslip pass.** With `physics: mujoco` leave `noslip_iterations` at its default; with it
+  the contacts slid 0.1 mm/s or less at impratio 10 as well. With `noslip_iterations: 0` and the model's solver
+  tolerance (1e-8) the solver stops early and a higher impratio can make the sliding worse: at a pull of 0.2,
+  6.4 mm/s at impratio 1, 7.8 at 10 and 14.0 at 100.
+- **Limits.** This is a standing humanoid under a steady pull. What `impratio` costs in steps a second and what
+  it does to training are not measured, and the configs do not set it yet.
 
 ## Speed
 

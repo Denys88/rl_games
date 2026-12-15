@@ -32,7 +32,8 @@ from rl_games.envs.dmc_soccer_motion import AMP_FRAME_DIM
 
 SIM_KEYS = ('team_size', 'pitch_scale', 'pitch_grid', 'disable_walker_contacts', 'episode_seconds', 'fall_head_height',
             'fall_root_height', 'physics', 'noslip_iterations', 'threads', 'nconmax', 'njmax', 'cuda_graph',
-            'ball_reach_radius', 'fall_init_prob', 'recovery_episode_prob', 'recovery_steps', 'fall_bank_size', 'recovery_assist')
+            'ball_reach_radius', 'fall_init_prob', 'recovery_episode_prob', 'recovery_steps', 'fall_bank_size', 'recovery_assist',
+            'impratio')
 REWARD_DEFAULTS = {'speed_to_ball': 1.0, 'speed_cap': 4.0, 'head_height': 0.0}
 HEAD_LOW, HEAD_HIGH = 0.1, 1.1      # the head-height term pays nothing on the ground and in full at a runner's lowest
 FAR = 3.0                           # the ball is "far" beyond this many metres: where running is measured
