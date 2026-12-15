@@ -419,6 +419,12 @@ class VectorizedReplayBuffer:
             columns = [c.index_select(0, rows) for c in columns]
         self._write(*columns)
 
+    def clear_pending(self):
+        """Drop the steps waiting in the n-step queue (n_step > 1), for envs that were reset outside
+        an episode end: no window may span the reset. The stored transitions stay."""
+        if self.folder is not None:
+            self.folder.pending.clear()
+
     def _write(self, obs, action, reward, next_obs, done, truncated, discount=None):
         if not self._rounding_checked:
             self._rounding_checked = True
@@ -708,6 +714,16 @@ class MemoryEfficientReplayBuffer:
 
     def can_sample(self):
         return self.size > self.n_step * self.num_envs
+
+    def clear(self):
+        """Forget everything stored, the steps waiting in the n-step queue included: the next add()
+        starts an empty ring. For envs that were reset outside an episode end, which breaks the
+        chain of rows a next obs is read from."""
+        self.folder.pending.clear()
+        self.final_slot.fill_(-1)
+        self._pool_birth[:] = np.iinfo(np.int64).min
+        self._pool_next = 0
+        self.size = self.ptr = self.steps = 0
 
     def sample_batch(self, batch_size, rows=None):
         """Uniform batch on the compute device; obs and next_obs come back as float32."""

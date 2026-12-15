@@ -8,8 +8,8 @@ themselves against each other at fixed intervals. A member that falls behind res
 member's checkpoint, or its own, with mutated hyperparameters: it re-executes itself, or takes the
 change in its running process ([Restart modes](#restart-modes)).
 
-Supported agents: `a2c_continuous` and `a2c_discrete` (PPO). SAC is not supported: the observer
-raises `NotImplementedError` when SAC's `train()` starts.
+Supported agents: `a2c_continuous` and `a2c_discrete` (PPO), and `sac` on one rank
+([SAC members](#sac-members)).
 
 ## Quick start
 
@@ -710,6 +710,36 @@ sets for the relaunch. The train script still calls `wandb.init` itself in the c
 - Stop a member by signalling its whole process tree: after an exec restart, the outer agent's
   SIGKILL escalation no longer reaches the inner workers.
 
+## SAC members
+
+A SAC member (`algo: sac`) runs on one rank. `multi_gpu: True` raises at start: PBT with SAC's
+data-parallel update has not been qualified.
+
+- **An epoch.** SAC's epoch is `num_steps_per_episode` env steps (default 1), with its updates. The
+  observer runs once per epoch, after the updates and before the epoch's frames are added.
+  `interval_steps`, `start_after` and `initial_delay` count frames (or epochs) as for PPO.
+- **What changes in a running learner** (`SACAgent.SET_PARAMS`): `actor_lr`, `critic_lr`,
+  `alpha_lr` and `critic_tau`. A mutation of any other key (`gamma`, `n_step`, `batch_size`, the
+  replay size) restarts the member. Under `lr_schedule: cosine` a changed rate is the schedule's
+  base rate.
+- **The replay buffer stays with the member.** A self-mutation in process leaves it alone. A
+  transfer in process loads the donor's networks, normalizer, optimizers and temperature, resets
+  the envs and keeps the member's own buffer. With `replay_memory_efficient: True` the buffer is
+  emptied and refilled instead: a reset outside an episode end breaks the rows it reads a next obs
+  from.
+- **A restart loses the buffer.** Workspace checkpoints hold none (`save_replay_buffer: True`
+  raises at start), so a restarted member first collects `resume_refill_frames` frames with the
+  restored policy before its first update. Prefer `self_mutation: in_process` and
+  `transfer: in_process`; with restarts, keep `interval_steps` well above the refill.
+- **Learning rates on restore.** The config's `actor_lr`, `critic_lr` and `alpha_lr` are used: the
+  optimizer state would bring the checkpoint's back. Rank 0 prints `restore: the config changes
+  the checkpoint's actor_lr 0.0003 -> 0.0006` when a rate differs from the one the checkpoint was
+  trained with.
+- **Objective.** `rl_games.common.pbt.objectives:episode_return` works: SAC keeps one sum per env,
+  of the shaped rewards.
+- **Do not mutate the update-to-data ratio** (`utd_ratio`, `num_updates_per_step`). PBT compares
+  members at equal frames, so it would select the highest ratio whatever it costs in time.
+
 ## Seeds
 
 - `rl_games.common.pbt.member_seed(seed, policy_idx, stride=1_000_000)` returns
@@ -1089,7 +1119,7 @@ the workspace, the restart command and its payload get plain Python numbers.
 
 ## Extending the observer
 
-**Observer hooks.** `AlgoObserver` has two hooks for PPO agents (SAC calls neither), no-ops by
+**Observer hooks.** `AlgoObserver` has two hooks that PPO and SAC call, no-ops by
 default, which `rl_games.common.pbt.MultiObserver` forwards:
 
 - `before_steps()`: on every rank at the start of every training epoch (`epoch_num` already counts
@@ -1108,7 +1138,7 @@ exit records and in-process transfers need rl_games' `MultiObserver`.
 is declared on `rl_games.interfaces.base_algorithm.BaseAlgorithm`:
 
 - `check_pbt_support()`: called at `after_init`. The default raises `NotImplementedError` naming
-  the algorithm; PPO returns, SAC inherits the default.
+  the algorithm; PPO returns, and so does SAC on one rank.
 - `load_state_in_process(state)`: loads another member's checkpoint into the running learner for
   an in-process transfer and starts its envs, episodes and RNN states over. The default raises.
 - `SET_PARAMS`, the keys `set_param` takes (below; empty by default), and `pbt_state` and
