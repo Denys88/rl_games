@@ -142,7 +142,7 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 
 ## Feet sliding on the GPU physics
 
-dm_control's model asks for MuJoCo's noslip pass (5 iterations). MuJoCo Warp has no such pass, so with
+dm_control's model asks for MuJoCo's noslip pass (5 iterations). MuJoCo Warp 3.12 has no such pass, so with
 `physics: warp` the env runs without it, and a foot that carries weight creeps under a horizontal load: 5 to
 35 mm/s under a pull of 0.2 to 0.8 of body weight, where the noslip pass holds it to about 0.1 mm/s. Raising
 `impratio` (the model's friction cone is already elliptic) reduces the creep in proportion: 10 gives about
@@ -174,8 +174,14 @@ whose foot bodies moved 5.0 / 16.3 / 28.0, 1.2 / 1.5 / 2.8, 1.1 / 0.7 / 1.3 and 
   tolerance (1e-8) the solver stops early and a higher impratio can make the sliding worse: at a pull of 0.2,
   6.4 mm/s at impratio 1, 7.8 at 10 and 14.0 at 100.
 - **Limits.** The sliding speeds are those of a standing humanoid under a steady pull, the speeds below those of
-  random actions: a trained policy's contacts differ. What `impratio` does to training is not measured, and the
-  configs do not set it yet.
+  random actions: a trained policy's contacts differ. What `impratio` does to training is not measured.
+- **The configs.** `humanoid_soccer_run_amp.yaml` and `humanoid_soccer_getup_amp.yaml` set `impratio: 20`: about
+  95% less creep than at 1.0 for 14% to 21% of the simulator's speed (the tables here). The runs reported under
+  Results were trained before that, at 1.0; continuing one of their checkpoints at 20 is not tested.
+- **A newer MuJoCo Warp.** Version 4.1.0 has a noslip solver. This env does not run on it as it is (its data
+  holds quaternions where the rotation matrices read here were). Tried on the bare model, 5 noslip iterations held
+  the feet about as well as impratio 10 and cost about 65% of the physics step's speed (1 iteration: 36%),
+  against 18% for impratio 10 and 22% for 20 in the same measurement, which ran beside another job on the card.
 
 What it costs on the GPU physics: the simulator alone, 4,096 matches (8,192 players) on one RTX PRO 6000
 Blackwell Max-Q, random actions, 200 control steps, twice (the two rounds agree within 1%). Two set-ups: a

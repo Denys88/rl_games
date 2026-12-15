@@ -44,6 +44,7 @@ params:
       action_center: mean_pose         # actions are offsets from the reference clips' mean pose
       disc_obs_steps: 10               # the discriminator sees 0.3 s of motion
       ball_reach_radius: 1.0           # a root within 1 m of the ball: the ball goes somewhere at least 4 m away
+      impratio: 20                     # a planted foot holds: the GPU physics has no noslip pass, and at the model's 1.0 it creeps
       motion:
         min_mean_speed: 2.0            # jog and run clips only (57 clips, 75 s); the default 0.7 lets walks in
       reward:
