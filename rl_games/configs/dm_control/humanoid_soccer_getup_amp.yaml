@@ -53,7 +53,7 @@ params:
       disc_obs_steps: 10               # the discriminator sees 0.3 s of motion
       ball_reach_radius: 1.0           # a root within 1 m of the ball: the ball goes somewhere at least 4 m away
       impratio: 20                     # a planted foot holds: the GPU physics has no noslip pass, and at the model's 1.0 it creeps
-      ball_damp_ratio: 0.1             # a lively ball: about 0.6 of a 2 m drop comes back; 0.4 is dm_control's ball (a sixth)
+      ball_damp_ratio: 0.2             # a ball that bounces: about 0.4 of a 2 m drop comes back; 0.4 is dm_control's ball (a sixth)
       motion:
         min_mean_speed: 2.0            # jog and run clips only (57 clips, 75 s); the default 0.7 lets walks in
       fall_init_prob: 0.1              # ASE: this share of episodes starts on the ground

@@ -44,7 +44,7 @@ REACH_CLEARANCE = 4.0               # a ball that was reached is put at least th
 REACH_MARGIN = 0.5                  # players and balls are placed this far beyond reach of each other
 ASSIST_HEAD_FULL, ASSIST_HEAD_NONE = 0.5, 1.0      # m: where the recovery assist is whole and where it is gone
 CLOCK_RESTART_STEPS = 10000         # float32 simulation time is set back to zero this often
-BALL_DAMP_RATIO = 0.1               # the ball's default: about 0.6 of a 2 m drop comes back (dm_control's 0.4: a sixth)
+BALL_DAMP_RATIO = 0.2               # the ball's default: about 0.4 of a 2 m drop comes back (dm_control's 0.4: a sixth)
 BALL_TIME_CONST = 0.02              # dm_control's ball: the time constant of its contacts (solref), seconds
 BALL_HARDNESS = 0.008               # time constant x damping ratio of dm_control's regulation ball (0.02 s x 0.4)
 MIN_BALL_DAMP_RATIO = 0.02          # tested down to here: every bounce lower than the one before
@@ -187,7 +187,7 @@ class HumanoidSoccerSim:
     defaults). physics: 'warp' (the GPU) or 'mujoco' (the CPU reference, float64). nconmax and njmax: contact
     and constraint room per match on the GPU (default 32 and 100 a player). impratio: MuJoCo's `opt.impratio`
     for both kinds of physics (None: the model's 1.0); above 1 a planted foot slides less on the GPU, which has
-    no noslip pass. ball_damp_ratio: the damping ratio of the ball's contacts, 0.1 by default (about 0.6 of a 2 m
+    no noslip pass. ball_damp_ratio: the damping ratio of the ball's contacts, 0.2 by default (about 0.4 of a 2 m
     drop comes back); 0.4 is dm_control's regulation ball unchanged (about a sixth). See `ball_solref`."""
 
     def __init__(self, num_matches, motion=None, team_size=1, device='cuda:0', seed=0, pitch_scale=1.0, pitch_grid=4,

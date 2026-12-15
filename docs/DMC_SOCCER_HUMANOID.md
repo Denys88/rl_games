@@ -126,7 +126,7 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 | `seed`, `device` | 0, `cuda:0` | the env's own random stream (spawns, reference windows) and where it lives |
 | `noslip_iterations`, `threads` | None, 1 | CPU physics only: MuJoCo's noslip pass (default 5 iterations) and stepping threads |
 | `impratio` | None | ratio of friction to normal contact impedance, MuJoCo's `opt.impratio` (None: the model's own 1.0), for both kinds of physics; above 1 makes a planted foot hold on the GPU physics, which has no noslip pass. See [Feet sliding on the GPU physics](#feet-sliding-on-the-gpu-physics) |
-| `ball_damp_ratio` | 0.1 | damping ratio of the ball's contacts with the ground, the walls and the players: lower is livelier. 0.1 gives back about 0.6 of a 2 m drop; 0.4 is dm_control's regulation ball unchanged (about a sixth). At least 0.02. See [The ball's bounce](#the-balls-bounce) |
+| `ball_damp_ratio` | 0.2 | damping ratio of the ball's contacts with the ground, the walls and the players: lower is livelier. 0.2 gives back about 0.4 of a 2 m drop, 0.1 about 0.6; 0.4 is dm_control's regulation ball unchanged (about a sixth). At least 0.02. See [The ball's bounce](#the-balls-bounce) |
 | `cuda_graph` | True | replay the control step as one CUDA graph |
 
 ## Facts about the model worth knowing
@@ -208,8 +208,8 @@ both runs at impratio 100 with the players left lying, and one run at impratio 1
 
 The ball is dm_control's regulation ball (radius 0.117 m, 0.45 kg). Its contacts are a spring and damper that
 MuJoCo describes by a time constant and a damping ratio (`solref`); dm_control sets 0.02 s and 0.4, and such a ball
-gives back a sixth of a 2 m drop. `ball_damp_ratio` sets the ratio; the env's default is 0.1, a ball that gives
-back about 0.6 of that drop. The ball has contact priority 1, so its setting is the one used in every contact
+gives back a sixth of a 2 m drop. `ball_damp_ratio` sets the ratio; the env's default is 0.2, a ball that gives
+back about 0.4 of that drop. The ball has contact priority 1, so its setting is the one used in every contact
 it has.
 
 What comes back of a drop: the ball let go at rest with its underside 1 m and 2 m above the pitch, in the env's
@@ -220,11 +220,13 @@ goes with it; the top of the first bounce from each height, in metres and as a s
 |---|---|---|---|
 | 0.4 (dm_control's ball) | 0.02 s | 0.06 m (6%) | 0.33 m (16%) |
 | 0.3 | 0.027 s | 0.13 m (13%) | 0.46 m (23%) |
-| 0.2 | 0.04 s | 0.24 m (24%) | 0.75 m (38%) |
-| 0.1 (the default) | 0.08 s | 0.51 m (51%) | 1.21 m (61%) |
+| 0.2 (the default) | 0.04 s | 0.24 m (24%) | 0.75 m (38%) |
+| 0.1 | 0.08 s | 0.51 m (51%) | 1.21 m (61%) |
 | 0.05 | 0.16 s | 0.73 m (73%) | 1.47 m (74%) |
 
-At 0.1 the second bounce is 0.26 m and 0.63 m, and every bounce is lower than the one before, down to 0.02 too.
+At 0.2 the second bounce is 0.08 m and 0.25 m, at 0.1 it is 0.26 m and 0.63 m; every bounce is lower than the one
+before, down to 0.02 too. The default was 0.1 at first; in match videos of the BoxHead soccer env that ball looked
+too jumpy, and 0.2 was chosen for both envs.
 On the GPU physics the first bounces are the same to the millimetre at 0.4 and 0.1 (0.060 and 0.329 m; 0.511
 and 1.212 m).
 
@@ -235,11 +237,11 @@ and 1.212 m).
   constant stays 0.02 s, and below 0.4 it is 0.008 / ratio: the contact keeps the regulation ball's hardness
   and loses only damping.
 - **`ball_damp_ratio: 0.4`** builds the same models as before the option, array for array.
-- **Limits.** The runs reported under Results were trained with dm_control's 0.4. Training with the lively ball
+- **Limits.** The runs reported under Results were trained with dm_control's 0.4. Training with a ball other than 0.4
   is not tested, nor is continuing a checkpoint trained at 0.4 on it. In `humanoid_soccer_run_amp.yaml` and
   `humanoid_soccer_getup_amp.yaml` the ball is put somewhere else when a player's root comes within 1 m of it
   (`ball_reach_radius`), so in those two tasks the players rarely touch the ball; both configs name
-  `ball_damp_ratio: 0.1`. The bounce off a wall, off the goal frame and off a player is not measured.
+  `ball_damp_ratio: 0.2`. The bounce off a wall, off the goal frame and off a player is not measured.
 
 ## Speed
 
