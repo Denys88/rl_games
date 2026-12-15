@@ -146,7 +146,8 @@ dm_control's model asks for MuJoCo's noslip pass (5 iterations). MuJoCo Warp has
 `physics: warp` the env runs without it, and a foot that carries weight creeps under a horizontal load: 5 to
 35 mm/s under a pull of 0.2 to 0.8 of body weight, where the noslip pass holds it to about 0.1 mm/s. Raising
 `impratio` (the model's friction cone is already elliptic) reduces the creep in proportion: 10 gives about
-10 times less, 100 about 100 times less.
+10 times less, 100 about 100 times less. MuJoCo's [modeling guide](https://mujoco.readthedocs.io/en/stable/modeling.html)
+names elliptic cones with impratio 10 as the value to start from, and 10 to 100 for legged locomotion.
 
 The set-up: the model stands on its position servos with its trunk kept from turning, and a horizontal pull
 forward on its two feet, given as a share of its body weight, tries to slide them (foot against pitch has
@@ -160,14 +161,16 @@ Columns: the pull as a share of body weight. Cells: the sliding speed in mm/s; 0
 | noslip 5, impratio 1 (dm_control's own) | 0.0 | -0.1 | 0.0 | 0.1 |
 | noslip 0, impratio 1 | 5.3 | 15.3 | 26.8 | 35.5 |
 | noslip 0, impratio 10 | 0.7 | 1.5 | 2.7 | 3.6 |
+| noslip 0, impratio 20 | 0.4 | 0.8 | 1.3 | 1.8 |
+| noslip 0, impratio 50 | 0.2 | 0.3 | 0.5 | 0.8 |
 | noslip 0, impratio 100 | 0.1 | 0.2 | 0.3 | 0.4 |
 
-On MuJoCo Warp the foot bodies moved 5.0 / 16.3 / 27.9 mm/s at impratio 1 and 1.2 / 1.5 / 2.8 mm/s at
-impratio 10, at pulls of 0.2 / 0.4 / 0.6: equal to the CPU at tolerance 0, whose foot bodies moved
-5.0 / 16.3 / 28.0 and 1.2 / 1.5 / 2.8 mm/s.
+On MuJoCo Warp the foot bodies moved 5.0 / 16.3 / 27.9 mm/s at impratio 1, 1.2 / 1.5 / 2.8 at 10,
+1.1 / 0.7 / 1.3 at 20 and 1.1 / 0.1 / 0.1 at 50, at pulls of 0.2 / 0.4 / 0.6: equal to the CPU at tolerance 0,
+whose foot bodies moved 5.0 / 16.3 / 28.0, 1.2 / 1.5 / 2.8, 1.1 / 0.7 / 1.3 and 1.1 / 0.1 / 0.1 mm/s.
 
 - **On the CPU, keep the noslip pass.** With `physics: mujoco` leave `noslip_iterations` at its default; with it
-  the contacts slid 0.1 mm/s or less at impratio 10 as well. With `noslip_iterations: 0` and the model's solver
+  the contacts slid 0.1 mm/s or less at impratio 10 and 20, and 0.15 or less at 50. With `noslip_iterations: 0` and the model's solver
   tolerance (1e-8) the solver stops early and a higher impratio can make the sliding worse: at a pull of 0.2,
   6.4 mm/s at impratio 1, 7.8 at 10 and 14.0 at 100.
 - **Limits.** The sliding speeds are those of a standing humanoid under a steady pull, the speeds below those of
@@ -175,21 +178,24 @@ impratio 10, at pulls of 0.2 / 0.4 / 0.6: equal to the CPU at tolerance 0, whose
   configs do not set it yet.
 
 What it costs on the GPU physics: the simulator alone, 4,096 matches (8,192 players) on one RTX PRO 6000
-Blackwell Max-Q, random actions, 200 control steps, twice (the two rounds agree within 3%). Two set-ups: a
+Blackwell Max-Q, random actions, 200 control steps, twice (the two rounds agree within 1%). Two set-ups: a
 player that falls is put back on a reference frame (the default), or left lying (`recovery_episode_prob: 1`).
 MuJoCo Warp iterates its solver until the slowest match is done, and a higher impratio needs more iterations.
+Most of the cost comes with the first step from 1 to 10; from 10 to 20 it is 2 to 3 points more.
 
 Columns: the set-up. Cells: player steps a second, the change against impratio 1, and in brackets the solver's
 iterations (mean over the matches; the largest seen; the limit is 100).
 
 | impratio | players put back when they fall | players left lying |
 |---|---|---|
-| 1 | 101,900 (3.2; 14) | 87,900 (4.7; 14) |
-| 10 | 89,400, -12% (3.6; 16) | 72,700, -17% (5.6; 21) |
-| 100 | 79,900, -22% (3.9; 19) | 65,500, -25% (6.0; 23) |
+| 1 | 103,400 (3.2; 13) | 90,800 (4.7; 15) |
+| 10 | 91,300, -11.7% (3.6; 16) | 74,900, -17.5% (5.6; 21) |
+| 20 | 88,900, -14.0% (3.7; 16) | 72,200, -20.5% (5.7; 24) |
+| 50 | 85,200, -17.6% (3.8; 20) | 69,500, -23.4% (5.9; 25) |
+| 100 | 82,300, -20.4% (3.9; 19) | 68,100, -25.1% (6.0; 24) |
 
-No match diverged in these runs; at impratio 100 one match of the 4,096 hit the line search's iteration limit
-once.
+No match diverged in these runs. A match reached the line search's iteration limit in three of the twenty runs:
+both runs at impratio 100 with the players left lying, and one run at impratio 1 during its warm-up.
 
 ## Speed
 
