@@ -14,8 +14,11 @@ import numpy as np
 def episode_return(infos, done_indices, num_agents, algo):
     """The undiscounted return of each env's finished episode: the learner's running reward sum
     (`algo.current_rewards`, first reward head), read before the learner resets it; per env, the
-    mean over its agents. Any backend (MuJoCo, envpool, mjlab, Isaac Lab, gym)."""
-    rewards = algo.current_rewards[:, 0]
+    mean over its agents. Any backend (MuJoCo, envpool, mjlab, Isaac Lab, gym). SAC keeps one sum
+    per env, of the shaped rewards."""
+    rewards = algo.current_rewards
+    if rewards.dim() > 1:
+        rewards = rewards[:, 0]
     if num_agents > 1:
         rewards = rewards.view(-1, num_agents).mean(dim=1)
     return rewards
