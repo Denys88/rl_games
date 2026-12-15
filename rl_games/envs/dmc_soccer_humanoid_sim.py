@@ -44,6 +44,19 @@ REACH_CLEARANCE = 4.0               # a ball that was reached is put at least th
 REACH_MARGIN = 0.5                  # players and balls are placed this far beyond reach of each other
 ASSIST_HEAD_FULL, ASSIST_HEAD_NONE = 0.5, 1.0      # m: where the recovery assist is whole and where it is gone
 CLOCK_RESTART_STEPS = 10000         # float32 simulation time is set back to zero this often
+BALL_DAMP_RATIO = 0.1               # the ball's default: about 0.6 of a 2 m drop comes back (dm_control's 0.4: a sixth)
+BALL_TIME_CONST = 0.02              # dm_control's ball: the time constant of its contacts (solref), seconds
+BALL_HARDNESS = 0.008               # time constant x damping ratio of dm_control's regulation ball (0.02 s x 0.4)
+MIN_BALL_DAMP_RATIO = 0.02          # tested down to here: every bounce lower than the one before
+
+
+def ball_solref(ratio):
+    """MuJoCo's (time constant, damping ratio) for the ball's contacts. From dm_control's 0.4 up the time constant
+    stays 0.02 s, so 0.4 is the regulation ball as it comes. MuJoCo's contact stiffness goes with
+    1 / (time constant x ratio)^2: lowering the ratio alone makes the contact stiffer, until it lasts fewer
+    physics steps than it takes to resolve and the ball gains height on every bounce. So below 0.4 the time
+    constant grows as the ratio falls: the contact keeps the regulation ball's hardness and loses only damping."""
+    return (BALL_TIME_CONST, ratio) if ratio * BALL_TIME_CONST >= BALL_HARDNESS else (BALL_HARDNESS / ratio, ratio)
 
 
 def obs_layout(team_size):
@@ -63,12 +76,16 @@ def obs_layout(team_size):
 
 
 def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_walker_contacts=True, noslip_iterations=None,
-                          impratio=None):
+                          impratio=None, ball_damp_ratio=BALL_DAMP_RATIO):
     """dm_control's humanoid soccer model compiled for every pitch size of the grid: a list of MjModel that
     differ only in the pitch, and each one's pitch half sizes. impratio overrides the model's own 1.0: MuJoCo's
-    `opt.impratio`, the ratio of friction to normal contact impedance."""
+    `opt.impratio`, the ratio of friction to normal contact impedance. ball_damp_ratio is the damping ratio of the
+    ball's contacts with the ground, the walls and the players (the ball has contact priority 1, so its setting is
+    the one used): lower is livelier, 0.4 is dm_control's regulation ball unchanged (see `ball_solref`)."""
     if impratio is not None and not float(impratio) > 0:
         raise ValueError(f'impratio: above 0, got {impratio!r}')
+    if not float(ball_damp_ratio) >= MIN_BALL_DAMP_RATIO:
+        raise ValueError(f'ball_damp_ratio: at least {MIN_BALL_DAMP_RATIO}, got {ball_damp_ratio!r}')
     from dm_control.locomotion import soccer
     from dm_control.locomotion.soccer import (MINI_FOOTBALL_GOAL_SIZE, MINI_FOOTBALL_MAX_AREA_PER_HUMANOID,
                                               MINI_FOOTBALL_MIN_AREA_PER_HUMANOID, RGBA_BLUE, RGBA_RED, Humanoid,
@@ -83,8 +100,9 @@ def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_wa
     arena = RandomizedPitch(min_size=_area_to_size(MINI_FOOTBALL_MIN_AREA_PER_HUMANOID * count) * pitch_scale,
                             max_size=_area_to_size(MINI_FOOTBALL_MAX_AREA_PER_HUMANOID * count) * pitch_scale,
                             randomizer=ratios, keep_aspect_ratio=False, field_box=True, goal_size=MINI_FOOTBALL_GOAL_SIZE)
-    task = MultiturnTask(players=players, arena=arena, ball=regulation_soccer_ball(),
-                         disable_walker_contacts=disable_walker_contacts)
+    ball = regulation_soccer_ball()
+    ball.geom.solref = ball_solref(float(ball_damp_ratio))
+    task = MultiturnTask(players=players, arena=arena, ball=ball, disable_walker_contacts=disable_walker_contacts)
     cells = [(i + 0.5) / pitch_grid for i in range(pitch_grid)]
     root = task.root_entity.mjcf_model
     models, sizes = [], []
@@ -169,13 +187,15 @@ class HumanoidSoccerSim:
     defaults). physics: 'warp' (the GPU) or 'mujoco' (the CPU reference, float64). nconmax and njmax: contact
     and constraint room per match on the GPU (default 32 and 100 a player). impratio: MuJoCo's `opt.impratio`
     for both kinds of physics (None: the model's 1.0); above 1 a planted foot slides less on the GPU, which has
-    no noslip pass."""
+    no noslip pass. ball_damp_ratio: the damping ratio of the ball's contacts, 0.1 by default (about 0.6 of a 2 m
+    drop comes back); 0.4 is dm_control's regulation ball unchanged (about a sixth). See `ball_solref`."""
 
     def __init__(self, num_matches, motion=None, team_size=1, device='cuda:0', seed=0, pitch_scale=1.0, pitch_grid=4,
                  disable_walker_contacts=True, episode_seconds=10.0, fall_head_height=0.9, fall_root_height=0.55,
                  physics='warp', noslip_iterations=None, threads=1, nconmax=None, njmax=None, cuda_graph=True,
                  ball_reach_radius=0.0, fall_init_prob=0.0, recovery_episode_prob=0.0, recovery_steps=0, fall_bank_size=1024,
-                 recovery_motion=None, recovery_init_prob=0.0, recovery_assist=0.0, impratio=None):
+                 recovery_motion=None, recovery_init_prob=0.0, recovery_assist=0.0, impratio=None,
+                 ball_damp_ratio=BALL_DAMP_RATIO):
         if physics not in ('warp', 'mujoco'):
             raise ValueError(f"physics: 'warp' or 'mujoco', got {physics!r}")
         for name, value in (('fall_init_prob', fall_init_prob), ('recovery_episode_prob', recovery_episode_prob),
@@ -208,6 +228,7 @@ class HumanoidSoccerSim:
         self.max_steps = int(math.ceil(episode_seconds / CONTROL_TIMESTEP - 1e-9))
         self.fall_head_height, self.fall_root_height = fall_head_height, fall_root_height
         self.ball_reach_radius = float(ball_reach_radius)
+        self.ball_damp_ratio = float(ball_damp_ratio)
         # nobody is placed within reach of the ball, nor a ball within reach of a player
         self._ball_clearance = self.ball_reach_radius + REACH_MARGIN if self.ball_reach_radius > 0 else 0.0
         self.min_history = 0                    # frames a spawn frame must have before it in its clip
@@ -215,7 +236,7 @@ class HumanoidSoccerSim:
         device = torch.device(device if physics == 'warp' else 'cpu')
 
         models, sizes = build_humanoid_models(team_size, pitch_scale, pitch_grid, disable_walker_contacts,
-                                              0 if physics == 'warp' else noslip_iterations, impratio)
+                                              0 if physics == 'warp' else noslip_iterations, impratio, ball_damp_ratio)
         self.mj_models, self.mj_model = models, models[0]
         self.layout = lay = HumanoidLayout(self.mj_model, team_size, device)
         self.player_weight = float(self.mj_model.body_subtreemass[int(lay.root_body[0])] * -self.mj_model.opt.gravity[2])    # N
