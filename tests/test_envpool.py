@@ -96,3 +96,53 @@ def test_real_envpool_myosuite_guard():
             env = Envpool('', 2, env_name=MYO_ID)
     assert env.reset().shape[0] == 2
     Envpool('', 2, env_name='HalfCheetah-v4')  # non-MyoSuite: no guard on any version
+
+
+def test_reset_starts_every_score_over(monkeypatch):
+    """An explicit reset (a PBT in-process transfer resets every env) ends the games in progress:
+    their points must not carry into the next episode's infos['scores']."""
+    _stub_envpool(monkeypatch, '1.2.6')
+    env = Envpool('', 3, env_name='Breakout-v5')
+    env.env.reset = lambda ids: (np.zeros((3, 9), np.float32), {})
+    env.scores[:] = [4.0, 0.0, 7.0]
+    env.reset()
+    assert not env.scores.any()
+    env._set_scores({'reward': np.array([1.0, 0.0, 2.0])}, np.zeros(3, dtype=bool))
+    assert env.returned_scores.tolist() == [1.0, 0.0, 2.0]
+
+
+def test_time_limit_ends_the_game_score(monkeypatch):
+    """With episodic_life the score runs across lives to the game's end. A game cut off by the time
+    limit ends with lives left, and envpool restarts it: its points must not carry into the next game."""
+    _stub_envpool(monkeypatch, '1.2.6')
+    env = Envpool('', 3, env_name='Breakout-v5', has_lives=True)
+    no = np.zeros(3, dtype=bool)
+    env._set_scores({'reward': np.array([5.0, 5.0, 5.0]), 'lives': np.array([2, 2, 2]), 'time_outs': no}, no)
+    infos = {'reward': np.array([1.0, 1.0, 1.0]), 'lives': np.array([0, 2, 2]),
+             'time_outs': np.array([False, True, False])}
+    env._set_scores(infos, np.array([True, True, False]))
+    assert infos['scores'].tolist() == [6.0, 6.0, 6.0]        # each game's final (or running) score
+    assert env.scores.tolist() == [0.0, 0.0, 6.0]             # game over and time limit start over
+
+
+def test_default_observer_scores_a_game_the_time_limit_ends(monkeypatch):
+    """A game cut off by the time limit ends with lives left: the default observer records its score
+    as it does at game over (the wrapper starts the score over at both)."""
+    import torch
+
+    from rl_games.common.algo_observer import DefaultAlgoObserver
+
+    _stub_envpool(monkeypatch, '1.2.6')
+    env = Envpool('', 2, env_name='Breakout-v5', has_lives=True)
+    observer = DefaultAlgoObserver()
+    observer.after_init(types.SimpleNamespace(games_to_track=100, ppo_device='cpu', writer=None, num_agents=1))
+    steps = [([10, 0], [3, 3], [False, False], [False, False]),      # reward, lives, time_outs, dones
+             ([0, 0], [3, 3], [True, False], [True, False]),         # env 0: the time limit ends a game of 10
+             ([5, 0], [3, 3], [False, False], [False, False]),
+             ([0, 0], [0, 3], [False, False], [True, False])]        # env 0: game over ends a game of 5
+    for reward, lives, time_outs, dones in steps:
+        infos = {'reward': np.array(reward, np.float32), 'lives': np.array(lives), 'time_outs': np.array(time_outs)}
+        env._set_scores(infos, np.array(dones))
+        observer.process_infos(infos, torch.nonzero(torch.tensor(dones)).flatten())
+    assert observer.game_scores.current_size == 2
+    assert float(observer.game_scores.get_mean()) == 7.5
