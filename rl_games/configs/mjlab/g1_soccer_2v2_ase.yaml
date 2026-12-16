@@ -1,0 +1,170 @@
+# G1 soccer, 2v2, on skills trained with ASE: the last of the three runs of the ASE path
+# (g1_skills_ase.yaml: skills with no game; g1_soccer_controller_ase.yaml: drills on them; this one).
+# It starts from the drills controller, widened to this observation, as the AMP 2v2 run does:
+#
+#   python -m rl_games.envs.mjlab_soccer_tools widen --checkpoint <drills>.pth --out runs/g1_controller_ase_wide.pth
+#   cd <repo> && LD_LIBRARY_PATH=/usr/lib/wsl/lib ~/venvs/mjlab_g1/bin/python runner.py --train \
+#       --file rl_games/configs/mjlab/g1_soccer_2v2_ase.yaml --checkpoint runs/g1_controller_ase_wide.pth
+#
+# The network is the drills' `skills_actor` (a head that names a skill vector on top of the skills run's actor);
+# the skills go on at a tenth of every step, the head at the full step. The reward starts as the drills' and goes
+# by schedule to the one the AMP team (run g1v4) ended on. A 2v2 run straight from the skills, without the
+# drills, did not learn to go to the ball in 300M frames (run g1a1): a team reward and -150 for goals it could
+# not yet prevent taught the head nothing. See docs/MJLAB_G1_SOCCER.md and docs/AMP.md.
+params:
+  seed: 7
+  algo:
+    name: amp_continuous             # style and task; the skill reward and the encoder belong to the skills run
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: skills_actor
+    separate: True
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: random_uniform_initializer
+          a: -0.01
+          b: 0.01
+        sigma_init:
+          name: const_initializer
+          val: -2.996                         # action std 0.05, as the skills run's; kept by amp.freeze_sigma
+        fixed_sigma: True
+    mlp:                                      # the skills' actor: as in g1_skills_ase.yaml, or the checkpoint does not load
+      units: [1024, 512]
+      activation: relu
+      initializer:
+        name: default
+    skills:
+      checkpoint: runs/g1_skills_ase/nn/g1_skills_ase.pth
+      proprio_dim: 465                        # the robot's own sensors: the first numbers of the observation
+      latent_dim: 64
+      high_units: [1024, 512]                 # the head that names the skill
+
+  config:
+    name: g1_soccer_2v2_ase
+    full_experiment_name: g1_soccer_2v2_ase  # so that the checkpoints are in runs/g1_soccer_2v2_ase/nn (league.ckpt_dir)
+    env_name: mjlab_soccer
+    env_config:
+      team_size: 2                     # two against two
+      opponent: league                 # the policy plays the home team only
+      league:
+        start: runs/g1_controller_ase_wide.pth      # the checkpoint the run starts from: the drills controller, widened
+        ckpt_dir: runs/g1_soccer_2v2_ase/nn
+        types: [latest, latest, latest, start]      # by scene: this run's newest checkpoint, and the drills controller in a quarter
+        refresh: 2000                               # steps between looks into ckpt_dir
+      episode_seconds: 30.0            # a match; nothing else ends one, and nobody is put back after a fall
+      disc_obs_steps: 10               # the discriminator sees 0.2 s of motion
+      demo_share: 0.3                  # of the reference windows are from the get-up clips
+      motion:
+        min_forward_speed:
+          locomotion: 0.3              # walk, run and sprint frames going forward at 0.3 m/s or more
+        min_upright_speed:
+          get_up: 0.3                  # get-up frames on the floor, rising or walking; none standing about
+      spawn:
+        lying: 0.3                     # this share of starts is on the floor
+        get_up: 0.2                    # and this one on a frame of a get-up clip; the rest on a walk, run or sprint frame
+        ball_ahead: 0.8                # of those walking starts, this share faces the ball
+      reward:                          # the drills' at first (the critic comes with the controller), all times `scale`
+        scale: 0.1
+        goal: 150.0
+        concede: 150.0                 # a conceded goal costs what a goal pays (Denys, 13 Dec)
+        ball_to_goal: 2.0
+        to_ball: 1.0
+        time: 0.05
+        upright: 1.5
+        floor: 0.0                     # see the schedule
+        floor_grace: 3.0               # seconds
+        action_rate: 2.0
+        joint_limit: 1.0
+        face: 0.5
+        face_ball: 1.0
+      reward_schedule:                 # to what the AMP team ended on (Denys, 13 and 14 Dec), by env step of this run
+        start: 8000                    # (8,192 frames each; `widen` starts the count anew): from 66M to 393M frames.
+        steps: 40000                   # A goal 150 and a conceded goal -150, nothing for standing, and a player off its
+        to: {goal: 1500.0, concede: 1500.0, to_ball: 0.25, upright: 0.0, floor: 1.5}      # feet for more than 3 s on end pays for every further step
+      randomize: True
+      pushes: True
+      noise: True
+      report: 2000
+      device: cuda:0
+    device: cuda:0
+    device_name: cuda:0
+    num_actors: 8192             # home players: 4,096 scenes of four robots
+
+    reward_shaper:
+      scale_value: 1.0
+    normalize_input: False       # skills_actor normalises inside: the head's input with its own running statistics,
+    normalize_value: True        # the skills' with the skills run's
+    normalize_advantage: True
+    value_bootstrap: True
+    clip_actions: False          # the env clamps to [-1, 1]
+    bounds_loss_coef: 10
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 5
+    ppo: True
+    e_clip: 0.2
+    clip_value: False
+    critic_coef: 5
+    entropy_coef: 0.0
+    learning_rate: 5e-5
+    lr_schedule: None
+    kl_threshold: 0.008
+    gamma: 0.995
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: False
+
+    # The critic sees what the robot cannot measure; it comes with the drills controller.
+    central_value_config:
+      minibatch_size: 32768
+      mini_epochs: 5
+      learning_rate: 5e-5
+      kl_threshold: 0.008
+      clip_value: False
+      normalize_input: True
+      truncate_grads: False
+      network:
+        name: actor_critic
+        central_value: True
+        mlp:
+          units: [1024, 512]
+          activation: relu
+          initializer:
+            name: default
+
+    amp:
+      disc_units: [1024, 512]
+      disc_optimizer: sgd
+      disc_learning_rate: 2.5e-4
+      disc_weight_decay: 1.0e-4
+      disc_epochs: 2
+      disc_minibatch_size: 16384
+      disc_buffer_size: 200000
+      disc_replay_samples: 1000
+      disc_logit_reg: 0.01
+      disc_grad_penalty: 5.0
+      disc_reward_scale: 2.0
+      task_reward_weight: 1.0
+      disc_reward_weight: 0.3
+      freeze_sigma: True
+      disc_reward_schedule: {to: 0.15, start_frame: 196608000, frames: 491520000}   # as the AMP team's
+      restore_warmup_epochs: 50        # the policy waits while the critic meets the new game: every robot has just been spawned
+      controller_lr_scale: 0.1         # the skills' weights (actor_mlp, mu) take a tenth of every step; the head takes the full step
+      norm_adv_clip: 4.0               # a goal pays 150 times a step: without the clamp one goal wrecked the policy
+
+    games_to_track: 4096
+    max_frames: 2000000000
+    max_epochs: -1
+    save_best_after: 50
+    save_frequency: 100          # the league's opponents come from these
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True

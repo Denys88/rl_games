@@ -1,0 +1,170 @@
+# G1 skills with ASE (adversarial skill embeddings): the low-level policy of an ASE controller.
+#
+# One G1 alone, no game in its observation or its reward. It is shown a latent skill vector and is paid for moving
+# like the LAFAN1 clips (style, as AMP) and for moving so that an encoder can tell which latent it was shown
+# (skill): the latents become walking, running, turning, getting up. A high-level policy that outputs the latent
+# is trained on the drills and on 2v2 afterwards. See docs/AMP.md (ASE) and docs/MJLAB_G1_SOCCER.md.
+#
+#   cd <repo> && LD_LIBRARY_PATH=/usr/lib/wsl/lib ~/venvs/mjlab_g1/bin/python runner.py --train \
+#       --file rl_games/configs/mjlab/g1_skills_ase.yaml
+params:
+  seed: 7
+  algo:
+    name: ase_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: True
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: random_uniform_initializer   # MimicKit: actor_init_output_scale 0.01
+          a: -0.01
+          b: 0.01
+        sigma_init:
+          name: const_initializer
+          val: -2.996                         # action std 0.05 (0.1 rad at a hip or knee target); kept by amp.freeze_sigma
+        fixed_sigma: True
+    mlp:
+      units: [1024, 512]
+      activation: relu
+      initializer:
+        name: default
+
+  config:
+    name: g1_skills_ase
+    env_name: mjlab_soccer
+    env_config:
+      team_size: 0                     # one player alone on the pitch
+      game_obs: False                  # the skills know no game: the policy sees the robot's own sensors and the latent
+      wall_margin: 100.0               # the players' walls 100 m outside the lines: a robot that sees no pitch walks blind,
+                                       # and with them at 2.5 m half of the robots stood at a wall after 15 s (run ase2)
+      latent:                          # ASE: a skill vector for every player, the last numbers of its observation
+        dim: 64
+        seconds: [0.0, 5.0]            # a new one after this long (MimicKit's latent_time_min/max), and at a new match
+      episode_seconds: 30.0            # a match; nothing else ends one, and nobody is put back after a fall
+      disc_obs_steps: 10               # the discriminator sees 0.2 s of motion
+      demo_share: 0.3                  # of the reference windows are from the get-up clips
+      motion:                          # standing still is cut from the reference clips (as MimicKit's one walking clip
+        min_forward_speed:             # has none): with it in style the robot stood for 700M steps; without it, it walks
+          locomotion: 0.3              # walk, run and sprint frames going forward at 0.3 m/s or more
+        min_upright_speed:
+          get_up: 0.3                  # get-up frames on the floor, rising or walking; none standing about
+      spawn:
+        lying: 0.3                     # this share of starts is on the floor (a bank of dropped players). 0.2 until
+                                       # 1.7B steps: once it fell only once a minute the get-up slipped from 90% to 82%
+        get_up: 0.2                    # and this one on a frame of a get-up clip; the rest on a walk, run or sprint frame
+      assist:                          # an upward pull on the torso of a player that is down, in weights of a player,
+        start: 0.5                     # fading to nothing over this many steps; no measure is taken with it on.
+        steps: 40000                   # A checkpoint keeps how far the fade has come, so a continued run does not start it again
+      reward:                          # no game: what is left keeps the robot on its feet and its motors within reach
+        scale: 0.1
+        goal: 0.0
+        concede: 0.0
+        ball_to_goal: 0.0
+        to_ball: 0.0
+        time: 0.0
+        face: 0.0
+        face_ball: 0.0
+        upright: 1.5                   # the pelvis' height. Kept: lying is in style (the get-up clips), standing still is
+        floor: 3.0                     # a robot off its feet for more than `floor_grace` seconds pays this a step. Lying is in
+        floor_grace: 3.0               # style (the get-up clips) and the encoder reads the latent off a robot on the floor as
+                                       # easily as off one that walks: without this the first run lay down for 500M steps
+                                       # not, so that without it a skill may be to lie on the floor
+        action_rate: 2.0               # the mean squared change of the action
+        joint_limit: 1.0               # rad past a joint's soft limit, summed over the joints
+      randomize: True                  # mjlab's randomisation of the G1: foot friction, encoder bias, the torso's centre of mass
+      pushes: True                     # a shove every 5 to 10 s
+      noise: True                      # mjlab's noise on the robot's own sensors
+      report: 2000                     # steps between report lines
+      device: cuda:0
+    device: cuda:0
+    device_name: cuda:0
+    num_actors: 8192             # players = scenes here (351k robot steps a second of physics on a 5090; 4,096: 228k)
+
+    reward_shaper:
+      scale_value: 1.0
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    clip_actions: False          # the env clamps to [-1, 1]
+    bounds_loss_coef: 10
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 5
+    ppo: True
+    e_clip: 0.2
+    clip_value: False
+    critic_coef: 5
+    entropy_coef: 0.0
+    learning_rate: 5e-5
+    lr_schedule: None
+    kl_threshold: 0.008
+    gamma: 0.995                 # Viktor's
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: False
+
+    # The critic sees what the robot cannot measure (its linear velocity and height); it is not needed on the robot.
+    central_value_config:
+      minibatch_size: 32768
+      mini_epochs: 5
+      learning_rate: 5e-5
+      kl_threshold: 0.008
+      clip_value: False
+      normalize_input: True
+      truncate_grads: False
+      network:
+        name: actor_critic
+        central_value: True
+        mlp:
+          units: [1024, 512]
+          activation: relu
+          initializer:
+            name: default
+
+    # MimicKit's data/agents/amp_task_humanoid_agent.yaml; see docs/AMP.md
+    amp:
+      disc_units: [1024, 512]
+      disc_optimizer: sgd
+      disc_learning_rate: 2.5e-4
+      disc_weight_decay: 1.0e-4
+      disc_epochs: 2
+      disc_minibatch_size: 16384
+      disc_buffer_size: 200000
+      disc_replay_samples: 1000
+      disc_logit_reg: 0.01
+      disc_grad_penalty: 5.0
+      disc_reward_scale: 2.0
+      task_reward_weight: 1.0    # the posture terms above (up to 0.15 a step); MimicKit's ASE has no task at all
+      disc_reward_weight: 0.3    # as the AMP controller
+      freeze_sigma: True         # MimicKit: actor_std_type FIXED
+      restore_warmup_epochs: 60  # after a restore the policy waits 60 rollouts (1,920 steps, more than an episode): every
+                                 # robot has just been spawned then, and the first updates on that wiped out the get-up
+      norm_adv_clip: 4.0         # MimicKit's
+
+    ase:
+      enc_units: [1024, 1024]    # MimicKit: fc_2layers_1024units
+      enc_learning_rate: 5.0e-5
+      enc_epochs: 2
+      enc_minibatch_size: 16384
+      enc_reward_weight: 0.3     # as much as the style reward (MimicKit: 0.5 and 0.5)
+      diversity_weight: 0.01
+      diversity_target: 1.0
+
+    games_to_track: 4096
+    max_frames: 3000000000
+    max_epochs: -1
+    save_best_after: 50
+    save_frequency: 200
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True

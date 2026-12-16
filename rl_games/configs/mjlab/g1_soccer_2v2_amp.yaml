@@ -1,0 +1,164 @@
+# G1 soccer, 2v2: four Unitree G1s and a ball. The run starts from the solo controller
+# (g1_soccer_controller_amp.yaml), widened to this observation:
+#
+#   python -m rl_games.envs.mjlab_soccer_tools widen --checkpoint <controller>.pth --out runs/g1_controller_wide.pth
+#   cd <repo> && LD_LIBRARY_PATH=/usr/lib/wsl/lib ~/venvs/mjlab_g1/bin/python runner.py --train \
+#       --file rl_games/configs/mjlab/g1_soccer_2v2_amp.yaml --checkpoint runs/g1_controller_wide.pth
+#
+# The policy plays the home team; the away team is played by frozen checkpoints: this run's newest, an older
+# one, and the controller. The controller's weights learn at a tenth of the rate. See docs/MJLAB_G1_SOCCER.md.
+params:
+  seed: 7
+  algo:
+    name: amp_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: True
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: random_uniform_initializer   # MimicKit: actor_init_output_scale 0.01
+          a: -0.01
+          b: 0.01
+        sigma_init:
+          name: const_initializer
+          val: -2.996                         # action std 0.05 (0.1 rad at a hip or knee target); kept by amp.freeze_sigma
+        fixed_sigma: True
+    mlp:
+      units: [1024, 512]
+      activation: relu
+      initializer:
+        name: default
+
+  config:
+    name: g1_soccer_2v2_amp
+    full_experiment_name: g1_soccer_2v2_amp      # so that the checkpoints are in <train_dir>/g1_soccer_2v2_amp/nn (league.ckpt_dir)
+    env_name: mjlab_soccer
+    env_config:
+      team_size: 2                     # two against two
+      opponent: league                 # the policy plays the home team only
+      league:
+        start: runs/g1_controller_wide.pth          # what `latest` and `old` play until this run has saved its own
+        ckpt_dir: runs/g1_soccer_2v2_amp/nn
+        types: [latest, latest, old, start]         # by scene: half meet this run's newest checkpoint, a quarter an
+                                                    # older one, a quarter the controller
+        refresh: 2000                               # steps between looks into ckpt_dir
+      episode_seconds: 30.0            # a match; nothing else ends one, and nobody is put back after a fall
+      disc_obs_steps: 10               # the discriminator sees 0.2 s of motion
+      demo_share: 0.3                  # of the reference windows are from the get-up clips
+      motion:                          # standing still is cut from the reference clips (as MimicKit's one walking clip
+        min_forward_speed:             # has none): with it in style the robot stood for 700M steps; without it, it walks
+          locomotion: 0.3              # walk, run and sprint frames going forward at 0.3 m/s or more
+        min_upright_speed:
+          get_up: 0.3                  # get-up frames on the floor, rising or walking; none standing about
+      spawn:
+        lying: 0.3                     # this share of starts is on the floor (a bank of dropped players). 0.2 until
+                                       # 1.7B steps: once it fell only once a minute the get-up slipped from 90% to 82%
+        get_up: 0.2                    # and this one on a frame of a get-up clip; the rest on a walk, run or sprint frame
+        ball_ahead: 0.8                # of those walking starts, this share faces the ball (within 0.35 rad): carrying
+                                       # the stride on is then what the reward pays; with the ball anywhere the robot
+                                       # learned to stop and stand
+      reward:                          # Viktor's weights (mix90w1) but for the two marked terms, all times `scale`
+        scale: 0.1
+        goal: 150.0
+        concede: 0.0
+        ball_to_goal: 2.0              # Viktor's 0.5 and 0.25, both times four, as for the controller. At his weights the
+        to_ball: 1.0                   # team learned in 60M steps to keep out of the crowd at the ball: it fell less and
+                                       # scored a fifth of the goals (to_ball: the team's player closest to the ball)
+        time: 0.05
+        upright: 1.5                   # the pelvis' height: nothing on the floor, the full weight when standing. 1.5 so
+                                       # that standing beats lying now that standing is out of style and lying is not
+        action_rate: 2.0               # the mean squared change of the action
+        joint_limit: 1.0               # rad past a joint's soft limit, summed over the joints
+        face: 0.5                      # paid a step for facing the ball (upright only): turning towards it is worth something
+        face_ball: 1.0                 # speed to the ball pays only as far as the player faces the ball: without it the robot
+                                       # learned to run to the ball backwards (91% of its moving time)
+      randomize: True                  # mjlab's randomisation of the G1: foot friction, encoder bias, the torso's centre of mass
+      pushes: True                     # a shove every 5 to 10 s
+      noise: True                      # mjlab's noise on the robot's own sensors
+      report: 2000                     # steps between report lines
+      device: cuda:0
+    device: cuda:0
+    device_name: cuda:0
+    num_actors: 4096             # home players: 2,048 scenes of four robots
+
+    reward_shaper:
+      scale_value: 1.0
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    clip_actions: False          # the env clamps to [-1, 1]
+    bounds_loss_coef: 10
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 5
+    ppo: True
+    e_clip: 0.2
+    clip_value: False
+    critic_coef: 5
+    entropy_coef: 0.0
+    learning_rate: 5e-5
+    lr_schedule: None
+    kl_threshold: 0.008
+    gamma: 0.995                 # Viktor's
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: False
+
+    # The critic sees what the robot cannot measure (its linear velocity and height); it is not needed on the robot.
+    central_value_config:
+      minibatch_size: 32768
+      mini_epochs: 5
+      learning_rate: 5e-5
+      kl_threshold: 0.008
+      clip_value: False
+      normalize_input: True
+      truncate_grads: False
+      network:
+        name: actor_critic
+        central_value: True
+        mlp:
+          units: [1024, 512]
+          activation: relu
+          initializer:
+            name: default
+
+    # MimicKit's data/agents/amp_task_humanoid_agent.yaml; see docs/AMP.md
+    amp:
+      disc_units: [1024, 512]
+      disc_optimizer: sgd
+      disc_learning_rate: 2.5e-4
+      disc_weight_decay: 1.0e-4
+      disc_epochs: 2
+      disc_minibatch_size: 16384
+      disc_buffer_size: 200000
+      disc_replay_samples: 1000
+      disc_logit_reg: 0.01
+      disc_grad_penalty: 5.0
+      disc_reward_scale: 2.0
+      task_reward_weight: 1.0    # the game's dense terms pay up to about 0.3 a step; the style reward is of order 1, so
+      disc_reward_weight: 0.3    # at 0.3 it weighs as much. At 0.1 the robot ran backwards in a way the clips never show
+      freeze_sigma: True         # MimicKit: actor_std_type FIXED
+      restore_warmup_epochs: 200 # after a restore the policy waits 200 rollouts: every robot has just been spawned then,
+                                 # and at the start of this run the critic meets a reward and inputs it has not seen
+      controller_lr_scale: 0.1   # the actor's weights came from the controller and take a tenth of every step ...
+      controller_inputs: 479     # ... but the first layer's columns for the other players (inputs 479 on), which are new
+      norm_adv_clip: 4.0         # MimicKit's; a goal pays 150 times a step, and without the clamp one goal wrecked the policy
+
+    games_to_track: 4096
+    max_frames: 2000000000
+    max_epochs: -1
+    save_best_after: 50
+    save_frequency: 100          # the league's opponents come from these
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True
