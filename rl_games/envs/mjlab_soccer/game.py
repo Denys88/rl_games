@@ -187,7 +187,7 @@ class SoccerGame:
                  turned(-goal - pos[..., :2]), turned(goal - pos[..., :2]),
                  self.side[..., None] * pos[..., :2] / half, own.cos()[..., None], own.sin()[..., None]]
         if p > 1:
-            down = self.down().float()
+            down = (pos[..., 2] < DOWN_HEIGHT).float()
             for shift in self._others():                                             # (P,) who each player looks at
                 rel = heading[:, shift] - heading
                 parts += [turned(pos[:, shift, :2] - pos[..., :2]), turned(vel[:, shift, :2]), rel.cos()[..., None], rel.sin()[..., None],
@@ -397,11 +397,13 @@ class SoccerGame:
         past_limit = self._stack(lambda d: ((d.soft_joint_pos_limits[..., 0] - d.joint_pos).clamp_min(0.0)
                                             + (d.joint_pos - d.soft_joint_pos_limits[..., 1]).clamp_min(0.0)).sum(dim=-1))
         t = self.per_team
-        closest = distance.reshape(n, p // t, t).argmin(dim=-1, keepdim=True)
-        team_chase = chase.reshape(n, p // t, t).gather(2, closest).expand(n, p // t, t).reshape(n, p)
-        is_closest = torch.zeros(n, p // t, t, device=self.device).scatter_(2, closest, 1.0).reshape(n, p)
-        farthest = distance.reshape(n, p // t, t).argmax(dim=-1, keepdim=True)
-        is_farthest = torch.zeros(n, p // t, t, device=self.device).scatter_(2, farthest, 1.0).reshape(n, p)
+        by_team = lambda x: x.reshape(n, p // t, t)                             # (N, P) -> (N, teams, players of a team)
+        of_player = lambda x, who: by_team(x).gather(2, who).expand(n, p // t, t).reshape(n, p)     # a team's player `who`, for all of it
+        mark = lambda who: torch.zeros(n, p // t, t, device=self.device).scatter_(2, who, 1.0).reshape(n, p)       # 1 at that player
+        closest = by_team(distance).argmin(dim=-1, keepdim=True)
+        team_chase, is_closest = of_player(chase, closest), mark(closest)
+        farthest = by_team(distance).argmax(dim=-1, keepdim=True)
+        is_farthest = mark(farthest)
         place = ball[:, None, :2] + 0.5 * home                                  # halfway from the ball to the goal it defends
         covering = (1.0 - (place - pos[..., :2]).norm(dim=-1) / COVER_RANGE).clamp(0.0, 1.0) * (1.0 if t > 1 else 0.0)
         reach, nearest = distance.min(dim=-1)
@@ -410,7 +412,7 @@ class SoccerGame:
         own = float(w['per_player'])
         upright = ((pos[..., 2] - 0.25) / 0.5).clamp(0, 1)
         covering = covering * upright
-        team_cover = covering.reshape(n, p // t, t).gather(2, farthest).expand(n, p // t, t).reshape(n, p)
+        team_cover = of_player(covering, farthest)
         self.off_feet_steps = torch.where((pos[..., 2] < FEET_HEIGHT) & ~restarted[:, None], self.off_feet_steps + 1,
                                           torch.zeros_like(self.off_feet_steps))
         lying_about = (self.off_feet_steps > int(round(w['floor_grace'] / self.env.step_dt))).float()

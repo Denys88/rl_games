@@ -15,11 +15,10 @@ The configs are ordinary soccer configs with `opponent: self` that agree on `env
 (a learner's actors: the scenes); the simulator's seed is the first config's.
 """
 import threading
-from copy import deepcopy
 
 import torch
 
-POPULATIONS = {}                # name -> Population: how a learner's env finds the simulator it shares
+from rl_games.common.ivecenv import IVecEnv
 
 
 class Population:
@@ -30,9 +29,9 @@ class Population:
         self.names = list(names) if names else [chr(ord('a') + k) for k in range(self.learners)]
         self.report = int(report)
         self.rng = torch.Generator().manual_seed(int(seed) + 4409)
-        self._goals = torch.zeros(2, self.learners, dtype=torch.float64)       # scored, conceded
         self._obs = env.reset()
         self._device = self._obs['obs'].device
+        self._goals = torch.zeros(2, self.learners, dtype=torch.float64, device=self._device)      # scored, conceded
         self.rows = torch.arange(env.num_envs, device=self._device)
         self.slot = self._deal(env.num_envs)                    # (scenes, learners): the player a learner has in a scene
         self._steps = 0
@@ -46,7 +45,7 @@ class Population:
 
     def _pick(self, values, slot, k):
         """Learner k's rows of a tensor with a row for every player of every scene."""
-        return values.reshape(self.env.num_envs, self.env.players, *values.shape[1:])[self.rows, slot[:, k]].clone()
+        return values.reshape(self.env.num_envs, self.env.players, *values.shape[1:])[self.rows, slot[:, k]]
 
     def view(self, k):
         if not 0 <= int(k) < self.learners:
@@ -89,7 +88,7 @@ class Population:
         goals = goals.detach().double()                         # (scenes, 2): by the home team, by the away team
         away = (slot >= self.env.team_size).long()              # (scenes, learners): the team a learner is in
         scored, conceded = goals.gather(1, away), goals.gather(1, 1 - away)
-        self._goals += torch.stack([scored.sum(dim=0), conceded.sum(dim=0)]).cpu()
+        self._goals += torch.stack([scored.sum(dim=0), conceded.sum(dim=0)])
 
     def pop_goals(self):
         """Goals every learner's teams scored and conceded since the last call."""
@@ -163,15 +162,13 @@ class Population:
             return call(*args)
 
 
-class View:
-    """A learner's env: one actor a scene, the player the population dealt it there."""
+class View(IVecEnv):
+    """A learner's env: one actor a scene, the player the population dealt it there. A learner's agent gets it
+    as its config's `vec_env` (with `env_info`), in place of a simulator of its own."""
 
     def __init__(self, population, learner):
         self.population, self.learner = population, learner
         self.num_actors = population.env.num_envs
-
-    def get_number_of_agents(self):
-        return 1
 
     def get_env_info(self):
         return self.population.env.get_env_info()
@@ -191,23 +188,6 @@ class View:
 
     def set_env_state(self, env_state):
         self.population.locked(self.population.env.set_env_state, env_state)
-
-    def set_train_info(self, env_frames, *args, **kwargs):
-        pass
-
-    def has_action_masks(self):
-        return False
-
-
-def shared_env(config_name, num_actors, population=None, learner=0, **unused):
-    """rl_games' env `mjlab_soccer_shared`: learner number `learner` of the population registered under this name."""
-    if population not in POPULATIONS:
-        raise ValueError(f'no population {population!r}: mjlab_soccer_shared is the env of a learner started by '
-                         '`mjlab_soccer_tools population`')
-    shared = POPULATIONS[population]
-    if int(num_actors) != shared.env.num_envs:
-        raise ValueError(f'a learner has one actor a scene: {shared.env.num_envs} scenes, num_actors {num_actors}')
-    return shared.view(learner)
 
 
 def settings(configs):
@@ -230,10 +210,3 @@ def settings(configs):
         raise ValueError(f'the learners write to their own folders, so their names differ; got {names}')
     return env_config, int(first['num_actors']), names
 
-
-def learner_params(params, population, learner):
-    """A config's `params` with the shared env in place of its own simulator."""
-    params = deepcopy(params)
-    params['config']['env_name'] = 'mjlab_soccer_shared'
-    params['config']['env_config'] = {'population': population, 'learner': int(learner)}
-    return params

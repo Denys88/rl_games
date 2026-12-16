@@ -200,20 +200,6 @@ def test_population_wants_a_learner_for_every_player_of_a_scene():
         pp.Population(FakeEnv(scenes=8), 4).view(4)
 
 
-def test_shared_env_finds_its_population_by_name():
-    population = pp.Population(FakeEnv(scenes=8), 4, seed=3)
-    pp.POPULATIONS['test_pop'] = population
-    try:
-        view = pp.shared_env('any', 8, population='test_pop', learner=2, seed=5)
-        assert view.learner == 2 and view.population is population
-        with pytest.raises(ValueError, match='8 scenes'):
-            pp.shared_env('any', 16, population='test_pop', learner=2)
-        with pytest.raises(ValueError, match='no population'):
-            pp.shared_env('any', 8, population='missing', learner=0)
-    finally:
-        del pp.POPULATIONS['test_pop']
-
-
 def base_params(name, seed, **env):
     return {'seed': seed, 'config': {'name': name, 'full_experiment_name': name, 'env_name': 'mjlab_soccer', 'num_actors': 64,
                                      'env_config': {'team_size': 2, 'opponent': 'self', 'report': 100, **env}}}
@@ -235,13 +221,6 @@ def test_population_settings_come_from_configs_that_agree_on_the_game():
         pp.settings(configs[:2])
     with pytest.raises(ValueError, match='names'):
         pp.settings(configs[:3] + [base_params('a', 3)])
-
-
-def test_a_learner_s_params_point_at_the_shared_env():
-    params = pp.learner_params(base_params('b', 12), 'pop', 1)
-    assert params['config']['env_name'] == 'mjlab_soccer_shared'
-    assert params['config']['env_config'] == {'population': 'pop', 'learner': 1}
-    assert params['config']['num_actors'] == 64 and params['seed'] == 12
 
 
 def test_a_learner_is_ready_once_it_has_asked_for_its_first_observation():

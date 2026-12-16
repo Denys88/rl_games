@@ -83,7 +83,7 @@ def test_league_refresh_takes_the_newest_checkpoint_for_latest_and_another_for_o
 
 
 def test_league_keeps_its_opponents_when_a_checkpoint_does_not_load(tmp_path, capsys):
-    start = checkpoint(tmp_path / 'start.pth', 20, seed=1)
+    checkpoint(tmp_path / 'start.pth', 20, seed=1)
     nn = tmp_path / 'nn'
     os.makedirs(nn)
     good = checkpoint(nn / 'ep_1.pth', 20, seed=2)

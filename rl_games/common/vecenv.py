@@ -437,10 +437,6 @@ def _create_mjlab_soccer(config_name, num_actors, **kwargs):
     return MjlabSoccerVecEnv(config_name, num_actors, **kwargs)
 register('MJLAB_SOCCER', _create_mjlab_soccer)
 
-def _create_mjlab_soccer_shared(config_name, num_actors, **kwargs):
-    from rl_games.envs.mjlab_soccer.population import shared_env
-    return shared_env(config_name, num_actors, **kwargs)
-register('MJLAB_SOCCER_SHARED', _create_mjlab_soccer_shared)
 
 def _create_point_mass_tracking(config_name, num_actors, **kwargs):
     from rl_games.envs.test.point_mass_tracking import PointMassTracking

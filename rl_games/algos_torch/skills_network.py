@@ -57,6 +57,7 @@ from torch import nn
 
 from rl_games.algos_torch.network_builder import A2CBuilder
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
+from rl_games.algos_torch.torch_ext import _strip_compile_prefix
 
 SETTINGS = ('proprio_dim', 'latent_dim', 'high_units', 'checkpoint', 'act', 'joints', 'skill_sigma', 'team_units', 'team_norm')
 ACTS = ('joints', 'skill')
@@ -182,8 +183,7 @@ class SkillsBuilder(A2CBuilder):
                 self._load_skills(skills['checkpoint'])
 
         def _load_skills(self, path):
-            model = torch.load(path, map_location='cpu', weights_only=False)['model']
-            model = {key.replace('_orig_mod.', ''): value for key, value in model.items()}
+            model = _strip_compile_prefix(torch.load(path, map_location='cpu', weights_only=False)['model'])
             mean = model['running_mean_std.running_mean']
             if mean.shape[0] != self.low_mean.shape[0]:
                 raise ValueError(f'{path} reads {mean.shape[0]} observation numbers; proprio_dim + latent_dim is '

@@ -28,6 +28,7 @@ from rl_games.envs import mjlab_soccer_vecenv as ve
 from rl_games.envs.mjlab_soccer import env_cfg as ec
 from rl_games.envs.mjlab_soccer import game as gm
 from rl_games.envs.mjlab_soccer import motion as mo
+from tests.test_mjlab_soccer_tools import _small_run
 
 if not os.path.isdir(mo.DEFAULT_DIRECTORY):
     pytest.skip(f'no LAFAN1 G1 clips in {mo.DEFAULT_DIRECTORY}', allow_module_level=True)
@@ -196,7 +197,6 @@ def test_unknown_setting_raises():
 
 @pytest.mark.parametrize('team_size', [0, 2])
 def test_config_builds_and_trains_two_epochs(tmp_path, team_size):
-    from rl_games.torch_runner import Runner
     with open(CONFIG) as handle:
         config = yaml.safe_load(handle)
     cfg = config['params']['config']
@@ -212,16 +212,7 @@ def test_config_builds_and_trains_two_epochs(tmp_path, team_size):
     assert cfg['env_config']['motion'] == {'min_forward_speed': {'locomotion': 0.3}, 'min_upright_speed': {'get_up': 0.3}}
     assert cfg['env_config']['reward']['upright'] == 1.5
     assert cfg['central_value_config']['network']['central_value'], 'the critic sees the privileged state'
-    cfg['central_value_config']['minibatch_size'] = 512
-    cfg.update(num_actors=64, minibatch_size=512, max_epochs=2, max_frames=10 ** 9, train_dir=str(tmp_path), games_to_track=16, save_frequency=1)
-    cfg['amp'].update(disc_minibatch_size=256, disc_buffer_size=4096, disc_replay_samples=64)
-    cfg['env_config'].update(report=0)
-    runner = Runner()
-    runner.load(config)
-    runner.reset()
-    runner.run({'train': True, 'play': False})
-    saved = [name for _, _, files in os.walk(tmp_path) for name in files if name.endswith('.pth')]
-    assert saved, 'a checkpoint was written'
+    assert _small_run(config, tmp_path, 2, num_actors=64)[1], 'a checkpoint was written'
 
 
 # --- the league: the away team is played inside the env ---------------------------------------------------------
@@ -363,7 +354,6 @@ def test_latent_settings_are_checked():
 
 
 def test_ase_config_builds_and_trains_two_epochs(tmp_path):
-    from rl_games.torch_runner import Runner
     with open(os.path.join(os.path.dirname(CONFIG), 'g1_skills_ase.yaml')) as handle:
         config = yaml.safe_load(handle)
     cfg = config['params']['config']
@@ -376,18 +366,8 @@ def test_ase_config_builds_and_trains_two_epochs(tmp_path):
     assert env['reward']['upright'] == 1.5 and env['reward']['action_rate'] == 2.0 and env['reward']['joint_limit'] == 1.0
     assert env['spawn'] == {'lying': 0.3, 'get_up': 0.2} and env['motion'] == {'min_forward_speed': {'locomotion': 0.3}, 'min_upright_speed': {'get_up': 0.3}}
     assert cfg['amp']['disc_reward_weight'] == 0.3 and cfg['ase']['enc_reward_weight'] == 0.3 and cfg['ase']['diversity_weight'] == 0.01
-    cfg['central_value_config']['minibatch_size'] = 512
-    cfg.update(num_actors=64, minibatch_size=512, max_epochs=2, max_frames=10 ** 9, train_dir=str(tmp_path), games_to_track=16, save_frequency=1)
-    cfg['amp'].update(disc_minibatch_size=256, disc_buffer_size=4096, disc_replay_samples=64)
     cfg['ase'].update(enc_minibatch_size=256)
-    env.update(report=0)
-    runner = Runner()
-    runner.load(config)
-    runner.reset()
-    runner.run({'train': True, 'play': False})
-    saved = [os.path.join(folder, name) for folder, _, files in os.walk(tmp_path) for name in files if name.endswith('.pth')]
-    assert saved, 'a checkpoint was written'
-    state = torch.load(saved[0], map_location='cpu', weights_only=False)
+    state = torch.load(_small_run(config, tmp_path, 2, num_actors=64)[1], map_location='cpu', weights_only=False)
     assert state['model']['a2c_network.actor_mlp.0.weight'].shape[1] == ec.PROPRIO_DIM + 64, 'own sensors and the latent'
     assert set(state['ase']) == {'enc', 'enc_optimizer'} and state['ase']['enc']['out.weight'].shape == (64, 1024)
 
@@ -398,22 +378,9 @@ def test_the_ase_path_trains_from_skills_through_drills_to_2v2(tmp_path):
     checkpoint against the league, by schedule to the reward the AMP team ended on."""
     from rl_games.envs import mjlab_soccer_tools as tools
     from rl_games.envs.mjlab_soccer.league import FrozenActor
-    from rl_games.torch_runner import Runner
     folder = os.path.dirname(CONFIG)
 
-    def small(config, train_dir, epochs, checkpoint=None):
-        cfg = config['params']['config']
-        cfg['central_value_config']['minibatch_size'] = 512
-        cfg.update(num_actors=64, minibatch_size=512, max_epochs=epochs, max_frames=10 ** 9, train_dir=str(train_dir), games_to_track=16,
-                   save_frequency=1)
-        cfg['amp'].update(disc_minibatch_size=256, disc_buffer_size=4096, disc_replay_samples=64)
-        cfg['env_config'].update(report=0)
-        runner = Runner()
-        runner.load(config)
-        runner.reset()
-        runner.run({'train': True, 'play': False, 'checkpoint': checkpoint})
-        saved = [os.path.join(d, name) for d, _, files in os.walk(train_dir) for name in files if name.endswith('.pth')]
-        return max(saved, key=os.path.getmtime)
+    small = lambda config, train_dir, epochs, checkpoint=None: _small_run(config, train_dir, epochs, checkpoint, num_actors=64)[1]
 
     def read(name):
         with open(os.path.join(folder, name)) as handle:

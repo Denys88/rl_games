@@ -14,7 +14,7 @@ from gymnasium import spaces
 from rl_games.algos_torch.amp import disc_reward
 from rl_games.triton_kernels import compute_gae
 from tests.test_ppo_masking import _ppo_params, _TorchEnvAdapter, make_ppo_agent
-from tests.test_sac_correctness import SameStepFakeVecEnv, EP_LEN, OBS_DIM, ACT_DIM
+from tests.test_sac_correctness import SameStepFakeVecEnv, EP_LEN, ACT_DIM
 
 DISC_DIM = 4
 NUM_ENVS = 4

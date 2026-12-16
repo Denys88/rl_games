@@ -320,9 +320,6 @@ configurations = {
     'mjlab_soccer' : {
         'vecenv_type': 'MJLAB_SOCCER'
     },
-    'mjlab_soccer_shared' : {            # a learner of a population on one simulator (mjlab_soccer_tools population)
-        'vecenv_type': 'MJLAB_SOCCER_SHARED'
-    },
     'ray' : {
         'env_creator' : lambda **kwargs : gym.make(kwargs.pop('name'), **kwargs),
         'vecenv_type' : 'RAY'

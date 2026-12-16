@@ -13,8 +13,25 @@ import os
 
 import torch
 
+from rl_games.algos_torch.torch_ext import _strip_compile_prefix
+
 TYPES = ('start', 'latest', 'old', 'rival')
 DEFAULT_TYPES = ('latest', 'latest', 'old', 'start')
+
+
+def _normed(x, mean, var):
+    """rl_games' input normalisation, as a trained policy applies it."""
+    return ((x - mean) / (var + 1e-5).sqrt()).clamp(-5.0, 5.0)
+
+
+def _linear(x, layer):
+    weight, bias = layer
+    return x @ weight.T + bias
+
+
+def _checkpoints(directory):
+    """The checkpoints of a directory, oldest first."""
+    return sorted(glob.glob(os.path.join(directory, '*.pth')), key=os.path.getmtime)
 
 
 class FrozenActor:
@@ -28,31 +45,29 @@ class FrozenActor:
 
     def __init__(self, path, device, activation='relu'):
         self.path, self.mtime = path, os.path.getmtime(path)       # read before the load: a file rewritten meanwhile reads as stale
-        model = torch.load(path, map_location='cpu', weights_only=False)['model']
-        model = {key.replace('_orig_mod.', ''): value for key, value in model.items()}
+        model = _strip_compile_prefix(torch.load(path, map_location='cpu', weights_only=False)['model'])
         take = lambda key: model[key].float().to(device)
+        linear = lambda name: (take(f'a2c_network.{name}.weight'), take(f'a2c_network.{name}.bias'))       # (weight, bias)
 
         def stack(name):
             layers, i = [], 0
             while f'a2c_network.{name}.{i}.weight' in model:
-                layers.append((take(f'a2c_network.{name}.{i}.weight'), take(f'a2c_network.{name}.{i}.bias')))
+                layers.append(linear(f'{name}.{i}'))
                 i += 2
             return layers
 
-        self.layers = stack('actor_mlp')
-        self.mu = (take('a2c_network.mu.weight'), take('a2c_network.mu.bias'))
+        self.layers, self.mu = stack('actor_mlp'), linear('mu')
         self.activation = getattr(torch.nn.functional, activation)
-        self.head = None
-        if 'a2c_network.high_out.weight' in model:              # skills_actor
+        self.head = None                                        # skills_actor's head: {'mlp': hidden layers, 'out': layer}
+        if 'a2c_network.high_out.weight' in model:
             self.mean, self.var = take('a2c_network.high_norm.running_mean'), take('a2c_network.high_norm.running_var')
-            self.head = (stack('high_mlp'), (take('a2c_network.high_out.weight'), take('a2c_network.high_out.bias')))
+            self.head = {'mlp': stack('high_mlp'), 'out': linear('high_out')}
             self.team = None                                    # `team_units`: a second network beside the head
             if 'a2c_network.team_out.weight' in model:
-                self.team = (stack('team_mlp'), (take('a2c_network.team_out.weight'), take('a2c_network.team_out.bias')),
-                             (take('a2c_network.team_last.weight'), take('a2c_network.team_last.bias')),
-                             take('a2c_network.team_norm.weight') if 'a2c_network.team_norm.weight' in model else None)
+                self.team = {'mlp': stack('team_mlp'), 'out': linear('team_out'), 'last': linear('team_last'),
+                             'gain': take('a2c_network.team_norm.weight') if 'a2c_network.team_norm.weight' in model else None}
             self.low_mean, self.low_var = take('a2c_network.low_mean'), take('a2c_network.low_var')
-            self.latent = int(self.head[1][0].shape[0])
+            self.latent = int(self.head['out'][0].shape[0])
             self.proprio = int(self.low_mean.shape[0]) - self.latent
         else:
             self.mean, self.var = take('running_mean_std.running_mean'), take('running_mean_std.running_var')
@@ -68,19 +83,20 @@ class FrozenActor:
     def _named(self, obs):
         """The skill vector, and what the checkpoint's team network adds at the skills' last hidden layer (None
         without one)."""
-        x = ((obs[:, :self.width] - self.mean) / (self.var + 1e-5).sqrt()).clamp(-5.0, 5.0)
+        x = _normed(obs[:, :self.width], self.mean, self.var)
 
         def hidden(layers, x):
-            for w, b in layers:
-                x = torch.relu(x @ w.T + b)                     # the head is relu whatever the skills are
+            for layer in layers:
+                x = torch.relu(_linear(x, layer))               # the head is relu whatever the skills are
             return x
 
-        z, last = hidden(self.head[0], x) @ self.head[1][0].T + self.head[1][1], None
+        z, last = _linear(hidden(self.head['mlp'], x), self.head['out']), None
         if self.team is not None:
-            team = hidden(self.team[0], x)
-            if self.team[3] is not None:                        # `team_norm: rms`, as torch.nn.RMSNorm with eps 1e-6
-                team = team * torch.rsqrt(team.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.team[3]
-            z, last = z + team @ self.team[1][0].T + self.team[1][1], team @ self.team[2][0].T + self.team[2][1]
+            team = hidden(self.team['mlp'], x)
+            if self.team['gain'] is not None:                   # `team_norm: rms`, as torch.nn.RMSNorm with eps 1e-6
+                team = team * torch.rsqrt(team.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * self.team['gain']
+            weight, bias = self.team['out']
+            z, last = z + team @ weight.T + bias, _linear(team, self.team['last'])      # summed in this order
         return torch.nn.functional.normalize(z, dim=-1), last
 
     @torch.no_grad()
@@ -91,21 +107,20 @@ class FrozenActor:
         if self.head is None:
             raise ValueError(f'{self.path} is not a checkpoint of the network skills_actor: it has no skills to play under a skill vector')
         x = torch.cat([obs[:, :self.proprio], torch.nn.functional.normalize(z, dim=-1)], dim=-1)
-        x = ((x - self.low_mean) / (self.low_var + 1e-5).sqrt()).clamp(-5.0, 5.0)
-        return self._actor(x, last)
+        return self._actor(_normed(x, self.low_mean, self.low_var), last)
 
     def _actor(self, x, last=None):
-        for weight, bias in self.layers:
-            x = self.activation(x @ weight.T + bias)
+        for layer in self.layers:
+            x = self.activation(_linear(x, layer))
         if last is not None:
             x = x + last
-        return (x @ self.mu[0].T + self.mu[1]).clamp(-1.0, 1.0)
+        return _linear(x, self.mu).clamp(-1.0, 1.0)
 
     @torch.no_grad()
     def act(self, obs):
         if self.head is not None:
             return self.act_under(obs, *self._named(obs))
-        return self._actor(((obs[:, :self.width] - self.mean) / (self.var + 1e-5).sqrt()).clamp(-5.0, 5.0))
+        return self._actor(_normed(obs[:, :self.width], self.mean, self.var))
 
 
 class League:
@@ -161,10 +176,10 @@ class League:
 
     def refresh_now(self):
         for i, directory in enumerate(self.rivals):
-            theirs = sorted(glob.glob(os.path.join(directory, '*.pth')), key=os.path.getmtime)
+            theirs = _checkpoints(directory)
             if theirs:
                 self.nets['rival', i] = self._load(theirs[-1], self.nets['rival', i])
-        paths = sorted(glob.glob(os.path.join(self.ckpt_dir, '*.pth')), key=os.path.getmtime) if self.ckpt_dir else []
+        paths = _checkpoints(self.ckpt_dir) if self.ckpt_dir else []
         if not paths:
             return
         self.nets['latest'] = self._load(paths[-1], self.nets['latest'])

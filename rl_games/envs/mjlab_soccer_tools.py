@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import yaml
 
+from rl_games.algos_torch.torch_ext import _strip_compile_prefix
 from rl_games.envs.mjlab_soccer_vecenv import MjlabSoccerVecEnv
 
 
@@ -260,14 +261,15 @@ def population(config_paths, checkpoint=None):
     configs = [_params(path) for path in config_paths]
     env_config, scenes, names = pp.settings(configs)
     env = MjlabSoccerVecEnv('g1_soccer_population', scenes * len(configs), **{'seed': int(configs[0].get('seed') or 0), **env_config})
-    key = '+'.join(names)
-    shared = pp.POPULATIONS[key] = pp.Population(env, len(configs), seed=int(configs[0].get('seed') or 0), names=names, report=env.report)
+    shared = pp.Population(env, len(configs), seed=int(configs[0].get('seed') or 0), names=names, report=env.report)
     failed = {}
 
     def learn(k):
         try:
             runner = Runner()
-            runner.load({'params': pp.learner_params(configs[k], key, k)})
+            runner.load({'params': configs[k]})
+            view = shared.view(k)                   # after `load`, which copies the config: the learner's env is this view
+            runner.params['config'].update(vec_env=view, env_info=view.get_env_info())
             runner.reset()
             runner.run({'train': True, 'play': False, 'checkpoint': checkpoint})
             shared.stop(f'{names[k]} finished')
@@ -278,16 +280,13 @@ def population(config_paths, checkpoint=None):
             shared.stop(f'{names[k]} failed: {error!r}')
 
     threads = [threading.Thread(target=learn, args=(k,), name=names[k], daemon=True) for k in range(len(configs))]
-    try:
-        for k, thread in enumerate(threads):        # built one after another; they train side by side
-            thread.start()
-            while not shared.wait_ready(k, timeout=1.0) and thread.is_alive():
-                pass
-        shared.serve()
-        for thread in threads:
-            thread.join(timeout=600)
-    finally:
-        del pp.POPULATIONS[key]
+    for k, thread in enumerate(threads):            # built one after another; they train side by side
+        thread.start()
+        while not shared.wait_ready(k, timeout=1.0) and thread.is_alive():
+            pass
+    shared.serve()
+    for thread in threads:
+        thread.join(timeout=600)
     if failed:
         raise RuntimeError('the population stopped: ' + '; '.join(f'{name} failed: {error!r}' for name, error in failed.items()))
     return {'learners': names, 'scenes': scenes, 'simulator_steps': shared.steps, 'stopped': shared.stopped}
@@ -309,7 +308,7 @@ def widen(checkpoint, out, players=4):
         raise ValueError(f'players counts everyone on the pitch, 2 or more; got {players}')
     added = game_dim(players) - game_dim(1)
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
-    model = {key.replace('_orig_mod.', ''): value for key, value in state['model'].items()}
+    model = _strip_compile_prefix(state['model'])
     reads = 'a2c_network.high_norm.running_mean' if 'a2c_network.high_norm.running_mean' in model else 'running_mean_std.running_mean'
     width = int(model[reads].shape[0])          # skills_actor: what its head reads; the skills' own input is not the observation
     if width != solo:

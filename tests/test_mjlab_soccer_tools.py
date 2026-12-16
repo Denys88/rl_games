@@ -113,22 +113,9 @@ def test_speed_counts_robot_steps():
 
 
 def test_evaluate_and_cli_from_a_checkpoint(tmp_path, capsys):
-    from rl_games.torch_runner import Runner
     with open(CONFIG) as handle:
         config = yaml.safe_load(handle)
-    cfg = config['params']['config']
-    cfg.update(num_actors=64, minibatch_size=512, max_epochs=1, max_frames=10 ** 9, train_dir=str(tmp_path), games_to_track=16, save_frequency=1)
-    cfg['central_value_config']['minibatch_size'] = 512
-    cfg['amp'].update(disc_minibatch_size=256, disc_buffer_size=4096, disc_replay_samples=64)
-    cfg['env_config'].update(report=0)
-    path = str(tmp_path / 'small.yaml')
-    with open(path, 'w') as handle:
-        yaml.safe_dump(config, handle)
-    runner = Runner()
-    runner.load(config)
-    runner.reset()
-    runner.run({'train': True, 'play': False})
-    checkpoint = [os.path.join(d, name) for d, _, files in os.walk(tmp_path) for name in files if name.endswith('.pth')][0]
+    path, checkpoint = _small_run(config, tmp_path, 1, num_actors=64)
     result = tools.evaluate(path, checkpoint, players=8, seconds=1.0)
     assert result['player_steps'] == 8 * 50 and result['scenes_restarted'] == 0
     tools.main(['getup', '--config', path, '--checkpoint', checkpoint, '--players', '8', '--seconds', '1', '--stand-from', '0.5'])
@@ -239,11 +226,13 @@ def test_widen_refuses_a_checkpoint_that_is_not_solo(tmp_path):
 CONFIG_2V2 = os.path.join(os.path.dirname(CONFIG), 'g1_soccer_2v2_amp.yaml')
 
 
-def _small_run(config, train_dir, epochs, checkpoint=None):
-    """Train `config` (shrunk) for `epochs`; returns its yaml path and its newest checkpoint."""
+def _small_run(config, train_dir, epochs, checkpoint=None, num_actors=None):
+    """Train `config` (shrunk, with `num_actors` if given) for `epochs`; returns its yaml path and its newest checkpoint."""
     from rl_games.torch_runner import Runner
     cfg = config['params']['config']
     cfg.update(minibatch_size=512, max_epochs=epochs, max_frames=10 ** 9, train_dir=str(train_dir), games_to_track=16, save_frequency=1)
+    if num_actors is not None:
+        cfg['num_actors'] = num_actors
     cfg['central_value_config']['minibatch_size'] = 512
     cfg['amp'].update(disc_minibatch_size=256, disc_buffer_size=4096, disc_replay_samples=64)
     cfg['env_config'].update(report=0)
@@ -307,3 +296,4 @@ def test_a_team_of_two_networks_gives_every_scene_s_second_player_to_the_mate():
     actions = tools.team_of(policy, mate)(obs, True)
     assert torch.equal(actions[0::2], torch.ones(3, 2)), "the first player of a scene is the policy's"
     assert torch.equal(actions[1::2], 5.0 + torch.tensor([1.0, 3.0, 5.0])[:, None].expand(3, 2)), 'the second sees its own rows'
+

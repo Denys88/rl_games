@@ -6,7 +6,8 @@ actors: the away team is played inside the env by frozen checkpoints (`mjlab_soc
 rewards, discriminator windows and the statistics are the home players'. A player's observation is its own sensors (mjlab's group,
 `env_cfg.PROPRIO_DIM` numbers) followed by what it sees of the game (`game.game_dim`). `states` adds what
 only the critic may see. Actions are 29 joint targets in [-1, 1] around the standing pose; what 1 is in rad
-is `env_cfg.ACTION_REACH`.
+is `env_cfg.ACTION_REACH`. With the setting `skills` (a `skills_actor` checkpoint) the action is a skill vector
+instead, and the env plays that checkpoint's skills under it.
 
 A scene ends only on its time-out (or when its physics is not finite); nobody is put back after a fall. The
 step that ends a match shows the discriminator that match's last full window; the new match's window holds
@@ -128,11 +129,11 @@ class MjlabSoccerVecEnv(IVecEnv):
                 **({'latent_dim': self.latent_dim} if self.latent_dim else {})}
 
     def get_env_state(self):
-        """What a checkpoint keeps of the env: how far the helping pull's fade has come."""
+        """What a checkpoint keeps of the env: its step count, which the helping pull's fade and the reward schedule read."""
         return {'steps': int(self._steps)}
 
     def set_env_state(self, env_state):
-        """A continued run goes on with the pull where the checkpoint left it, not from its start."""
+        """A continued run goes on with the pull and the reward schedule where the checkpoint left them, not from their start."""
         if env_state and 'steps' in env_state:
             self._steps = int(env_state['steps'])
 
@@ -165,20 +166,19 @@ class MjlabSoccerVecEnv(IVecEnv):
             self.game.reward_w = self.reward_weights()
         groups, out = self.game.step(actions.clamp(-1.0, 1.0))
         restarted = out['restarted']
+        dones = restarted.repeat_interleave(c)
         frames = self.game.amp_frames()
         last = self._windows() if restarted.any() else None
         self.history = torch.roll(self.history, -1, dims=2)
         self.history[:, :, -1] = frames
         disc_obs = self._windows()
         if last is not None:                    # the ended match's last full window; the new match starts its own
-            ended = restarted.repeat_interleave(c)
-            disc_obs[ended] = last[ended]
-            self._start_history(restarted)
+            disc_obs[dones] = last[dones]
+            self._start_history(restarted, frames)
         self._count(out)
         self._steps += 1
         if self.report > 0 and self._steps % self.report == 0:
             print(self.report_line(self.pop_stats()), flush=True)
-        dones = restarted.repeat_interleave(c)
         # `goals` is a scene's (by the home team, by the away team), not an actor's: a population counts its learners' with it
         infos = {'time_outs': dones.to(torch.uint8), 'disc_obs': torch.nan_to_num(disc_obs), 'goals': out['goals']}
         if self.latent_dim:
@@ -190,10 +190,10 @@ class MjlabSoccerVecEnv(IVecEnv):
     def fetch_disc_obs_demo(self, n):
         """(n, window * 86) reference windows: `demo_share` of them from the get-up clips."""
         get_up = int(round(n * self.demo_share))
-        parts = [self.motion.sample_windows(n - get_up, self.window, self.rng, 'locomotion')]
+        index = [self.motion.sample_states(n - get_up, self.rng, 'locomotion', history=self.window)]
         if get_up:
-            parts.append(self.motion.sample_windows(get_up, self.window, self.rng, 'get_up'))
-        return torch.cat(parts)
+            index.append(self.motion.sample_states(get_up, self.rng, 'get_up', history=self.window))
+        return self.motion.windows_ending(torch.cat(index), self.window)         # one gather: a rollout of windows is large
 
     # --- inside ------------------------------------------------------------------------------------------------
 
@@ -270,10 +270,10 @@ class MjlabSoccerVecEnv(IVecEnv):
             self._actor_obs = obs[:, :c].reshape(self.num_actors, self.obs_dim)     # what the frozen skills read at the next step
         return {'obs': obs[:, :c].reshape(self.num_actors, self.obs_dim), 'states': states[:, :c].reshape(self.num_actors, self.state_dim)}
 
-    def _start_history(self, scenes):
+    def _start_history(self, scenes, frames=None):
         """The discriminator windows of the scenes that just started: the clip frames behind a start on a clip,
-        the start itself repeated otherwise."""
-        frames = self.game.amp_frames()[scenes]                                                  # (n, P, 86)
+        the start itself repeated otherwise. `frames`: every scene's `amp_frames()` now, if the caller has them."""
+        frames = (self.game.amp_frames() if frames is None else frames)[scenes]                  # (n, P, 86)
         index = self.game.spawn_index[scenes]
         window = frames[:, :, None].expand(-1, -1, self.window, -1).clone()
         on_clip = index >= 0
@@ -286,10 +286,11 @@ class MjlabSoccerVecEnv(IVecEnv):
         c = self.controlled                     # the statistics are of the players the policy plays
         live = ~out['restarted'][:, None]
         down = out['down']
-        fell, got_up, self._prev_down, self._was_down = fall_events(self.game.root_position()[..., 2], self._prev_down, self._was_down,
+        pos = self.game.root_position()
+        fell, got_up, self._prev_down, self._was_down = fall_events(pos[..., 2], self._prev_down, self._was_down,
                                                                     live.expand_as(down), self._down_height, self._up_height)
         fell, got_up, down = fell[:, :c], got_up[:, :c], down[:, :c]
-        ball = self.game.ball_position()[:, None, :2] - self.game.root_position()[:, :c, :2]
+        ball = self.game.ball_position()[:, None, :2] - pos[:, :c, :2]
         speed = self.game.root_velocity()[:, :c, :2]
         to_ball = (speed * ball / ball.norm(dim=-1, keepdim=True).clamp_min(1e-6)).sum(dim=-1)
         heading = self.game._headings()[:, :c]

@@ -42,6 +42,7 @@ FAR = 3.0                           # the ball is "far" beyond this many metres:
 STANDING_HEAD = 1.0                 # a player that was down is back on its feet with its head above this many metres
 # the command of the command-following body: who draws it and how (see the module docstring)
 COMMAND_KINDS = ('held', 'ball', 'player', 'jitter')
+HELD, BALL, PLAYER, JITTER = range(len(COMMAND_KINDS))
 COMMAND_DEFAULTS = {'mix': {'held': 0.4, 'ball': 0.3, 'player': 0.15, 'jitter': 0.15}, 'hold_seconds': (1.0, 5.0),
                     'speed': (0.5, 4.0), 'stop_prob': 0.15, 'jitter_steps': 5, 'target_distance': 5.0, 'external': False,
                     # with this probability a player that draws 'ball' takes the whole match along: everyone at the ball
@@ -272,7 +273,7 @@ class HumanoidSoccer(IVecEnv):
         kind = torch.bucketize(self._cmd_uniform(m, p).double(), self._mix_edges, right=True)
         left = torch.randint(self._hold_steps[0], self._hold_steps[1] + 1, (m, p), generator=self.cmd_rng, device=self.device)
         if self.command['ball_together'] > 0:               # everyone of the match goes for the ball, for as long as the one who drew it
-            lead = mask & (kind == 1) & (self._cmd_uniform(m, p) < self.command['ball_together'])
+            lead = mask & (kind == BALL) & (self._cmd_uniform(m, p) < self.command['ball_together'])
             joined = lead.any(dim=1, keepdim=True).expand(m, p)
             left = torch.where(joined, (left * lead).amax(dim=1, keepdim=True).expand(m, p), left)
             kind = torch.where(joined, torch.ones_like(kind), kind)
@@ -281,7 +282,7 @@ class HumanoidSoccer(IVecEnv):
         other = other + (other >= torch.arange(p, device=self.device)[None])           # anyone but the player itself
         spot = (self._cmd_uniform(m, p, 2, low=-1.0, high=1.0) * SPAWN_FRACTION * sim.bank_field[sim.pitch][:, None, :2])
         held, clear = self._towards(spot)
-        direction = torch.where((kind == 3)[..., None] | ~clear[..., None], self._cmd_compass(), held)
+        direction = torch.where((kind == JITTER)[..., None] | ~clear[..., None], self._cmd_compass(), held)
         self.cmd_kind = torch.where(mask, kind, self.cmd_kind)
         self.cmd_left = torch.where(mask, left, self.cmd_left)
         self.cmd_other = torch.where(mask, other, self.cmd_other)
@@ -297,8 +298,8 @@ class HumanoidSoccer(IVecEnv):
         roots = sim.root_position()[..., :2]
         to_ball, ball_clear = self._towards(sim.ball_position()[:, None, :2].expand_as(roots))
         to_other, other_clear = self._towards(torch.gather(roots, 1, self.cmd_other[..., None].expand(-1, -1, 2)))
-        self.cmd_dir = torch.where(((self.cmd_kind == 1) & ball_clear)[..., None], to_ball, self.cmd_dir)
-        self.cmd_dir = torch.where(((self.cmd_kind == 2) & other_clear)[..., None], to_other, self.cmd_dir)
+        self.cmd_dir = torch.where(((self.cmd_kind == BALL) & ball_clear)[..., None], to_ball, self.cmd_dir)
+        self.cmd_dir = torch.where(((self.cmd_kind == PLAYER) & other_clear)[..., None], to_other, self.cmd_dir)
 
     def _update_commands(self, new):
         """After a step: new commands for the players in `new` (put back or restarted) and for those whose
@@ -314,8 +315,8 @@ class HumanoidSoccer(IVecEnv):
             place = sim.root_position()[..., :2]
             edge = sim.bank_field[sim.pitch][:, None, :2] - self.command['wall_margin']
             leaving = ((place.abs() > edge) & (place * self.cmd_dir > 0)).any(dim=-1)      # near a line and heading over it
-            draw = draw | (leaving & ((self.cmd_kind == 0) | (self.cmd_kind == 3)))
-        shake = (self.cmd_kind == 3) & (self.cmd_jitter >= int(self.command['jitter_steps'])) & ~draw
+            draw = draw | (leaving & ((self.cmd_kind == HELD) | (self.cmd_kind == JITTER)))
+        shake = (self.cmd_kind == JITTER) & (self.cmd_jitter >= int(self.command['jitter_steps'])) & ~draw
         if shake.any():
             self.cmd_dir = torch.where(shake[..., None], self._cmd_compass(), self.cmd_dir)
             self.cmd_speed = torch.where(shake, self._cmd_speeds(), self.cmd_speed)

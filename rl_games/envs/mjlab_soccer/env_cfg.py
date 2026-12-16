@@ -17,9 +17,9 @@ from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
+from rl_games.envs.mjlab_soccer.motion import JOINTS
 from rl_games.envs.mjlab_soccer.scene import player_names, sim_sizes, soccer_scene_cfg
 
-JOINTS = 29
 PROPRIO_STEP = 3 + 3 + JOINTS + JOINTS + JOINTS
 HISTORY = 5
 PROPRIO_DIM = PROPRIO_STEP * HISTORY
@@ -54,7 +54,7 @@ def _proprio(name, noise, history, biased):
     return ObservationGroupCfg(terms=terms, concatenate_terms=True, enable_corruption=noise, history_length=history)
 
 
-def soccer_env_cfg(num_envs, team_size, episode_seconds=30.0, randomize=True, noise=True, history=HISTORY, pushes=True, wall_margin=None,
+def soccer_env_cfg(num_envs, team_size, episode_seconds=30.0, randomize=True, noise=True, pushes=True, wall_margin=None,
                    foot_friction=None, impratio=None):
     """The `ManagerBasedRlEnvCfg` of G1 soccer. `team_size` 0 is one player alone. `randomize`: mjlab's
     randomisation of the G1 (foot friction, encoder bias, the torso's centre of mass); `pushes`: a shove now
@@ -86,7 +86,7 @@ def soccer_env_cfg(num_envs, team_size, episode_seconds=30.0, randomize=True, no
                 'asset_cfg': SceneEntityCfg(name), 'velocity_range': {'x': (-0.5, 0.5), 'y': (-0.5, 0.5), 'yaw': (-0.5, 0.5)}})
     return ManagerBasedRlEnvCfg(
         scene=soccer_scene_cfg(num_envs, team_size, **({} if wall_margin is None else {'wall_margin': wall_margin})),
-        observations={name: _proprio(name, noise, history, randomize) for name in names},
+        observations={name: _proprio(name, noise, HISTORY, randomize) for name in names},
         actions={name: JointPositionActionCfg(entity_name=name, actuator_names=('.*',), scale=ACTION_REACH, use_default_offset=True)
                  for name in names},
         events=events,

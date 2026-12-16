@@ -16,13 +16,10 @@ from rl_games.envs.dmc_soccer_humanoid_sim import ACTION_DIM                    
 
 pytestmark = pytest.mark.skipif(not os.path.exists(motion_module.default_path()), reason='needs the CMU 2019 mocap file')
 
-MOTION = {'subjects': ('009',)}
+from tests.test_dmc_soccer_humanoid_getup import MOTION, make_env                                # noqa: E402
+
 BODY = 193                          # the player's own body in the observation
 CMD = 10                            # the command: its target point as a ball sensor would see it (3 + 3 + 3) and the speed
-
-
-def make_env(num_actors=4, **kwargs):
-    return HumanoidSoccer('humanoid', num_actors, **{**dict(physics='mujoco', pitch_grid=1, motion=MOTION, seed=5, device='cpu'), **kwargs})
 
 
 def heading_vector(env):
@@ -476,7 +473,6 @@ def test_players_can_be_solid_to_each_other_and_not_to_themselves():
     roots = [int(model.body_rootid[int(body)]) for body in lay.root_body]
     limbs = [[g for g in range(model.ngeom) if owner[g] == root and (model.geom_contype[g] or model.geom_conaffinity[g])] for root in roots]
     assert all(len(geoms) > 10 for geoms in limbs)
-    ground = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'ground') if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'ground') >= 0 else None
     for p, geoms in enumerate(limbs):
         assert not any(_collide(model, a, b) for a in geoms for b in geoms), 'a body does not touch itself'
         assert all(_collide(model, a, lay.ball_geom) for a in geoms), 'it touches the ball'

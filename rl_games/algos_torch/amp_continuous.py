@@ -1,7 +1,7 @@
 """AMP (adversarial motion priors) on rl_games' PPO: the discriminator loop of MimicKit.
 
-Reference: github.com/xbpeng/MimicKit, `mimickit/learning/amp_agent.py`. The policy side is `A2CAgent`,
-untouched; this class adds what MimicKit's `AMPAgent` adds to its PPO agent:
+Reference: github.com/xbpeng/MimicKit, `mimickit/learning/amp_agent.py`. The policy side is `A2CAgent`;
+this class adds what MimicKit's `AMPAgent` adds to its PPO agent:
 
   rollout      the env's discriminator observation of every step is kept (`infos['disc_obs']`)
   reward       task_reward_weight * task + disc_reward_weight * style, style = -log(1 - D) * scale
@@ -15,6 +15,11 @@ What the environment has to provide:
   infos['disc_obs']                 [num_actors * num_agents, D] at every step, rows as the observation rows:
                                     the window ending at the state the step produced, before any reset
   vec_env.fetch_disc_obs_demo(n)    [n, D] reference windows
+
+Beside MimicKit's loop the class has what a run that starts from a trained policy needed (all off by default):
+the policy held still after a restore while the critic catches up (`restore_warmup_epochs`), a share of every
+step for the actor and for `skills_actor`'s head (`controller_lr_scale`, `controller_inputs`,
+`controller_hold_epochs`, `head_lr_scale`), and the readout `grad_agreement`.
 
 Settings are the dict `config['amp']`, see `AMP_DEFAULTS`.
 """
@@ -79,6 +84,8 @@ AMP_DEFAULTS = {
     'grad_agreement': False,
 }
 
+# The parts of a policy the settings above name, by the prefix of their weights' names (`skills_actor` has the
+# head that names the skill and the team network).
 GRAD_PARTS = {'actor': ('a2c_network.actor_mlp.', 'a2c_network.mu.'), 'head': ('a2c_network.high_',),
               'team': ('a2c_network.team_',)}
 
@@ -150,12 +157,12 @@ class AMPAgent(a2c_continuous.A2CAgent):
             raise ValueError(f"amp disc_optimizer must be 'sgd' or 'adam', got {cfg['disc_optimizer']!r}")
         self.disc_replay = DiscReplayBuffer(cfg['disc_buffer_size'], self.disc_obs_dim, self.ppo_device)
         self.disc_stats = {}
-        self._controller_hold = int(self.amp_config['controller_hold_epochs'])
+        self._controller_hold = int(cfg['controller_hold_epochs'])
         if self._controller_hold < 0:
-            raise ValueError(f"amp controller_hold_epochs is 0 or more; got {self.amp_config['controller_hold_epochs']}")
-        self._controller_steps = self._controller_step_scales(float(self.amp_config['controller_lr_scale']))
+            raise ValueError(f"amp controller_hold_epochs is 0 or more; got {cfg['controller_hold_epochs']}")
+        self._controller_steps = self._controller_step_scales(float(cfg['controller_lr_scale']))
         self._controller_held_steps = self._controller_step_scales(0.0) if self._controller_hold else []
-        self._head_steps = self._head_step_scales(float(self.amp_config['head_lr_scale']))
+        self._head_steps = self._head_step_scales(float(cfg['head_lr_scale']))
         self._warmup_left = 0            # epochs still to hold the policy after a restore
         self.grad_agreement, self._grad_samples = {}, None      # see `grad_agreement` in the defaults
         self._holding_policy = False
@@ -253,6 +260,11 @@ class AMPAgent(a2c_continuous.A2CAgent):
         if clip is not None:
             self.dataset.values_dict['advantages'].clamp_(-float(clip), float(clip))
 
+    def _part_weights(self, part):
+        """[(name, weight)] of a part of the policy (`GRAD_PARTS`), named as in a model that is not compiled."""
+        named = ((name.replace('_orig_mod.', ''), weight) for name, weight in self.model.named_parameters())
+        return [(name, weight) for name, weight in named if name.startswith(GRAD_PARTS[part])]
+
     def _controller_step_scales(self, scale):
         """[(weight, share)] for `controller_lr_scale` and `controller_hold_epochs`: the actor's weights and the share
         of a step each takes at this `scale` (a number, or for the first layer a tensor with 1 at the columns of the
@@ -263,10 +275,7 @@ class AMPAgent(a2c_continuous.A2CAgent):
         if scale == 1.0:
             return []
         first, out = 'a2c_network.actor_mlp.0.weight', []
-        for name, weight in self.model.named_parameters():
-            name = name.replace('_orig_mod.', '')
-            if not name.startswith(('a2c_network.actor_mlp.', 'a2c_network.mu.')):
-                continue
+        for name, weight in self._part_weights('actor'):
             share = scale
             if name == first and inputs is not None:
                 if not 0 < int(inputs) <= weight.shape[1]:
@@ -284,8 +293,7 @@ class AMPAgent(a2c_continuous.A2CAgent):
             raise ValueError(f'amp head_lr_scale is 0 or more; got {scale}')
         if scale == 1.0:
             return []
-        out = [(weight, scale) for name, weight in self.model.named_parameters()
-               if name.replace('_orig_mod.', '').startswith(('a2c_network.high_mlp.', 'a2c_network.high_out.'))]
+        out = [(weight, scale) for _, weight in self._part_weights('head')]
         if not out:
             raise ValueError('amp head_lr_scale found no head (a2c_network.high_mlp, a2c_network.high_out) in the model: '
                              'it is for the network skills_actor')
@@ -307,12 +315,11 @@ class AMPAgent(a2c_continuous.A2CAgent):
     def _sample_gradients(self):
         """Keep this minibatch's gradient by part of the policy, for the epoch's first pass over the rollout (the
         later passes see the same minibatches at the same weights)."""
-        for part, prefixes in GRAD_PARTS.items():
+        for part in GRAD_PARTS:
             kept = self._grad_samples.setdefault(part, [])
             if len(kept) >= self.num_minibatches:
                 continue
-            grads = [weight.grad.flatten() for name, weight in self.model.named_parameters()
-                     if weight.grad is not None and name.replace('_orig_mod.', '').startswith(prefixes)]
+            grads = [weight.grad.flatten() for _, weight in self._part_weights(part) if weight.grad is not None]
             if grads:
                 kept.append(torch.cat(grads).detach().clone())
 
