@@ -99,6 +99,11 @@ def _apply_stop_fn(params, args):
     params.setdefault('config', {})['stop_fn'] = _resolve_stop_fn(stop_fn)
 
 
+def _ase_agent(**kwargs):
+    from rl_games.algos_torch import ase_continuous
+    return ase_continuous.ASEAgent(**kwargs)
+
+
 def _amp_agent(**kwargs):
     from rl_games.algos_torch import amp_continuous
     return amp_continuous.AMPAgent(**kwargs)
@@ -127,6 +132,7 @@ class Runner:
         self.algo_factory.register_builder('a2c_continuous', lambda **kwargs : a2c_continuous.A2CAgent(**kwargs))
         self.algo_factory.register_builder('a2c_discrete', lambda **kwargs : a2c_discrete.DiscreteA2CAgent(**kwargs)) 
         self.algo_factory.register_builder('amp_continuous', lambda **kwargs : _amp_agent(**kwargs))
+        self.algo_factory.register_builder('ase_continuous', lambda **kwargs : _ase_agent(**kwargs))
         self.algo_factory.register_builder('sac', lambda **kwargs: sac_agent.SACAgent(**kwargs))
         #self.algo_factory.register_builder('dqn', lambda **kwargs : dqnagent.DQNAgent(**kwargs))
 
@@ -135,6 +141,8 @@ class Runner:
         self.player_factory.register_builder('a2c_discrete', lambda **kwargs : players.PpoPlayerDiscrete(**kwargs))
         # AMP changes the training loop only: its policy plays like any continuous PPO policy
         self.player_factory.register_builder('amp_continuous', lambda **kwargs : players.PpoPlayerContinuous(**kwargs))
+        # ASE too: the env puts the latent into the observation
+        self.player_factory.register_builder('ase_continuous', lambda **kwargs : players.PpoPlayerContinuous(**kwargs))
         self.player_factory.register_builder('sac', lambda **kwargs : players.SACPlayer(**kwargs))
         #self.player_factory.register_builder('dqn', lambda **kwargs : players.DQNPlayer(**kwargs))
 

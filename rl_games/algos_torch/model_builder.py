@@ -2,6 +2,7 @@ from rl_games.common import object_factory
 import rl_games.algos_torch
 from rl_games.algos_torch import network_builder
 from rl_games.algos_torch import flash_sac_network
+from rl_games.algos_torch import skills_network
 from rl_games.algos_torch import models
 
 NETWORK_REGISTRY = {}
@@ -23,6 +24,7 @@ class NetworkBuilder:
                                               lambda **kwargs: network_builder.A2CResnetBuilder())
         self.network_factory.register_builder('soft_actor_critic', lambda **kwargs: network_builder.SACBuilder())
         self.network_factory.register_builder('flash_sac', lambda **kwargs: flash_sac_network.FlashSACBuilder())
+        self.network_factory.register_builder('skills_actor', lambda **kwargs: skills_network.SkillsBuilder())
 
     def load(self, params):
         network_name = params['name']

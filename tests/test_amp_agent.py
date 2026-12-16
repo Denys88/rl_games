@@ -407,3 +407,261 @@ def test_non_finite_demo_rows_raise():
         agent.train_epoch()
     assert agent.disc_obs_norm.count.item() == 1        # nothing reached the normalizer
     agent.writer.close()
+
+
+@pytest.mark.parametrize('clip', [None, 4.0])
+def test_norm_adv_clip_bounds_the_advantage_of_a_rare_huge_reward(clip):
+    """MimicKit's `norm_adv_clip`: one step that pays a thousand times the others must not own the update."""
+    agent, _ = make_amp_agent(amp={'norm_adv_clip': clip})
+    batch = _rollout(agent)
+    batch['returns'][5] += 1000.0
+    agent.prepare_dataset(batch)
+    advantages = agent.dataset.values_dict['advantages']
+    if clip is None:
+        assert advantages.abs().max() > 5.0, 'without the clip the outlier stands'
+    else:
+        assert advantages.abs().max() <= clip and (advantages.abs() == clip).sum() >= 1
+        assert advantages.abs().median() > 0.01, 'the other steps keep their advantages'
+
+
+def test_restore_warmup_epochs_hold_the_policy_while_the_discriminator_trains(tmp_path):
+    """A restored run starts with every env freshly reset and an empty replay: its first updates were up to 600
+    times the usual size (KL 12.9 in one epoch) and wiped out a learned skill. During the warm-up the policy
+    does not move; the discriminator and its replay catch up."""
+    agent, _ = make_amp_agent(seed=1)
+    _train(agent, 2)
+    agent.save(str(tmp_path / 'ckpt'))
+
+    other, _ = make_amp_agent(seed=99, amp={'restore_warmup_epochs': 2})
+    other.restore(str(tmp_path / 'ckpt.pth'))
+    other.init_tensors()
+    other.obs = other.env_reset()
+    policy = [p.detach().clone() for p in other.model.parameters()]
+    disc = [p.detach().clone() for p in other.disc.parameters()]
+    lr = other.last_lr
+    assert lr > 0
+    for _ in range(2):
+        other.train_epoch()
+        assert all(torch.equal(a, b) for a, b in zip(policy, other.model.parameters())), 'the policy is held'
+    assert any(not torch.equal(a, b) for a, b in zip(disc, other.disc.parameters())), 'the discriminator trains'
+    other.train_epoch()
+    assert any(not torch.equal(a, b) for a, b in zip(policy, other.model.parameters())), 'then the policy trains again'
+    assert other.last_lr == lr and all(group['lr'] == lr for group in other.optimizer.param_groups)
+
+    fresh, _ = make_amp_agent(seed=3, amp={'restore_warmup_epochs': 2})
+    start = [p.detach().clone() for p in fresh.model.parameters()]
+    _train(fresh, 1)
+    assert any(not torch.equal(a, b) for a, b in zip(start, fresh.model.parameters())), 'a run from scratch trains at once'
+    for a in (agent, other, fresh):
+        a.writer.close()
+
+
+CONTROLLER = ('a2c_network.actor_mlp.0.bias', 'a2c_network.mu.weight', 'a2c_network.mu.bias')
+FIRST = 'a2c_network.actor_mlp.0.weight'
+
+
+def test_controller_lr_scale_shrinks_the_actors_step_but_not_the_new_columns():
+    """The 2v2 run starts from the solo controller: its weights learn at a tenth of the rate, the first layer's
+    columns for the inputs that are new (from `controller_inputs` on) and the critic at the full rate."""
+    agent, _ = make_amp_agent(seed=1, amp={'controller_lr_scale': 0.1, 'controller_inputs': 3})
+    params = dict(agent.model.named_parameters())
+    before = {name: p.detach().clone() for name, p in params.items()}
+    agent.optimizer.zero_grad()
+    sum(p.sum() for p in params.values() if p.requires_grad).backward()        # every gradient is 1: Adam's first step is lr
+    agent.trancate_gradients_and_step()
+    moved = {name: params[name].detach() - before[name] for name in params}
+    lr = agent.last_lr
+    near = lambda tensor, step: torch.allclose(tensor, torch.full_like(tensor, step), atol=3e-7)
+    assert near(moved[FIRST][:, 3:], -lr) and near(moved[FIRST][:, :3], -0.1 * lr)
+    assert all(near(moved[name], -0.1 * lr) for name in CONTROLLER)
+    assert near(moved['a2c_network.value.weight'], -lr) and near(moved['a2c_network.value.bias'], -lr)
+    agent.writer.close()
+
+
+def test_controller_lr_scale_zero_freezes_the_controller_through_training():
+    agent, _ = make_amp_agent(seed=1, amp={'controller_lr_scale': 0.0, 'controller_inputs': 1})
+    params = dict(agent.model.named_parameters())
+    before = {name: p.detach().clone() for name, p in params.items()}
+    disc = [p.detach().clone() for p in agent.disc.parameters()]
+    _train(agent, 2)
+    assert all(torch.equal(params[name], before[name]) for name in CONTROLLER)
+    # (the fake env's last observation number is always 0: that column has no gradient and stays in any case)
+    assert torch.equal(params[FIRST][:, :1], before[FIRST][:, :1]) and not torch.equal(params[FIRST][:, 1:], before[FIRST][:, 1:])
+    assert not torch.equal(params['a2c_network.value.weight'], before['a2c_network.value.weight']), 'the critic learns'
+    assert any(not torch.equal(a, b) for a, b in zip(disc, agent.disc.parameters())), 'and so does the discriminator'
+    agent.writer.close()
+
+
+def test_controller_hold_epochs_keeps_the_controller_still_at_first_and_trains_it_after():
+    """A run on pretrained skills with a new critic and a new discriminator: the skills take no step in the run's
+    first epochs, while those two learn what they are worth, and are trained after that."""
+    agent, _ = make_amp_agent(seed=1, amp={'controller_hold_epochs': 2})
+    params = dict(agent.model.named_parameters())
+    before = {name: p.detach().clone() for name, p in params.items()}
+    agent.init_tensors()
+    agent.obs = agent.env_reset()
+    for _ in range(2):
+        agent.update_epoch()
+        agent.train_epoch()
+    assert all(torch.equal(params[name], before[name]) for name in CONTROLLER + (FIRST,))
+    assert not torch.equal(params['a2c_network.value.weight'], before['a2c_network.value.weight']), 'the critic learns meanwhile'
+    agent.update_epoch()
+    agent.train_epoch()
+    assert all(not torch.equal(params[name], before[name]) for name in CONTROLLER)
+    agent.writer.close()
+
+
+def test_controller_hold_epochs_leaves_the_new_columns_training_and_gives_way_to_the_scale():
+    agent, _ = make_amp_agent(seed=1, amp={'controller_hold_epochs': 1, 'controller_lr_scale': 0.1, 'controller_inputs': 3})
+    params = dict(agent.model.named_parameters())
+    lr = agent.last_lr
+    near = lambda tensor, step: torch.allclose(tensor, torch.full_like(tensor, step), atol=3e-7)
+
+    def one_step():
+        before = {name: p.detach().clone() for name, p in params.items()}
+        agent.optimizer.zero_grad()
+        sum(p.sum() for p in params.values() if p.requires_grad).backward()    # every gradient is 1: Adam's step is lr
+        agent.trancate_gradients_and_step()
+        return {name: params[name].detach() - before[name] for name in params}
+
+    agent.update_epoch()                            # the run's first epoch: held
+    moved = one_step()
+    assert near(moved[FIRST][:, 3:], -lr) and near(moved[FIRST][:, :3], 0.0)
+    assert all(near(moved[name], 0.0) for name in CONTROLLER)
+    assert near(moved['a2c_network.value.weight'], -lr)
+    agent.update_epoch()                            # the second: the scale
+    moved = one_step()
+    assert near(moved[FIRST][:, 3:], -lr) and near(moved[FIRST][:, :3], -0.1 * lr)
+    assert all(near(moved[name], -0.1 * lr) for name in CONTROLLER)
+    agent.writer.close()
+
+
+def test_controller_settings_are_checked():
+    with pytest.raises(ValueError, match='controller_lr_scale'):
+        make_amp_agent(amp={'controller_lr_scale': -0.1})
+    with pytest.raises(ValueError, match='controller_inputs'):
+        make_amp_agent(amp={'controller_lr_scale': 0.1, 'controller_inputs': 9})          # the observation is 4 wide
+    with pytest.raises(ValueError, match='controller_hold_epochs'):
+        make_amp_agent(amp={'controller_hold_epochs': -1})
+    agent, _ = make_amp_agent(seed=1)
+    assert agent._controller_steps == [], 'by default every weight takes the whole step'
+    agent.writer.close()
+
+
+def test_disc_reward_schedule_fades_the_style_weight_with_the_frames():
+    agent, _ = make_amp_agent(amp={'task_reward_weight': 1.0, 'disc_reward_weight': 0.3,
+                                   'disc_reward_schedule': {'to': 0.1, 'start_frame': 1000, 'frames': 2000}})
+    for frame, weight in ((0, 0.3), (1000, 0.3), (2000, 0.2), (3000, 0.1), (9000, 0.1)):
+        agent.frame = frame
+        assert agent.style_weight() == pytest.approx(weight), frame
+    plain, _ = make_amp_agent(amp={'disc_reward_weight': 0.3})
+    plain.frame = 10 ** 9
+    assert plain.style_weight() == 0.3, 'no schedule: the weight of the config, whatever the frame'
+
+
+def test_the_rollout_is_paid_with_the_scheduled_style_weight():
+    amp = {'task_reward_weight': 1.0, 'disc_reward_weight': 0.3}
+    scheduled, _ = make_amp_agent(amp={**amp, 'disc_reward_schedule': {'to': 0.1, 'start_frame': 0, 'frames': 100}})
+    constant, _ = make_amp_agent(amp={**amp, 'disc_reward_weight': 0.1})
+    start, _ = make_amp_agent(amp=amp)
+    scheduled.frame = 5000                                  # past the schedule's end
+    returns = [_rollout(agent)['returns'] for agent in (scheduled, constant, start)]
+    torch.testing.assert_close(returns[0], returns[1])
+    assert (returns[0] - returns[2]).abs().max() > 1e-3, 'the style weight matters to these returns'
+    _train(scheduled, 1)
+    assert scheduled.disc_stats['disc_reward_weight'] == pytest.approx(0.1), 'logged with the other amp numbers'
+
+
+def test_disc_reward_schedule_is_checked():
+    for schedule, word in (({'to': 0.1, 'start_frame': 0, 'frames': 100, 'until': 3}, 'until'), ({'to': 0.1, 'start_frame': 0, 'frames': 0}, 'frames'),
+                           ({'to': -0.1, 'start_frame': 0, 'frames': 100}, 'to'), ({'start_frame': 0, 'frames': 100}, 'to')):
+        with pytest.raises(ValueError, match=word):
+            make_amp_agent(amp={'disc_reward_schedule': schedule})
+
+
+def test_mean_cosine_of_gradients():
+    from rl_games.algos_torch.amp_continuous import mean_cosine
+    a, b = torch.tensor([1.0, 0.0, 2.0]), torch.tensor([0.0, 3.0, 0.0])
+    assert mean_cosine([a, 2 * a]) == pytest.approx(1.0)
+    assert mean_cosine([a, a, -a]) == pytest.approx(-1 / 3)
+    assert mean_cosine([a, b]) == pytest.approx(0.0)
+    assert mean_cosine([a]) is None and mean_cosine([a, torch.zeros(3)]) is None
+
+
+def test_grad_agreement_is_read_while_the_policy_is_held(tmp_path):
+    """Is there a gradient to follow? While a restored policy is held its weights do not move, so the gradients of
+    an epoch's minibatches (different envs) are estimates of one and the same gradient: their mean cosine is how
+    much of a step is signal. Runs g1a7-g1a18 (14 Dec) walked a good head downhill on noise; this reads it in a
+    minute. Once the policy trains nothing is read."""
+    agent, _ = make_amp_agent(seed=1, num_envs=8, minibatch_size=ROLLOUT)       # 8 envs: two minibatches an epoch
+    _train(agent, 1)
+    agent.save(str(tmp_path / 'ckpt'))
+    other, _ = make_amp_agent(seed=5, num_envs=8, minibatch_size=ROLLOUT, amp={'restore_warmup_epochs': 2, 'grad_agreement': True})
+    assert other.grad_agreement == {}
+    other.restore(str(tmp_path / 'ckpt.pth'))
+    other.init_tensors()
+    other.obs = other.env_reset()
+    other.train_epoch()
+    read = dict(other.grad_agreement)
+    assert set(read) == {'actor'} and -1.0 <= read['actor'] <= 1.0
+    other.train_epoch()
+    other.train_epoch()                                         # the policy trains: nothing is read
+    assert other.grad_agreement == {}
+    plain, _ = make_amp_agent(seed=5, num_envs=8, minibatch_size=ROLLOUT, amp={'restore_warmup_epochs': 2})
+    plain.restore(str(tmp_path / 'ckpt.pth'))
+    _train(plain, 1)
+    assert plain.grad_agreement == {}
+    for a in (agent, other, plain):
+        a.writer.close()
+
+
+def _skills_with_a_team(network):
+    """The network `skills_actor` with a team network (`team_units`) for the fake env: 4 observation numbers."""
+    return {'name': 'skills_actor', 'separate': True, 'space': network['space'],
+            'mlp': {'units': [16, 8], 'activation': 'relu', 'initializer': {'name': 'default'}},
+            'skills': {'proprio_dim': 2, 'latent_dim': 3, 'high_units': [12], 'team_units': [10]}}
+
+
+def test_head_lr_scale_shrinks_the_heads_step_and_the_team_network_takes_the_whole_of_it():
+    """2v2 on a head from the solo drills: the head breaks under a step large enough to learn from, so it and the
+    skills take a share of every step (`head_lr_scale`, `controller_lr_scale`) while the team network beside the
+    head, new, takes all of it."""
+    agent, _ = make_amp_agent(seed=1, network=_skills_with_a_team, normalize_input=False,
+                              amp={'head_lr_scale': 0.1, 'controller_lr_scale': 0.2})
+    params = dict(agent.model.named_parameters())
+    before = {name: p.detach().clone() for name, p in params.items()}
+    agent.optimizer.zero_grad()
+    sum(p.sum() for p in params.values() if p.requires_grad).backward()        # every gradient is 1: Adam's first step is lr
+    agent.trancate_gradients_and_step()
+    moved = {name: params[name].detach() - before[name] for name in params}
+    lr = agent.last_lr
+    near = lambda tensor, step: torch.allclose(tensor, torch.full_like(tensor, step), atol=3e-7)
+    head = [name for name in params if name.startswith(('a2c_network.high_mlp.', 'a2c_network.high_out.'))]
+    team = [name for name in params if name.startswith('a2c_network.team_')]
+    skills = [name for name in params if name.startswith(('a2c_network.actor_mlp.', 'a2c_network.mu.'))]
+    assert len(head) == 4 and len(team) == 6 and len(skills) == 6
+    assert all(near(moved[name], -0.1 * lr) for name in head)
+    assert all(near(moved[name], -lr) for name in team)
+    assert all(near(moved[name], -0.2 * lr) for name in skills)
+    assert near(moved['a2c_network.value.weight'], -lr)
+    agent.writer.close()
+
+    with pytest.raises(ValueError, match='head_lr_scale'):
+        make_amp_agent(network=_skills_with_a_team, normalize_input=False, amp={'head_lr_scale': -0.1})
+    with pytest.raises(ValueError, match='head_lr_scale found no head'):
+        make_amp_agent(amp={'head_lr_scale': 0.1})                              # a plain actor has no head
+
+
+def test_grad_agreement_reads_the_team_network_as_a_part_of_its_own(tmp_path):
+    agent, _ = make_amp_agent(seed=1, num_envs=8, minibatch_size=ROLLOUT, network=_skills_with_a_team, normalize_input=False)
+    _train(agent, 1)
+    agent.save(str(tmp_path / 'ckpt'))
+    other, _ = make_amp_agent(seed=5, num_envs=8, minibatch_size=ROLLOUT, network=_skills_with_a_team, normalize_input=False,
+                              amp={'restore_warmup_epochs': 2, 'grad_agreement': True})
+    other.restore(str(tmp_path / 'ckpt.pth'))
+    other.init_tensors()
+    other.obs = other.env_reset()
+    other.train_epoch()
+    assert set(other.grad_agreement) == {'actor', 'head', 'team'}
+    for a in (agent, other):
+        a.writer.close()

@@ -43,10 +43,57 @@ AMP_DEFAULTS = {
     'disc_reward_scale': 2.0,
     'task_reward_weight': 0.5,
     'disc_reward_weight': 0.5,
+    # {to, start_frame, frames}: from `start_frame`, over `frames` frames, the style weight goes in a straight line
+    # from `disc_reward_weight` to `to`. None: it stays.
+    'disc_reward_schedule': None,
     # rl_games' `fixed_sigma: True` is one std per action that is still trained. True here stops training it,
     # which is MimicKit's `actor_std_type: FIXED` (the std stays at its `sigma_init`).
     'freeze_sigma': False,
+    # MimicKit's `norm_adv_clip` (4.0 there): normalised advantages are clamped to +- this. Without it one rare
+    # huge reward (a goal) can own an update and wreck the policy. None: no clamp, as rl_games' PPO.
+    'norm_adv_clip': None,
+    # Epochs after a restore in which the policy does not train (its learning rate is 0) while rollouts go on
+    # and the discriminator and its replay train. A restored run starts with every env freshly reset and an
+    # empty replay, a state distribution the run never trains on otherwise, and the first policy updates on it
+    # can be huge. Give it at least one episode's worth of epochs. 0: train at once.
+    'restore_warmup_epochs': 0,
+    # For a run that starts from a pretrained controller: every optimiser step of the actor's weights
+    # (`actor_mlp`, `mu`) is this share of the full step (0 freezes them; 1: off). The critic and the
+    # discriminator take the full step. With `controller_inputs: n` the first layer's columns from input n on
+    # (inputs the controller did not have) take the full step too. For Adam without weight decay this is a
+    # learning rate per weight. With a shared trunk the critic's trunk is the actor's and is scaled with it.
+    'controller_lr_scale': 1.0,
+    'controller_inputs': None,
+    # In the run's first epochs (counted as rl_games counts them: a restore carries the count on) the same weights
+    # take no step at all, and `controller_lr_scale` after that. For a run whose critic and discriminator are new:
+    # they learn what the pretrained actor is worth before their first guesses can move it. 0: no hold.
+    'controller_hold_epochs': 0,
+    # The same for the head of the network `skills_actor` (`high_mlp`, `high_out`: what names the skill): the share
+    # of every step it takes. With a team network beside it (`skills.team_units`) the head can be kept nearly
+    # still while the new network takes the full step. 1: off.
+    'head_lr_scale': 1.0,
+    # A readout, no effect on training. While a restored policy is held (`restore_warmup_epochs`) its weights do not
+    # move, so the gradients of an epoch's minibatches (different envs) estimate one and the same gradient. Their
+    # mean cosine, by part of the policy (`actor`: actor_mlp and mu; `head`: skills_actor's head), is written to
+    # `info/grad_agreement_<part>` and printed: near 0 the steps are noise, and a tuned policy is walked downhill.
+    'grad_agreement': False,
 }
+
+GRAD_PARTS = {'actor': ('a2c_network.actor_mlp.', 'a2c_network.mu.'), 'head': ('a2c_network.high_',),
+              'team': ('a2c_network.team_',)}
+
+
+def mean_cosine(vectors):
+    """The mean cosine over all pairs of these vectors; None for fewer than two or with a zero vector among them."""
+    if len(vectors) < 2:
+        return None
+    rows = torch.stack([v.flatten().double() for v in vectors])
+    norms = rows.norm(dim=-1)
+    if bool((norms == 0).any()):
+        return None
+    cos = (rows / norms[:, None]) @ (rows / norms[:, None]).T
+    n = len(vectors)
+    return float((cos.sum() - cos.diagonal().sum()) / (n * (n - 1)))
 
 DISC_INFO_KEYS = ('disc_loss', 'disc_grad_penalty', 'disc_agent_acc', 'disc_demo_acc', 'disc_agent_logit',
                   'disc_demo_logit', 'disc_logit_loss')
@@ -85,6 +132,7 @@ class AMPAgent(a2c_continuous.A2CAgent):
         cfg = self.amp_config
         self.task_reward_weight = float(cfg['task_reward_weight'])
         self.disc_reward_weight = float(cfg['disc_reward_weight'])
+        self.disc_reward_schedule = self._checked_disc_reward_schedule(cfg['disc_reward_schedule'])
         self.disc_reward_scale = float(cfg['disc_reward_scale'])
         self.disc_epochs = int(cfg['disc_epochs'])
         self.disc_minibatch_size = int(cfg['disc_minibatch_size'] or self.minibatch_size)
@@ -102,6 +150,15 @@ class AMPAgent(a2c_continuous.A2CAgent):
             raise ValueError(f"amp disc_optimizer must be 'sgd' or 'adam', got {cfg['disc_optimizer']!r}")
         self.disc_replay = DiscReplayBuffer(cfg['disc_buffer_size'], self.disc_obs_dim, self.ppo_device)
         self.disc_stats = {}
+        self._controller_hold = int(self.amp_config['controller_hold_epochs'])
+        if self._controller_hold < 0:
+            raise ValueError(f"amp controller_hold_epochs is 0 or more; got {self.amp_config['controller_hold_epochs']}")
+        self._controller_steps = self._controller_step_scales(float(self.amp_config['controller_lr_scale']))
+        self._controller_held_steps = self._controller_step_scales(0.0) if self._controller_hold else []
+        self._head_steps = self._head_step_scales(float(self.amp_config['head_lr_scale']))
+        self._warmup_left = 0            # epochs still to hold the policy after a restore
+        self.grad_agreement, self._grad_samples = {}, None      # see `grad_agreement` in the defaults
+        self._holding_policy = False
         self._rollout_step = 0
 
     # ------------------------------------------------------------------ rollout
@@ -148,6 +205,29 @@ class AMPAgent(a2c_continuous.A2CAgent):
     def _normalize(self, disc_obs):
         return self.disc_obs_norm(disc_obs).float()
 
+    @staticmethod
+    def _checked_disc_reward_schedule(schedule):
+        if not schedule:
+            return None
+        schedule = dict(schedule)
+        unknown, missing = set(schedule) - {'to', 'start_frame', 'frames'}, {'to', 'start_frame', 'frames'} - set(schedule)
+        if unknown or missing:
+            raise ValueError(f'amp disc_reward_schedule needs to, start_frame and frames, and nothing else; '
+                             f'unknown {sorted(unknown)}, missing {sorted(missing)}')
+        if int(schedule['frames']) <= 0:
+            raise ValueError(f"amp disc_reward_schedule: frames must be 1 or more, got {schedule['frames']}")
+        if float(schedule['to']) < 0:
+            raise ValueError(f"amp disc_reward_schedule: to (the style weight at the end) must be 0 or more, got {schedule['to']}")
+        return {'to': float(schedule['to']), 'start_frame': int(schedule['start_frame']), 'frames': int(schedule['frames'])}
+
+    def style_weight(self):
+        """The style reward's weight at this frame: `disc_reward_weight`, moved along `disc_reward_schedule`."""
+        schedule = self.disc_reward_schedule
+        if not schedule:
+            return self.disc_reward_weight
+        share = min(1.0, max(0.0, (self.frame - schedule['start_frame']) / schedule['frames']))
+        return self.disc_reward_weight + share * (schedule['to'] - self.disc_reward_weight)
+
     def discount_values(self, fdones, last_extrinsic_values, mb_fdones, mb_extrinsic_values, mb_rewards):
         # both rollout paths call this once, with the rollout's rewards, right before GAE
         bad_rows = (~torch.isfinite(self.mb_disc_obs)).any(dim=-1).sum().item()
@@ -158,13 +238,109 @@ class AMPAgent(a2c_continuous.A2CAgent):
         self._style_mean, self._style_std = style.mean(), style.std()
         # the rollout already added the time-limit bootstrap to the stored rewards: keep it out of the blend
         boot = self.gamma * mb_extrinsic_values * self.mb_time_outs if self.value_bootstrap else 0.0
-        mb_rewards = self.task_reward_weight * (mb_rewards - boot) + self.disc_reward_weight * style + boot
+        mb_rewards = self.task_reward_weight * (mb_rewards - boot) + self.style_weight() * style + self.extra_rewards() + boot
         return super().discount_values(fdones, last_extrinsic_values, mb_fdones, mb_extrinsic_values, mb_rewards)
+
+    def extra_rewards(self):
+        """What a subclass adds to the rollout's reward (`[T, rows, 1]`, already weighted). AMP: nothing."""
+        return 0.0
 
     # ------------------------------------------------------------------ update
 
+    def prepare_dataset(self, batch_dict):
+        super().prepare_dataset(batch_dict)
+        clip = self.amp_config['norm_adv_clip']
+        if clip is not None:
+            self.dataset.values_dict['advantages'].clamp_(-float(clip), float(clip))
+
+    def _controller_step_scales(self, scale):
+        """[(weight, share)] for `controller_lr_scale` and `controller_hold_epochs`: the actor's weights and the share
+        of a step each takes at this `scale` (a number, or for the first layer a tensor with 1 at the columns of the
+        new inputs)."""
+        inputs = self.amp_config['controller_inputs']
+        if scale < 0:
+            raise ValueError(f'amp controller_lr_scale is 0 or more; got {scale}')
+        if scale == 1.0:
+            return []
+        first, out = 'a2c_network.actor_mlp.0.weight', []
+        for name, weight in self.model.named_parameters():
+            name = name.replace('_orig_mod.', '')
+            if not name.startswith(('a2c_network.actor_mlp.', 'a2c_network.mu.')):
+                continue
+            share = scale
+            if name == first and inputs is not None:
+                if not 0 < int(inputs) <= weight.shape[1]:
+                    raise ValueError(f'amp controller_inputs counts the observation numbers the controller read, 1 to {weight.shape[1]}; got {inputs}')
+                share = torch.full_like(weight, scale)
+                share[:, int(inputs):] = 1.0
+            out.append((weight, share))
+        if not out:
+            raise ValueError('amp controller_lr_scale found no actor weights (a2c_network.actor_mlp, a2c_network.mu) in the model')
+        return out
+
+    def _head_step_scales(self, scale):
+        """[(weight, share)] for `head_lr_scale`: the weights of the head that names the skill."""
+        if scale < 0:
+            raise ValueError(f'amp head_lr_scale is 0 or more; got {scale}')
+        if scale == 1.0:
+            return []
+        out = [(weight, scale) for name, weight in self.model.named_parameters()
+               if name.replace('_orig_mod.', '').startswith(('a2c_network.high_mlp.', 'a2c_network.high_out.'))]
+        if not out:
+            raise ValueError('amp head_lr_scale found no head (a2c_network.high_mlp, a2c_network.high_out) in the model: '
+                             'it is for the network skills_actor')
+        return out
+
+    def trancate_gradients_and_step(self):
+        if self._grad_samples is not None:
+            self._sample_gradients()
+        held = self._controller_hold > 0 and self.epoch_num <= self._controller_hold
+        steps = (self._controller_held_steps if held else self._controller_steps) + self._head_steps
+        if not steps:
+            return super().trancate_gradients_and_step()
+        before = [weight.detach().clone() for weight, _ in steps]
+        super().trancate_gradients_and_step()
+        with torch.no_grad():
+            for (weight, share), old in zip(steps, before):
+                weight.copy_(old + share * (weight - old))
+
+    def _sample_gradients(self):
+        """Keep this minibatch's gradient by part of the policy, for the epoch's first pass over the rollout (the
+        later passes see the same minibatches at the same weights)."""
+        for part, prefixes in GRAD_PARTS.items():
+            kept = self._grad_samples.setdefault(part, [])
+            if len(kept) >= self.num_minibatches:
+                continue
+            grads = [weight.grad.flatten() for name, weight in self.model.named_parameters()
+                     if weight.grad is not None and name.replace('_orig_mod.', '').startswith(prefixes)]
+            if grads:
+                kept.append(torch.cat(grads).detach().clone())
+
+    def update_lr(self, lr):
+        super().update_lr(lr)
+        if self._holding_policy:
+            for group in self.optimizer.param_groups:
+                group['lr'] = 0.0
+
     def train_epoch(self):
+        hold = self._warmup_left > 0
+        if hold:
+            self._warmup_left -= 1
+            lr = self.last_lr
+            self._holding_policy = True
+            self.update_lr(lr)
+        self._grad_samples = {} if hold and self.amp_config['grad_agreement'] else None
         result = list(super().train_epoch())
+        self.grad_agreement = {}
+        if self._grad_samples is not None:
+            read = {part: mean_cosine(kept) for part, kept in self._grad_samples.items()}
+            self.grad_agreement = {part: value for part, value in read.items() if value is not None}
+            self._grad_samples = None
+            print('grad agreement between minibatches (policy held): '
+                  + ', '.join(f'{part} {value:+.4f}' for part, value in self.grad_agreement.items()))
+        if hold:
+            self._holding_policy = False
+            self.update_lr(lr)             # also undoes what a schedule made of a KL of 0
         start = time.perf_counter()
         self._update_disc()
         spent = time.perf_counter() - start
@@ -219,6 +395,7 @@ class AMPAgent(a2c_continuous.A2CAgent):
         self.disc_stats = {key: (value / steps).item() for key, value in sums.items()}
         self.disc_stats['disc_reward_mean'] = self._style_mean.item()
         self.disc_stats['disc_reward_std'] = self._style_std.item()
+        self.disc_stats['disc_reward_weight'] = self.style_weight()
 
     def write_stats(self, total_time, epoch_num, step_time, play_time, update_time, a_losses, c_losses, entropies,
                     kls, last_lr, lr_mul, frame, scaled_time, scaled_play_time, curr_frames):
@@ -227,6 +404,8 @@ class AMPAgent(a2c_continuous.A2CAgent):
         for key, value in self.disc_stats.items():
             tag = 'losses/disc_loss' if key == 'disc_loss' else 'amp/' + key
             self.writer.add_scalar(tag, value, frame)
+        for part, value in self.grad_agreement.items():
+            self.writer.add_scalar(f'info/grad_agreement_{part}', value, frame)
 
     # ------------------------------------------------------------------ checkpoints
 
@@ -242,6 +421,7 @@ class AMPAgent(a2c_continuous.A2CAgent):
 
     def set_full_state_weights(self, weights, set_epoch=True):
         super().set_full_state_weights(weights, set_epoch=set_epoch)
+        self._warmup_left = int(self.amp_config['restore_warmup_epochs'])
         amp = weights.get('amp')
         if amp is None:
             print('WARNING: the checkpoint has no AMP state (a plain PPO checkpoint?): the discriminator starts fresh')

@@ -148,6 +148,10 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         loss = a_loss + 0.5 * c_loss * self.critic_coef - entropy * self.entropy_coef + b_loss * bounds_coef
         return loss, a_loss, c_loss, entropy, b_loss, sum_mask
 
+    def extra_losses(self, obs_batch, mu, rnn_masks):
+        """{name: loss} a subclass adds to the minibatch's loss (already weighted; logged as losses/<name>)."""
+        return {}
+
     def calc_gradients(self, input_dict):
         """Compute gradients needed to step the networks of the algorithm.
 
@@ -222,6 +226,9 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                         self.aux_loss_dict[k] = v.detach()
                     else:
                         self.aux_loss_dict[k] = [v.detach()]
+            for k, v in self.extra_losses(obs_batch, mu, rnn_masks).items():
+                loss = loss + v
+                self.aux_loss_dict[k] = [v.detach()]
 
             if self.multi_gpu:
                 self.optimizer.zero_grad(set_to_none=True)
