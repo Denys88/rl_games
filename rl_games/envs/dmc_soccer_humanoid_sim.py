@@ -38,7 +38,7 @@ ROOT_Q, ROOT_D = 7 + ACTION_DIM, 6 + ACTION_DIM          # a player's slice of q
 APPENDAGE_BODIES = ('rradius', 'lradius', 'rfoot', 'lfoot', 'head')
 END_EFFECTORS = ('rradius', 'lradius', 'rfoot', 'lfoot')
 SPAWN_FRACTION = 0.8                # players and the ball are placed within this part of the field
-PLAYER_CLEARANCE = 1.5              # a placed player's root from the other players' roots, when they collide
+PLAYER_CLEARANCE = 2.0              # a placed player's root from the other players' roots, when they collide: a lying body's length
 BALL_CLEARANCE = 0.6                # and from the ball
 REACH_CLEARANCE = 4.0               # a ball that was reached is put at least this far from every player
 REACH_MARGIN = 0.5                  # players and balls are placed this far beyond reach of each other
@@ -62,9 +62,25 @@ def obs_layout(team_size):
     return layout
 
 
-def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_walker_contacts=True, noslip_iterations=None):
+def _solid_to_others_only(model, team_size):
+    """Make every player's geoms touch the other players' and not their own. dm_control's switch is all or
+    nothing: with player contacts on, a body's limbs also collide with each other, and with them off (contype 0)
+    neither. Here each player gets a contype bit of its own and the others' bits as conaffinity; what it touches
+    besides (ground, ball, goals, walls: through its conaffinity) stays as with the contacts off."""
+    owner = model.body_rootid[model.geom_bodyid]
+    roots = [model.body_rootid[_id(model, mujoco.mjtObj.mjOBJ_BODY, name + 'root')] for name in player_names(team_size)]
+    bits = [1 << (i + 1) for i in range(len(roots))]
+    for bit, root in zip(bits, roots):
+        geoms = (owner == root) & (model.geom_contype != 0)
+        model.geom_contype[geoms] = bit
+        model.geom_conaffinity[geoms] = (model.geom_conaffinity[geoms] | sum(bits)) & ~bit
+
+
+def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_walker_contacts=True, noslip_iterations=None,
+                          self_contacts=True):
     """dm_control's humanoid soccer model compiled for every pitch size of the grid: a list of MjModel that
-    differ only in the pitch, and each one's pitch half sizes."""
+    differ only in the pitch, and each one's pitch half sizes. `self_contacts: False` (with the players solid):
+    see `_solid_to_others_only`."""
     from dm_control.locomotion import soccer
     from dm_control.locomotion.soccer import (MINI_FOOTBALL_GOAL_SIZE, MINI_FOOTBALL_MAX_AREA_PER_HUMANOID,
                                               MINI_FOOTBALL_MIN_AREA_PER_HUMANOID, RGBA_BLUE, RGBA_RED, Humanoid,
@@ -90,6 +106,8 @@ def build_humanoid_models(team_size=1, pitch_scale=1.0, pitch_grid=4, disable_wa
         model = mujoco.MjModel.from_xml_string(root.to_xml_string(), root.get_assets())
         if noslip_iterations is not None:
             model.opt.noslip_iterations = noslip_iterations
+        if not self_contacts:
+            _solid_to_others_only(model, team_size)
         models.append(model)
         sizes.append(arena._size)
     return models, np.asarray(sizes, dtype=np.float64)
@@ -161,15 +179,20 @@ class HumanoidSoccerSim:
 
     motion: a `MotionLibrary` on this sim's device and dtype, or the keyword arguments of one (None: its
     defaults). physics: 'warp' (the GPU) or 'mujoco' (the CPU reference, float64). nconmax and njmax: contact
-    and constraint room per match on the GPU (default 32 and 100 a player)."""
+    and constraint room per match on the GPU (default 32 and 100 a player). self_contacts: False, with
+    disable_walker_contacts: False: the players are solid to each other but no body collides with itself, as
+    when the contacts are off (a policy trained with them off falls over its own limbs otherwise)."""
 
     def __init__(self, num_matches, motion=None, team_size=1, device='cuda:0', seed=0, pitch_scale=1.0, pitch_grid=4,
                  disable_walker_contacts=True, episode_seconds=10.0, fall_head_height=0.9, fall_root_height=0.55,
                  physics='warp', noslip_iterations=None, threads=1, nconmax=None, njmax=None, cuda_graph=True,
                  ball_reach_radius=0.0, fall_init_prob=0.0, recovery_episode_prob=0.0, recovery_steps=0, fall_bank_size=1024,
-                 recovery_motion=None, recovery_init_prob=0.0, recovery_assist=0.0):
+                 recovery_motion=None, recovery_init_prob=0.0, recovery_assist=0.0, self_contacts=True):
         if physics not in ('warp', 'mujoco'):
             raise ValueError(f"physics: 'warp' or 'mujoco', got {physics!r}")
+        if not self_contacts and disable_walker_contacts:
+            raise ValueError('self_contacts: False needs the players solid to each other (disable_walker_contacts: False); '
+                             'with their contacts off no body touches itself anyway')
         for name, value in (('fall_init_prob', fall_init_prob), ('recovery_episode_prob', recovery_episode_prob),
                             ('recovery_init_prob', recovery_init_prob)):
             if not 0.0 <= value <= 1.0:
@@ -207,7 +230,7 @@ class HumanoidSoccerSim:
         device = torch.device(device if physics == 'warp' else 'cpu')
 
         models, sizes = build_humanoid_models(team_size, pitch_scale, pitch_grid, disable_walker_contacts,
-                                              0 if physics == 'warp' else noslip_iterations)
+                                              0 if physics == 'warp' else noslip_iterations, self_contacts)
         self.mj_models, self.mj_model = models, models[0]
         self.layout = lay = HumanoidLayout(self.mj_model, team_size, device)
         self.player_weight = float(self.mj_model.body_subtreemass[int(lay.root_body[0])] * -self.mj_model.opt.gravity[2])    # N

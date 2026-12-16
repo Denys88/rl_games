@@ -27,18 +27,67 @@ import torch
 from gym import spaces
 
 from rl_games.common.ivecenv import IVecEnv
-from rl_games.envs.dmc_soccer_humanoid_sim import ACTION_DIM, CONTROL_TIMESTEP, HumanoidSoccerSim, obs_layout
-from rl_games.envs.dmc_soccer_motion import AMP_FRAME_DIM
+from rl_games.envs.dmc_soccer_humanoid_sim import ACTION_DIM, CONTROL_TIMESTEP, SPAWN_FRACTION, HumanoidSoccerSim, obs_layout
+from rl_games.envs.dmc_soccer_motion import AMP_FRAME_DIM, MotionLibrary, heading_of_mat
 
 SIM_KEYS = ('team_size', 'pitch_scale', 'pitch_grid', 'disable_walker_contacts', 'episode_seconds', 'fall_head_height',
             'fall_root_height', 'physics', 'noslip_iterations', 'threads', 'nconmax', 'njmax', 'cuda_graph',
-            'ball_reach_radius', 'fall_init_prob', 'recovery_episode_prob', 'recovery_steps', 'fall_bank_size', 'recovery_assist')
-REWARD_DEFAULTS = {'speed_to_ball': 1.0, 'speed_cap': 4.0, 'head_height': 0.0}
+            'ball_reach_radius', 'fall_init_prob', 'recovery_episode_prob', 'recovery_steps', 'fall_bank_size', 'recovery_assist',
+            'self_contacts')
+REWARD_DEFAULTS = {'speed_to_ball': 1.0, 'speed_cap': 4.0, 'head_height': 0.0, 'steering': 0.0}
+# MimicKit's steering reward (task_steering_env.compute_steering_reward, amp_steering_humanoid_env.yaml)
+STEER_VEL_SCALE, STEER_FOLLOW_W, STEER_FACE_W = 0.5, 0.7, 0.3
 HEAD_LOW, HEAD_HIGH = 0.1, 1.1      # the head-height term pays nothing on the ground and in full at a runner's lowest
 FAR = 3.0                           # the ball is "far" beyond this many metres: where running is measured
 STANDING_HEAD = 1.0                 # a player that was down is back on its feet with its head above this many metres
+# the command of the command-following body: who draws it and how (see the module docstring)
+COMMAND_KINDS = ('held', 'ball', 'player', 'jitter')
+COMMAND_DEFAULTS = {'mix': {'held': 0.4, 'ball': 0.3, 'player': 0.15, 'jitter': 0.15}, 'hold_seconds': (1.0, 5.0),
+                    'speed': (0.5, 4.0), 'stop_prob': 0.15, 'jitter_steps': 5, 'target_distance': 5.0, 'external': False,
+                    # with this probability a player that draws 'ball' takes the whole match along: everyone at the ball
+                    'ball_together': 0.0,
+                    # a 'held' or 'jitter' command that heads out of the pitch from within this many metres of a line is
+                    # drawn anew (None: never): the body cannot see the walls, whoever commands it can
+                    'wall_margin': None}
+BODY_KEYS = 8                       # the first keys of obs_layout are the player's own body: 193 numbers
+
+
+def command_obs_layout():
+    """The policy input of the command-following body: its own body and the command, nothing of the world. The
+    command's target point is seen as the player's own ball sensors would see a ball at rest there: where it is,
+    and how it moves and turns in the player's frame, which is the player's own motion seen from inside (a
+    ball-chasing policy balances by it)."""
+    return obs_layout(1)[:BODY_KEYS] + [('command_target', 3), ('command_target_velocity', 3), ('command_target_spin', 3),
+                                        ('command_speed', 1)]
+
+
+def _command_settings(command):
+    if command is None or command is False:
+        return None
+    if command is True:
+        command = {}
+    if not isinstance(command, dict):
+        raise ValueError(f'command: True or a mapping of its settings, got {command!r}')
+    unknown = set(command) - set(COMMAND_DEFAULTS)
+    if unknown:
+        raise ValueError(f'unknown command settings {sorted(unknown)}; known: {sorted(COMMAND_DEFAULTS)}')
+    settings = {**COMMAND_DEFAULTS, **command}
+    mix = settings['mix']
+    if not isinstance(mix, dict) or set(mix) - set(COMMAND_KINDS) or any(share < 0 for share in mix.values()) or sum(mix.values()) <= 0:
+        raise ValueError(f'command mix: shares of {COMMAND_KINDS}, none negative, not all zero; got {mix!r}')
+    for key in ('hold_seconds', 'speed'):
+        low, high = settings[key]
+        if not 0 <= low <= high:
+            raise ValueError(f'command {key}: a range [low, high] with 0 <= low <= high, got {settings[key]!r}')
+    if not 0.0 <= settings['stop_prob'] <= 1.0 or int(settings['jitter_steps']) < 1 or settings['target_distance'] <= 0:
+        raise ValueError(f'command: stop_prob a probability, jitter_steps at least 1, target_distance above 0; got {settings!r}')
+    if not 0.0 <= settings['ball_together'] <= 1.0 or (settings['wall_margin'] is not None and settings['wall_margin'] < 0):
+        raise ValueError(f'command: ball_together a probability, wall_margin None or at least 0; got {settings!r}')
+    return settings
+
+
 STATS = ('agent_steps', 'falls', 'far_steps', 'far_speed', 'reward', 'balls_reached', 'ground_speed', 'resets_by_fall',
-         'down_steps', 'get_ups')
+         'down_steps', 'get_ups', 'steering', 'speed_error', 'moving_steps')
 
 
 class HumanoidSoccer(IVecEnv):
@@ -52,6 +101,9 @@ class HumanoidSoccer(IVecEnv):
             raise ValueError(f'unknown reward settings {sorted(unknown)}; known: {sorted(REWARD_DEFAULTS)}')
         self.reward_config = {**REWARD_DEFAULTS, **reward}
         motion = kwargs.pop('motion', None)
+        self.command = _command_settings(kwargs.pop('command', None))
+        if self.reward_config['steering'] and self.command is None:
+            raise ValueError('reward.steering needs command: it pays for following one')
         self.health_every = int(kwargs.pop('health_every', 2000))
         self.report = bool(kwargs.pop('report', False))
         demo_clips, demo_share = kwargs.pop('demo_clips', None), kwargs.pop('demo_share', None)
@@ -88,12 +140,15 @@ class HumanoidSoccer(IVecEnv):
         action_center = kwargs.pop('action_center', 'mid_range')
         if action_center not in ('mid_range', 'mean_pose'):
             raise ValueError(f"action_center: 'mid_range' or 'mean_pose', got {action_center!r}")
+        center_motion = kwargs.pop('action_center_motion', None)       # the clips whose mean pose it is, if not the placing clips
+        if center_motion is not None and action_center != 'mean_pose':
+            raise ValueError('action_center_motion needs action_center: mean_pose')
         device, seed = kwargs.pop('device', 'cuda:0'), kwargs.pop('seed', 0)
         sim_kwargs = {key: kwargs.pop(key) for key in SIM_KEYS if key in kwargs}
         if kwargs:
             raise ValueError(f'unknown humanoid soccer settings {sorted(kwargs)}; known: {sorted(SIM_KEYS)} and '
                              f'device, seed, disc_obs_steps, reward, motion, health_every, report, action_center, '
-                             f'demo_clips, demo_share, demo_init_prob, recovery_assist_steps, recovery_assist_adapt')
+                             f'demo_clips, demo_share, demo_init_prob, recovery_assist_steps, recovery_assist_adapt, command, action_center_motion')
         players = 2 * int(sim_kwargs.get('team_size', 1))
         if num_actors % players:
             raise ValueError(f'num_actors ({num_actors}) must be divisible by the players of a match ({players})')
@@ -105,10 +160,27 @@ class HumanoidSoccer(IVecEnv):
         self.motion, self.device = self.sim.motion, self.sim.device
         self.demo_motion = self.sim.recovery_motion
         self.num_actors, self.num_matches, self.players = num_actors, self.sim.num_matches, players
-        self._layout = obs_layout(self.sim.team_size)
+        self._layout = obs_layout(self.sim.team_size) if self.command is None else command_obs_layout()
+        # the command of every player: a direction over the ground (a unit vector in the world) and a speed
+        self.cmd_dir = torch.zeros(self.num_matches, players, 2, dtype=self.sim.dtype, device=self.device)
+        self.cmd_dir[..., 0] = 1.0
+        self.cmd_speed = torch.zeros(self.num_matches, players, dtype=self.sim.dtype, device=self.device)
+        # the sampler's: where each command comes from (an index into COMMAND_KINDS), the steps until the next
+        # draw, the player a 'player' command is aimed at, the steps since a 'jitter' command last changed
+        count = lambda: torch.zeros(self.num_matches, players, dtype=torch.long, device=self.device)
+        self.cmd_kind, self.cmd_left, self.cmd_other, self.cmd_jitter = count(), count(), count(), count()
+        self.cmd_rng = torch.Generator(device=self.device)         # its own: the commands leave the placing as it is
+        self.cmd_rng.manual_seed(int(seed) + 7919)
+        if self.command is not None:
+            mix = torch.tensor([float(self.command['mix'].get(kind, 0.0)) for kind in COMMAND_KINDS], dtype=torch.float64)
+            self._mix_edges = (mix / mix.sum()).cumsum(0)[:-1].to(self.device)
+            self._hold_steps = tuple(max(1, int(round(seconds / CONTROL_TIMESTEP))) for seconds in self.command['hold_seconds'])
         self.action_center = torch.zeros(ACTION_DIM, dtype=self.sim.dtype, device=self.device)
         if action_center == 'mean_pose':
-            self.action_center = self.sim.pose_to_ctrl(self.motion.joints.mean(dim=0)).clamp(-1.0, 1.0)
+            clips = self.motion
+            if center_motion is not None:       # a policy continued with other placing clips keeps the centre it learned with
+                clips = MotionLibrary(**center_motion, device=self.device, dtype=self.sim.dtype)
+            self.action_center = self.sim.pose_to_ctrl(clips.joints.mean(dim=0)).clamp(-1.0, 1.0)
         self.sim.rest_action = self.action_center       # the observation's previous action is relative to it
         self.obs_dim = sum(width for _, width in self._layout)
         self.disc_obs_dim = self.window * AMP_FRAME_DIM
@@ -128,6 +200,131 @@ class HumanoidSoccer(IVecEnv):
         flat = torch.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0).clamp_(-1e3, 1e3)
         return flat.reshape(self.num_actors, self.obs_dim)
 
+    def observe(self):
+        """(num_actors, obs_dim) the policy input of the present state."""
+        obs = self.sim.observe()
+        if self.command is not None:
+            obs.update(self._command_obs())
+        return self._flatten(obs)
+
+    def _heading_vector(self):
+        """(M, P, 2) where every player faces, over the ground."""
+        heading = heading_of_mat(self.sim.xmat[:, self.sim.layout.root_body])
+        return torch.stack([heading.cos(), heading.sin()], dim=-1)
+
+    def _command_obs(self):
+        """The command as the policy reads it: the point `target_distance` away in the commanded direction, as
+        the player's own ball sensors would report a ball at rest there (its place, its velocity and its turning
+        in the player's frame), and the speed."""
+        sim, lay = self.sim, self.sim.layout
+        root, frame = sim.xpos[:, lay.root_body], sim.xmat[:, lay.root_body]
+        offset = torch.cat([self.command['target_distance'] * self.cmd_dir, lay.ball_radius - root[..., 2:]], dim=-1)
+        ego = torch.einsum('mpi,mpij->mpj', offset, frame)                      # the point from the root, in the root's frame
+        moving = sim.qvel[:, lay.d_slice[:, :6]]                                # the root's velocity (world) and turning (its own frame)
+        drift = torch.einsum('mpi,mpij->mpj', moving[..., :3], frame) + torch.linalg.cross(moving[..., 3:], ego)
+        return {'command_target': (ego - sim._sensor_pos) @ sim._sensor_rot, 'command_target_velocity': -drift @ sim._sensor_rot,
+                'command_target_spin': -moving[..., 3:] @ sim._sensor_rot, 'command_speed': self.cmd_speed[..., None]}
+
+    def set_commands(self, direction, speed, frame='world'):
+        """Give every player a command: `direction` (M, P, 2) over the ground, of any length (a zero vector keeps
+        the player's old direction), in the world or relative to where the player faces (`frame='heading'`: x ahead,
+        y to its left), and `speed` (M, P) in m/s."""
+        if self.command is None:
+            raise ValueError('set_commands needs command: this env has none')
+        if frame not in ('world', 'heading'):
+            raise ValueError(f"frame: 'world' or 'heading', got {frame!r}")
+        shape = (self.num_matches, self.players)
+        direction = torch.as_tensor(direction, dtype=self.sim.dtype, device=self.device).reshape(*shape, 2)
+        if frame == 'heading':
+            ahead = self._heading_vector()
+            direction = torch.stack([ahead[..., 0] * direction[..., 0] - ahead[..., 1] * direction[..., 1],
+                                     ahead[..., 1] * direction[..., 0] + ahead[..., 0] * direction[..., 1]], dim=-1)
+        length = direction.norm(dim=-1, keepdim=True)
+        self.cmd_dir = torch.where(length > 1e-6, direction / length.clamp_min(1e-6), self.cmd_dir)
+        self.cmd_speed = torch.as_tensor(speed, dtype=self.sim.dtype, device=self.device).reshape(shape).clone()
+
+    # --- the sampler ---------------------------------------------------------------------------------------
+
+    def _cmd_uniform(self, *shape, low=0.0, high=1.0):
+        return torch.rand(*shape, generator=self.cmd_rng, dtype=self.sim.dtype, device=self.device) * (high - low) + low
+
+    def _cmd_speeds(self):
+        m, p = self.num_matches, self.players
+        low, high = self.command['speed']
+        stop = self._cmd_uniform(m, p) < self.command['stop_prob']
+        return torch.where(stop, torch.zeros(m, p, dtype=self.sim.dtype, device=self.device), self._cmd_uniform(m, p, low=low, high=high))
+
+    def _cmd_compass(self):
+        angle = self._cmd_uniform(self.num_matches, self.players, low=-np.pi, high=np.pi)
+        return torch.stack([angle.cos(), angle.sin()], dim=-1)
+
+    def _towards(self, point):
+        """(M, P, 2) unit vectors from the players to `point` (M, P, 2), and where there is one to take."""
+        offset = point - self.sim.root_position()[..., :2]
+        length = offset.norm(dim=-1, keepdim=True)
+        return offset / length.clamp_min(1e-6), length[..., 0] > 1e-4
+
+    def _draw_commands(self, mask):
+        """A new command for the players in `mask` (M, P): where it comes from, how long it lasts, its speed. A
+        held direction points at a random spot of the pitch: any way round for the player, and seldom into a
+        wall it cannot see."""
+        sim, m, p = self.sim, self.num_matches, self.players
+        kind = torch.bucketize(self._cmd_uniform(m, p).double(), self._mix_edges, right=True)
+        left = torch.randint(self._hold_steps[0], self._hold_steps[1] + 1, (m, p), generator=self.cmd_rng, device=self.device)
+        if self.command['ball_together'] > 0:               # everyone of the match goes for the ball, for as long as the one who drew it
+            lead = mask & (kind == 1) & (self._cmd_uniform(m, p) < self.command['ball_together'])
+            joined = lead.any(dim=1, keepdim=True).expand(m, p)
+            left = torch.where(joined, (left * lead).amax(dim=1, keepdim=True).expand(m, p), left)
+            kind = torch.where(joined, torch.ones_like(kind), kind)
+            mask = mask | joined
+        other = torch.randint(0, max(p - 1, 1), (m, p), generator=self.cmd_rng, device=self.device)
+        other = other + (other >= torch.arange(p, device=self.device)[None])           # anyone but the player itself
+        spot = (self._cmd_uniform(m, p, 2, low=-1.0, high=1.0) * SPAWN_FRACTION * sim.bank_field[sim.pitch][:, None, :2])
+        held, clear = self._towards(spot)
+        direction = torch.where((kind == 3)[..., None] | ~clear[..., None], self._cmd_compass(), held)
+        self.cmd_kind = torch.where(mask, kind, self.cmd_kind)
+        self.cmd_left = torch.where(mask, left, self.cmd_left)
+        self.cmd_other = torch.where(mask, other, self.cmd_other)
+        self.cmd_speed = torch.where(mask, self._cmd_speeds(), self.cmd_speed)
+        self.cmd_dir = torch.where(mask[..., None], direction, self.cmd_dir)
+        self.cmd_jitter = torch.where(mask, torch.zeros_like(self.cmd_jitter), self.cmd_jitter)
+        self._aim_commands()
+
+    def _aim_commands(self):
+        """Point the 'ball' and 'player' commands at where their targets are now. A player standing on its target
+        keeps its old direction."""
+        sim = self.sim
+        roots = sim.root_position()[..., :2]
+        to_ball, ball_clear = self._towards(sim.ball_position()[:, None, :2].expand_as(roots))
+        to_other, other_clear = self._towards(torch.gather(roots, 1, self.cmd_other[..., None].expand(-1, -1, 2)))
+        self.cmd_dir = torch.where(((self.cmd_kind == 1) & ball_clear)[..., None], to_ball, self.cmd_dir)
+        self.cmd_dir = torch.where(((self.cmd_kind == 2) & other_clear)[..., None], to_other, self.cmd_dir)
+
+    def _update_commands(self, new):
+        """After a step: new commands for the players in `new` (put back or restarted) and for those whose
+        command has run out, a new direction and speed for the 'jitter' ones whose turn it is, the others
+        aimed anew."""
+        if self.command is None or self.command['external']:
+            return
+        self.cmd_left = self.cmd_left - 1
+        self.cmd_jitter = self.cmd_jitter + 1
+        draw = new | (self.cmd_left <= 0)
+        if self.command['wall_margin'] is not None:
+            sim = self.sim
+            place = sim.root_position()[..., :2]
+            edge = sim.bank_field[sim.pitch][:, None, :2] - self.command['wall_margin']
+            leaving = ((place.abs() > edge) & (place * self.cmd_dir > 0)).any(dim=-1)      # near a line and heading over it
+            draw = draw | (leaving & ((self.cmd_kind == 0) | (self.cmd_kind == 3)))
+        shake = (self.cmd_kind == 3) & (self.cmd_jitter >= int(self.command['jitter_steps'])) & ~draw
+        if shake.any():
+            self.cmd_dir = torch.where(shake[..., None], self._cmd_compass(), self.cmd_dir)
+            self.cmd_speed = torch.where(shake, self._cmd_speeds(), self.cmd_speed)
+            self.cmd_jitter = torch.where(shake, torch.zeros_like(self.cmd_jitter), self.cmd_jitter)
+        if draw.any():
+            self._draw_commands(draw)
+        else:
+            self._aim_commands()
+
     def _reference_history(self, mask):
         """The history of the players in `mask` (M, P), just placed: the frames that lead to the spawn frame, or
         for a player put on the ground (no clip behind it) its own first frame, repeated."""
@@ -144,19 +341,36 @@ class HumanoidSoccer(IVecEnv):
         self.history[mask] = windows
 
     def reset(self):
-        obs = self.sim.reset()
+        self.sim.reset()
         self.history = torch.zeros(self.num_matches, self.players, self.window, AMP_FRAME_DIM, device=self.device)
         self._reference_history(torch.ones(self.num_matches, self.players, dtype=torch.bool, device=self.device))
         self._was_down = torch.zeros(self.num_matches, self.players, dtype=torch.bool, device=self.device)
         self._prev_down = self.sim.down()                   # a start on the ground is not a fall
-        return self._flatten(obs)
+        if self.command is not None and not self.command['external']:
+            self._draw_commands(torch.ones(self.num_matches, self.players, dtype=torch.bool, device=self.device))
+        return self.observe()
 
     def task_reward(self):
         """(M, P) the reward of the players' present state, and nothing else."""
         return self._pay(self._speed_to_ball()[0])
 
-    def _pay(self, speed):
+    def steering_reward(self):
+        """(M, P) how well the present state follows the present command, in [0, 1]: MimicKit's steering reward.
+        `0.7 * exp(-0.5 * |speed * direction - velocity|^2)`, nothing for moving against a direction one is told
+        to move in, plus `0.3 * max(0, facing . direction)`. A player that is down earns none of it: lying still
+        would otherwise meet a slow or zero command."""
+        velocity = self.sim.root_velocity()[..., :2]
+        miss = (self.cmd_speed[..., None] * self.cmd_dir - velocity).square().sum(dim=-1)
+        follow = torch.exp(-STEER_VEL_SCALE * miss)
+        against = (self.cmd_speed > 0) & ((velocity * self.cmd_dir).sum(dim=-1) < 0)
+        follow = torch.where(against, torch.zeros_like(follow), follow)
+        facing = (self._heading_vector() * self.cmd_dir).sum(dim=-1).clamp_min(0.0)
+        return (STEER_FOLLOW_W * follow + STEER_FACE_W * facing) * ~self.sim.down()
+
+    def _pay(self, speed, steering=None):
         reward = (speed / self.reward_config['speed_cap']).clamp(0.0, 1.0) * self.reward_config['speed_to_ball']
+        if self.reward_config['steering']:
+            reward = reward + self.reward_config['steering'] * (self.steering_reward() if steering is None else steering)
         if self.reward_config['head_height']:
             lifted = ((self.sim.head_height() - HEAD_LOW) / (HEAD_HIGH - HEAD_LOW)).clamp(0.0, 1.0)
             reward = reward + self.reward_config['head_height'] * lifted
@@ -177,7 +391,8 @@ class HumanoidSoccer(IVecEnv):
         sim.step(actions)
         broken = sim.broken[:, None].expand(m, p)
         speed, distance = self._speed_to_ball()
-        reward = self._pay(speed)
+        steering = self.steering_reward() if self.command is not None else torch.zeros_like(speed)
+        reward = self._pay(speed, steering)
         reward = torch.where(broken, torch.zeros_like(reward), reward)
         fallen, timed_out = sim.fallen, sim.timed_out
         dones = fallen | timed_out | broken
@@ -194,15 +409,19 @@ class HumanoidSoccer(IVecEnv):
         got_up = self._was_down & ~down & (sim.head_height() > STANDING_HEAD) & ~broken
         self._was_down = (self._was_down | down) & ~got_up
         placed = (fallen & ~sim.left_lying) | timed_out     # a player left lying starts its next episode where it is
+        moving = (self.cmd_speed > 0) & ~down & ~broken     # told to move and on its feet: where the speed is compared
+        speed_miss = (self.cmd_speed - (sim.root_velocity()[..., :2] * self.cmd_dir).sum(dim=-1)).abs()
         self._stats += torch.stack([torch.as_tensor(float(self.num_actors), device=self.device), fell.sum(), far.sum(),
                                     (speed * far).sum(), reward.sum(), sim.reached.sum(),
                                     (sim.root_velocity()[..., :2].norm(dim=-1) * ~broken).sum(),
-                                    (fallen & ~sim.left_lying).sum(), down.sum(), got_up.sum()]).to(self._stats.dtype)
+                                    (fallen & ~sim.left_lying).sum(), down.sum(), got_up.sum(), (steering * ~broken).sum(),
+                                    (speed_miss * moving).sum(), moving.sum()]).to(self._stats.dtype)
         sim.respawn(placed)
         if placed.any():
             self._reference_history(placed)
         self._was_down[placed | broken] = False
         self._prev_down = torch.where(placed | broken, sim.down(), down)
+        self._update_commands(placed | broken)
         self._steps += 1
         self._assist_step += 1
         if self.assist_steps:
@@ -218,7 +437,7 @@ class HumanoidSoccer(IVecEnv):
         if self._steps % self.health_every == 0:
             self._check_health()
         infos = {'time_outs': (dones & ~fallen).reshape(self.num_actors).to(torch.uint8), 'disc_obs': disc_obs}
-        return self._flatten(sim.observe()), reward.reshape(self.num_actors).float(), dones.reshape(self.num_actors).to(torch.uint8), infos
+        return self.observe(), reward.reshape(self.num_actors).float(), dones.reshape(self.num_actors).to(torch.uint8), infos
 
     def fetch_disc_obs_demo(self, n):
         """(n, window * 140) reference windows; with `demo_clips`, the first `demo_share` of them from those clips
@@ -235,8 +454,11 @@ class HumanoidSoccer(IVecEnv):
         3 m away and the share of steps it was, the mean task reward, the mean speed over the ground, the
         balls reached (`ball_reach_radius`), in all and per player-minute, the players put back after a fall, the
         share of steps players were not down, and the get-ups (a player that was down has its head above 1 m
-        again), in all and per player-minute."""
-        steps, falls, far_steps, far_speed, reward, reached, ground, resets, down, get_ups = self._stats.tolist()
+        again), in all and per player-minute. With a command: the mean steering reward, and the mean difference
+        between the commanded speed and the speed along the commanded direction, over the steps of players on
+        their feet that were told to move."""
+        (steps, falls, far_steps, far_speed, reward, reached, ground, resets, down, get_ups, steering, speed_error,
+         moving) = self._stats.tolist()
         self._stats.zero_()
         return {'agent_steps': int(steps), 'falls': int(falls),
                 'seconds_between_falls': steps * CONTROL_TIMESTEP / falls if falls else float('inf'),
@@ -250,7 +472,9 @@ class HumanoidSoccer(IVecEnv):
                 'upright_fraction': 1.0 - down / steps if steps else 0.0,
                 'get_ups': int(get_ups),
                 'get_ups_per_minute': get_ups / (steps * CONTROL_TIMESTEP / 60.0) if steps else 0.0,
-                'recovery_assist': self.sim.recovery_assist}
+                'recovery_assist': self.sim.recovery_assist,
+                'steering_reward': steering / steps if steps else 0.0,
+                'speed_error': speed_error / moving if moving else float('nan')}
 
     def _check_health(self):
         """Print what the physics dropped or cut short since the last look; silent while all is well."""
@@ -269,7 +493,9 @@ class HumanoidSoccer(IVecEnv):
                   f"task reward {s['task_reward']:.3f}, {s['balls_reached_per_minute']:.2f} balls reached a player-minute"
                   + (f", upright {100 * s['upright_fraction']:.1f}% of steps, {s['get_ups_per_minute']:.2f} get-ups a player-minute"
                      if self.sim.recovery_steps > 0 else '')
-                  + (f", assist {100 * s['recovery_assist']:.0f}% of the weight" if self.assist_start else ''))
+                  + (f", assist {100 * s['recovery_assist']:.0f}% of the weight" if self.assist_start else '')
+                  + (f", steering reward {s['steering_reward']:.3f}, {s['speed_error']:.2f} m/s off the commanded speed"
+                     if self.command is not None else ''))
 
     def get_env_state(self):
         """What a checkpoint keeps of the env: how far the assist schedule has come (None without one)."""

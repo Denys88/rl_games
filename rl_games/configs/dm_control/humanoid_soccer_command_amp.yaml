@@ -1,0 +1,137 @@
+# The command-following body: the run-and-get-up humanoid continued so that it runs where it is told at the
+# speed it is told, stops, and gets up, among a ball that stays and another solid player. It sees only its own
+# body and the command (a point 5 m away in the commanded direction, and the speed). It is the low level of the
+# 2v2 hierarchy: a team policy will give the commands. See docs/DMC_SOCCER_HUMANOID.md.
+#
+# The get-up checkpoint is rewritten for the new input first (its ball columns become the command's target):
+#
+#   python -m rl_games.envs.dmc_soccer_humanoid_tools to_command --checkpoint GETUP_CHECKPOINT.pth --out COMMAND.pth
+#   LD_LIBRARY_PATH=/usr/lib/wsl/lib python runner.py --train --file rl_games/configs/dm_control/humanoid_soccer_command_amp.yaml \
+#       --checkpoint COMMAND.pth
+params:
+  seed: 7
+  algo:
+    name: amp_continuous
+
+  model:
+    name: continuous_a2c_logstd
+
+  network:
+    name: actor_critic
+    separate: True
+    space:
+      continuous:
+        mu_activation: None
+        sigma_activation: None
+        mu_init:
+          name: random_uniform_initializer   # MimicKit: actor_init_output_scale 0.01
+          a: -0.01
+          b: 0.01
+        sigma_init:
+          name: const_initializer
+          val: -2.996                         # action std 0.05; kept there by amp.freeze_sigma below
+        fixed_sigma: True
+    mlp:
+      units: [1024, 512]
+      activation: relu
+      initializer:
+        name: default
+
+  config:
+    name: humanoid_soccer_command_amp
+    env_name: dmc_soccer_warp
+    env_config:
+      walker_type: humanoid
+      team_size: 1                     # 1v1: two learners a match (2v2 halves the steps a second; the body sees no one anyway)
+      disable_walker_contacts: False   # the players are solid to each other
+      self_contacts: False             # but no body collides with itself: the policy was trained without (dm_control's contact switch is all or nothing)
+      episode_seconds: 10.0
+      action_center: mean_pose         # actions are offsets from the mean pose of the clips below,
+      action_center_motion:            # the jog and run clips the checkpoint was trained with
+        min_mean_speed: 2.0
+      disc_obs_steps: 10               # the discriminator sees 0.3 s of motion
+      ball_reach_radius: 0.0           # the ball stays where it is pushed
+      motion:
+        min_mean_speed: 0.7            # walks, jogs and runs (115 clips): slow commands have walking to be like
+      fall_init_prob: 0.1              # ASE: this share of episodes starts on the ground
+      recovery_episode_prob: 1.0       # nobody is put back on its feet after a fall (Denys, 12 Dec): the next episode starts where the player lies, as in a game. ASE has 0.2
+      recovery_steps: 250              # 7.5 s on the ground before the fall rule applies again (ASE: 2 s; the CMU clips are slower)
+      demo_clips: get_up               # the 7 CMU get-up clips: reference windows, and starts with demo_init_prob
+      njmax: 500                       # constraint room a match: two players on the ground, and on each other
+      nconmax: 96                      # contact room a match (the default is 64)
+      demo_share: 0.3                  # of the reference windows
+      demo_init_prob: 0.2              # this share of episodes starts on a frame inside a get-up clip
+      command:                         # who gives the commands in training (a team policy will later)
+        mix:                           # shares of the commands, each drawn anew after hold_seconds
+          held: 0.4                    # a direction towards a random spot of the pitch, kept
+          ball: 0.3                    # at the ball, aimed anew every step
+          player: 0.15                 # at the other player, aimed anew every step
+          jitter: 0.15                 # a new direction and speed every jitter_steps: an exploring team policy
+        hold_seconds: [1.0, 5.0]
+        speed: [0.5, 4.0]              # m/s
+        stop_prob: 0.15                # this share of commands is "stand, facing this way"
+        jitter_steps: 5                # 0.15 s: how often the team policy will act
+        target_distance: 5.0           # m: where the policy sees the point to run at
+        ball_together: 0.5             # half of the 'ball' draws take the other player along: both at the ball is where they fall
+        wall_margin: 1.0               # a held or jitter command heading out of the pitch within 1 m of a line is drawn anew (the body sees no wall)
+      reward:
+        speed_to_ball: 0.0
+        steering: 1.0                  # MimicKit's steering reward: the commanded velocity and facing; nothing while down
+        head_height: 1.0               # 0 with the head on the ground, 1 on one's feet
+      report: True                     # a line of falls and speed every health_every steps
+      device: cuda:0
+    device: cuda:0
+    device_name: cuda:0
+    num_actors: 8192             # players: 4,096 matches
+
+    reward_shaper:
+      scale_value: 1.0
+    normalize_input: True
+    normalize_value: True
+    normalize_advantage: True
+    value_bootstrap: True
+    clip_actions: False          # the env clamps to [-1, 1], the joints' ranges
+    bounds_loss_coef: 10
+
+    horizon_length: 32
+    minibatch_size: 32768
+    mini_epochs: 5
+    ppo: True
+    e_clip: 0.2
+    clip_value: False
+    critic_coef: 5
+    entropy_coef: 0.0
+    learning_rate: 5e-5
+    lr_schedule: None
+    kl_threshold: 0.008
+    gamma: 0.99
+    tau: 0.95
+    grad_norm: 1.0
+    truncate_grads: False
+
+    # MimicKit's data/agents/amp_task_humanoid_agent.yaml; see docs/AMP.md
+    amp:
+      disc_units: [1024, 512]
+      disc_optimizer: sgd
+      disc_learning_rate: 2.5e-4
+      disc_weight_decay: 1.0e-4
+      disc_epochs: 2
+      disc_minibatch_size: 16384
+      disc_buffer_size: 200000
+      disc_replay_samples: 1000
+      disc_logit_reg: 0.01
+      disc_grad_penalty: 5.0
+      disc_reward_scale: 2.0
+      task_reward_weight: 0.5
+      disc_reward_weight: 0.5
+      freeze_sigma: True         # MimicKit: actor_std_type FIXED
+
+    games_to_track: 4096         # episodes averaged in rewards/step and episode_lengths/step
+    max_frames: 2000000000        # to_command sets the checkpoint's frame count to 0
+    max_epochs: -1
+    save_best_after: 50
+    save_frequency: 200
+    score_to_win: 1000000
+
+    player:
+      use_vecenv: True

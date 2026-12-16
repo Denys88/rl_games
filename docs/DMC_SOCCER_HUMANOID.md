@@ -78,6 +78,58 @@ players put back after a fall (`resets_by_fall`), the share of steps players wer
 
 A control step is 0.03 s (6 physics steps of 5 ms): one motion capture frame.
 
+### Following a command
+
+The low level of the 2v2 hierarchy is a body that goes where it is told: `command` in the env_config
+(`humanoid_soccer_command_amp.yaml`). A command is a direction over the ground and a speed from 0 to 4 m/s; at
+speed 0 the direction means "stand facing this way". A team policy will give the commands; in training a sampler
+does, with what a team policy and a scripted team will send:
+
+| Source (`mix`) | Share | What it is |
+| --- | --- | --- |
+| `held` | 40% | a direction towards a random spot of the pitch, kept for 1 to 5 s |
+| `ball` | 30% | at the ball, aimed anew every step |
+| `player` | 15% | at another player, aimed anew every step |
+| `jitter` | 15% | a new direction and speed every 0.15 s, as an exploring team policy sends |
+
+15% of the commands are "stand" (`stop_prob`). Two more settings come from what made the body fall half-way
+through its training. `ball_together: 0.5`: half of the `ball` draws take the other players of the match along,
+because players meeting at the ball is where they fall (every 29 s when both chase it, every 80 s when they pass
+through each other; the ball by itself costs nothing). `wall_margin: 1.0`: a `held` or `jitter` command that heads
+out of the pitch within 1 m of a line is drawn anew, because the body cannot see the walls 1.2 m beyond the lines
+and whoever commands it can (with the walls far away it falls once in 30,000 s of running at 3 m/s).
+
+Nobody is put back on its feet after a fall (`recovery_episode_prob: 1.0`): a fall still ends the episode, but
+the next one starts where the player lies, as it would in a game. With the 0.2 of the get-up stage four fallen
+players in five were put back on a reference frame, which looks like a teleport in a video and hides, in the
+share of time upright, a player that gets up inside a crowd only to be knocked over again. The ball stays where it is pushed and the players are solid to
+each other, so running into both is part of the task.
+
+- **What the policy sees:** its own body (the first 193 numbers of the soccer observation) and the command,
+  nothing of the world: 203 numbers. The command is shown as a point 5 m away in the commanded direction,
+  the way the player's own ball sensors would report a ball at rest there (its place, its velocity and its
+  turning in the player's frame), plus the commanded speed.
+- **Why the point's velocity is in it:** the get-up policy balances by the ball's velocity in its own frame,
+  which for a ball at rest is the player's own motion seen from inside. Fed at its mean, the policy falls every
+  5 s; the pitch landmarks and the opponent fed at their means change nothing.
+- **Reward:** MimicKit's steering reward, `0.7 * exp(-0.5 * |speed * direction - velocity|^2)` (nothing for
+  moving against the direction) plus `0.3 * max(0, facing . direction)`, and the head-height term of the get-up
+  stage. A player that is down earns no steering reward: lying still would otherwise meet a slow command.
+- **Starting point:** `to_command` rewrites a get-up checkpoint for the new input. The ball columns become the
+  target point's, the commanded speed is a new input with no weight, and the policy starts as "run at the
+  point": before any training it moves within 20 degrees of the command for 93 to 95% of players, at 3.6 m/s
+  whatever speed is asked.
+- **Solid players without self-collision** (`self_contacts: False`): dm_control's contact switch is all or
+  nothing. With the players' contacts off (the run and get-up stages) no body collides with itself either;
+  with them on, it does, and the policy trained without falls every 2.7 s over its own limbs. Here each player
+  touches the others, the ball and the ground, and not itself.
+- **The action centre stays** (`action_center_motion`): the reference clips are widened to walks (115 clips,
+  for the slow commands), but the mean pose that a zero action means is still that of the jog and run clips the
+  policy learned with. With the wider set's mean pose it falls every 91 s on its old task instead of never.
+
+`follow` measures it (`measure_follow`): the speed along the command, the share on course 2 s after a change of
+command, and how it stops. `evaluate --at-ball` plays with every command "at the ball at 3 m/s".
+
 ### Actions and observations
 
 Actions are dm_control's: 56 position targets in [-1, 1] over each joint's range, in the model's actuator
@@ -116,8 +168,11 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 | `demo_init_prob` | 0 | share of episodes that start on a frame of the `demo_clips` |
 | `recovery_assist`, `recovery_assist_steps` | 0, 0 | an upward pull on the chest of a player whose fall rule is held off, as a share of its weight: whole with the head at 0.5 m or lower, gone at 1.0 m. Taken away linearly over `recovery_assist_steps` env steps (0: it stays). The tools measure without it |
 | `recovery_assist_adapt` | none | instead of `recovery_assist_steps`: `{upright, step, every}` lowers the assist by `step` every `every` env steps, but only if at least `upright` of the player steps since the last decision were not down |
+| `command` | none | the command-following body: `True` or `{mix, hold_seconds, speed, stop_prob, jitter_steps, target_distance, external}`, see "Following a command"; `external: True` leaves the commands to `set_commands` |
+| `self_contacts` | True | with `disable_walker_contacts: False`: `False` keeps the players solid to each other but lets no body collide with itself |
+| `action_center_motion` | none | with `action_center: mean_pose`: `MotionLibrary` arguments of the clips whose mean pose is the centre, if not the placing clips |
 | `disc_obs_steps` | 10 | frames in the discriminator's window |
-| `reward` | `speed_to_ball: 1.0, speed_cap: 4.0, head_height: 0` | task reward `speed_to_ball * clip(v / speed_cap, 0, 1)`, `v` the speed towards the ball, plus `head_height * clip((h - 0.1) / 1.0, 0, 1)`, `h` the height of the head: nothing on the ground, the full weight on one's feet |
+| `reward` | `speed_to_ball: 1.0, speed_cap: 4.0, head_height: 0` | task reward `speed_to_ball * clip(v / speed_cap, 0, 1)`, `v` the speed towards the ball, plus `head_height * clip((h - 0.1) / 1.0, 0, 1)`, `h` the height of the head: nothing on the ground, the full weight on one's feet; `steering` (0): the weight of the steering reward, needs `command` |
 | `motion` | the rule above | `MotionLibrary` arguments: `subjects` (quote them: YAML reads `016` as a number), `clips`, `min_mean_speed`, `min_root_height`, `path` |
 | `pitch_scale`, `pitch_grid` | 1.0, 4 | pitch of 100 to 350 m2 a player, scaled; sizes per axis a match draws from |
 | `physics` | `warp` | `mujoco` steps the same game on the CPU (tests, video) |
