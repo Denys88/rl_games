@@ -189,6 +189,30 @@ used for minibatch updates; `info/lr_at_min_fraction` and
 bounds. These distinguish applied rates from the final rate scheduled for
 the next update.
 
+### Hyperparameters when a checkpoint is restored
+
+On a PPO restore (`--checkpoint`, a PBT restart) the config's
+`learning_rate`, `entropy_coef` and `weight_decay` are used. A value that a
+schedule has moved (`lr_schedule: adaptive` or `linear`, `schedule_entropy`)
+continues from the checkpoint, and is scaled by config/stored when the
+config value differs from the one the checkpoint was trained with.
+`weight_decay` is written to every param group of the optimizer.
+
+Changed in 2.0.0: in 1.6.5 a resume started the adaptive learning rate over
+from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
+
+When a restore leaves the learner a value other than the checkpoint's, rank
+0 prints one line, for example `restore: the config changes the
+checkpoint's learning_rate 0.0002 -> 0.0003`. The line names the learner's
+values only: with `central_value_config`, an edited `learning_rate` or
+`weight_decay` of the central value network is applied without a line.
+
+One case keeps the checkpoint's value: a checkpoint that stores a scheduled
+value but not the config it was trained with (written by a development
+version between 1.6.5 and 2.0.0) keeps that value under `adaptive` and
+`linear`, also when the config's `learning_rate` was edited. The full rule
+is in [PBT.md](PBT.md#hyperparameters-on-restore).
+
 ### Central critic and `use_experimental_cv`
 
 With `central_value_config`, continuous PPO obtains rollout values from the
@@ -198,6 +222,13 @@ auxiliary loss changes the policy outside PPO's surrogate clipping.
 `use_experimental_cv: false` disables that auxiliary loss while retaining
 the central critic. It does not disable value training when no central
 critic is configured.
+
+A checkpoint trained without `central_value_config` can be restored into
+a run that has one: the actor, its optimizer and the counters come from
+the checkpoint, the central critic keeps its initialization, and a
+warning says so. The untrained critic supplies the advantages from the
+first update, so a trained policy can lose performance until the critic
+has caught up.
 
 ### Policy diagnostics
 
@@ -459,3 +490,41 @@ start damps the first-epoch stat jump but does not change the update scheme
 itself — stats still drift within each epoch (updated per minibatch over the
 same rollout data); collection-time freezing à la VecNormalize would remove
 that drift entirely and remains a possible future change.
+
+## SAC options (under `config:` and `network:`)
+
+All off by default; the default SAC is unchanged. `rl_games/configs/sac_flash_point_mass.yaml`
+combines them (FlashSAC recipe) on a GPU-vectorized test task with two action groups.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `n_step` | `1` | n-step returns, folded at insertion per env. A window stops at the first episode end: a termination does not bootstrap, a time-out bootstraps from the true final obs with `gamma^k` (`k` = rewards summed). A step that both terminates and times out counts as terminated. |
+| `action_groups` | unset | Partition of the action dims, e.g. `{right: ["0:3", 6, 7], left: [...]}` (ints or `"start:stop"`). Falls back to `env_info['action_groups']`. Each group gets an actor tower, a Q twin pair, a reward column and a temperature; the env passes per-group rewards in `infos['reward_heads']` (B, H). Needs the `flash_sac` network. |
+| `target_entropy_sigma` | unset | Target entropy per group `0.5 n ln(2 pi e sigma^2)` instead of `-target_entropy_coef * n`. |
+| `min_alpha` | `0.01`; `0` with `flash_sac` | Floor on the temperature. Default network: in the actor loss. `flash_sac`: in the actor loss and the critic target, and log alpha is clamped at it after every temperature step, so the temperature cannot go below it; off by default there. `0` = no floor. |
+| `normalize_reward` | `False` | Divide rewards (per group) by `max(std(G), max|G| / normalized_return_max)`, `G` the running discounted return per env (reset after the step that ends an episode). |
+| `normalized_return_max` | `5.0` | Largest scaled return; match the critic support. |
+| `held_noise` | `False` | Exploration `tanh(mu + sigma * eps)` with `eps` reused for `n ~ zeta(held_noise_zeta_mu)` on `1..held_noise_max_steps` steps (defaults 2.0, 16), drawn per env; an env starting an episode draws fresh noise. |
+| `lr_schedule` | constant | `cosine`: linear warm-up over `lr_warmup_steps` updates, cosine to `lr_end_factor` (0.5) x LR at `lr_decay_steps` (default: the run's update count from `max_frames` or `max_epochs`). |
+| `lr_per_optimizer_step` | `False` | Index each schedule by its own optimizer's steps: the actor and temperature, stepped every `policy_frequency` updates, then end mid-cosine. |
+| `replay_memory_efficient` | `False` | Store every obs once and read the next obs `n_step` env steps later in the ring; true final obs of time-outs go to a side pool. Same-step autoreset only. |
+| `replay_obs_dtype` | `float32` | Obs storage dtype (`float16`, `bfloat16`); sampled back as float32. The first stored batch prints its round-trip error, with the columns that lose more than 1e-3. |
+| `replay_storage` | `device` | `host`: page-locked host memory read and written by the GPU through a mapped view. |
+| `replay_obs_compactor` | unset | Object or `'module:factory'` (called with `env_info`) with `compact_dim`, `aux_dim`, `compact(obs)` and `expand(compact, aux)`: drops reconstructible obs columns before storage and rebuilds them at sample time. Falls back to `env_info['replay_obs_compactor']`. The aux ints come from the obs dict key `obs_aux` and `infos['final_obs_aux']`. Memory-efficient replay only. |
+| `update_cuda_graph` | `False` | Capture each update (critic step, actor and temperature step, target EMA) once per branch in a CUDA graph and replay it; sampling and the LR schedule stay on the host. `flash_sac` network on CUDA; use with `torch_compile: default` (compile modes with their own CUDA graphs are refused). The first `update_cuda_graph_warmup` (3) updates of each branch run eagerly. With `multi_gpu` the captured update contains the gradient all-reduce, which is only checked between GPUs of one machine: ranks on different machines are refused (`RL_GAMES_ALLOW_MULTI_NODE_CUDA_GRAPH=1` overrides). |
+| `multi_gpu` | `False` | Data-parallel SAC under torchrun: each rank steps its own envs into its own replay and samples its own batch; gradients, batch-norm statistics and reward-scale moments are averaged over the ranks every update, so all ranks hold the same networks. `batch_size`, the UTD ratio, `replay_buffer_size` and `num_warmup_frames` are per rank; frames and `max_frames` count all ranks. To keep a one-GPU recipe's batch and updates per frame on N GPUs, divide `batch_size` and multiply `num_updates_per_step` by N; batch norm then normalizes over each rank's `2 * batch_size / N` rows, not the whole batch. What it buys, measured at tracking size (77.8M-parameter critic, batch 4096): splitting the batch this way gives 1.34x updates/s on 2 GPUs and 1.63x on 4 with `bfloat16` gradient traffic (1.14x / 1.27x with float32); the full one-GPU batch on every rank of 4 GPUs gave no wall-clock gain (6.0 vs 9.0 updates/s, and a 4x batch was worth about 1.5 one-GPU updates at the same learning rate). |
+| `multi_gpu_overlap` | `True`, `False` with `torch_compile` | All-reduce each gradient from a backward hook, overlapping the traffic with the rest of backward; `False`: one flat all-reduce after backward. Under `torch_compile` all gradients arrive at once and the hooks hide nothing. |
+| `multi_gpu_grad_dtype` | `float32` | Precision of the gradient traffic; `bfloat16` halves it. |
+
+Network `flash_sac` (model `soft_actor_critic`): batch norm, unit-norm linear residual blocks and RMS
+norm, re-projected after every optimizer step; an ensemble critic with `2 x groups` members, a
+categorical value head (`critic: num_bins`, `v_min`, `v_max`; `num_bins: 0` = scalar Q with MSE, which bounds `|Q - bias|` by about `sqrt(units)`, so use it with `normalize_reward`), and
+online and target critics run on `[obs; next_obs]` in one batch-norm pass. Keys: `actor: {units,
+blocks}`, `critic: {units, blocks, num_bins, v_min, v_max}`, `expansion`, `bn_momentum`,
+`log_std_bounds`, and optional `obs_window: {size, steps, hidden, latent}`, a Conv1d encoder over the
+last `size` obs columns laid out `(steps, size / steps)`.
+
+Size the categorical support for the entropy term as well as the scaled return: at entropy `H` per group the
+soft return shifts by `gamma^n * H * alpha / (1 - gamma^n)` (`n` = `n_step`). For 28 dims at sigma 0.15 (`H` = -13.4),
+gamma 0.98 and n 5 that is -126 alpha, -1.3 at alpha 0.01. `info/target_edge_low<h>` and `info/target_edge_high<h>`
+log the target mass on the two edge bins.

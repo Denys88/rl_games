@@ -16,7 +16,7 @@ def small_network_thread_count():
     torch.set_num_threads(previous)
 
 
-def build_model(recurrent, permute, last_actions=False):
+def build_model(recurrent, permute, last_actions=False, rewards=False):
     image_shape = (8, 8, 3) if permute else (3, 8, 8)
     params = {
         "model": {"name": "multi_discrete_a2c"},
@@ -31,8 +31,10 @@ def build_model(recurrent, permute, last_actions=False):
             "name": recurrent, "units": 8, "layers": 1, "before_mlp": False,
         }
     if last_actions:
-        params["network"].update(require_rewards=True, require_last_actions=True)
-    shape = {"observation": image_shape, "reward": (), "last_action": (2,)} if last_actions else image_shape
+        params["network"].update(require_rewards=rewards, require_last_actions=True)
+    shape = {"observation": image_shape, "last_action": (2,)} if last_actions else image_shape
+    if rewards:
+        shape["reward"] = ()
     model = ModelBuilder().load(params).build({
         "actions_num": [3, 5], "input_shape": shape, "num_seqs": 2,
         "value_size": 1, "normalize_value": False, "normalize_input": False,
@@ -76,13 +78,15 @@ def test_impala_multi_discrete_sampling_and_training(recurrent, permute, masked)
 
 
 @pytest.mark.parametrize("recurrent", ["gru", "lstm"])
-def test_impala_multi_discrete_previous_actions_reach_recurrent_trunk(recurrent):
-    model, shape = build_model(recurrent, True, last_actions=True)
+@pytest.mark.parametrize("rewards", [False, True])
+def test_impala_multi_discrete_previous_actions_reach_recurrent_trunk(recurrent, rewards):
+    model, shape = build_model(recurrent, True, last_actions=True, rewards=rewards)
     obs = {
         "observation": torch.randn(8, *shape),
-        "reward": torch.randn(8),
         "last_action": torch.tensor([[1, 4]]).expand(8, -1),
     }
+    if rewards:
+        obs["reward"] = torch.randn(8)
     result = model({"obs": obs, "is_train": False, "seq_length": 4,
                     "rnn_states": model.get_default_rnn_state()})
     assert result["actions"].shape == (8, 2)
