@@ -576,3 +576,29 @@ def test_a_population_stops_when_a_learner_fails(tmp_path):
             yaml.safe_dump(config, handle)
     with pytest.raises(RuntimeError, match='pop_'):
         tools.population(paths, checkpoint=str(tmp_path / 'no_such_checkpoint.pth'))
+
+
+def test_a_population_continues_every_learner_from_its_own_checkpoint(tmp_path, monkeypatch):
+    import threading
+    from rl_games.envs import mjlab_soccer_tools as tools
+    from rl_games.torch_runner import Runner
+    with open(CONFIG) as handle:
+        config = yaml.safe_load(handle)
+    cfg = config['params']['config']
+    cfg['env_config'].update(team_size=2, report=0)
+    cfg.update(num_actors=16, minibatch_size=256, max_epochs=1, train_dir=str(tmp_path))
+    paths = []
+    for name in 'abcd':
+        cfg.update(name=f'pop_{name}', full_experiment_name=f'pop_{name}')
+        paths.append(str(tmp_path / f'{name}.yaml'))
+        with open(paths[-1], 'w') as handle:
+            yaml.safe_dump(config, handle)
+    with pytest.raises(ValueError, match='one checkpoint'):
+        tools.population(paths, checkpoint=['a.pth', 'b.pth'])
+    started = {}
+    monkeypatch.setattr(Runner, 'run', lambda self, args: started.update({threading.current_thread().name: args['checkpoint']}))
+    tools.population(paths, checkpoint=['a.pth', 'b.pth', 'c.pth', 'd.pth'])
+    assert started == {'pop_a': 'a.pth', 'pop_b': 'b.pth', 'pop_c': 'c.pth', 'pop_d': 'd.pth'}
+    started.clear()
+    tools.population(paths, checkpoint='start.pth')
+    assert set(started.values()) == {'start.pth'} and len(started) == 4, 'one checkpoint is the start of every learner'

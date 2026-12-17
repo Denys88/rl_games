@@ -7,7 +7,7 @@
     python -m rl_games.envs.mjlab_soccer_tools speed    --team-size 2 --scenes 2048
     python -m rl_games.envs.mjlab_soccer_tools widen    --checkpoint SOLO.pth --out WIDE.pth [--players 4]
     python -m rl_games.envs.mjlab_soccer_tools versus   --config CONFIG --checkpoint CKPT --opponent OTHER.pth [--mate CKPT2]
-    python -m rl_games.envs.mjlab_soccer_tools population --configs A.yaml B.yaml C.yaml D.yaml [--checkpoint START.pth]
+    python -m rl_games.envs.mjlab_soccer_tools population --configs A.yaml B.yaml C.yaml D.yaml [--checkpoint START.pth | A.pth B.pth C.pth D.pth]
 
 `--players` counts the players the policy plays (in a league config the home team's; the away team comes on top).
 
@@ -252,13 +252,19 @@ def speed(team_size=0, scenes=4096, steps=200, warm=20, device='cuda:0'):
 
 def population(config_paths, checkpoint=None):
     """Trains the learners of these configs on one simulator, dealt onto the players of every scene
-    (rl_games.envs.mjlab_soccer.population). Every learner starts from `checkpoint` if there is one. Returns when
-    the first learner has finished; raises if one failed."""
+    (rl_games.envs.mjlab_soccer.population). Every learner starts from `checkpoint` if there is one; a list gives
+    every learner its own (to continue a population). Returns when the first learner has finished; raises if one
+    failed."""
     import threading
     import traceback
     from rl_games.envs.mjlab_soccer import population as pp
     from rl_games.torch_runner import Runner
     configs = [_params(path) for path in config_paths]
+    starts = list(checkpoint) if isinstance(checkpoint, (list, tuple)) else [checkpoint] * len(configs)
+    if len(starts) == 1:
+        starts = starts * len(configs)
+    if len(starts) != len(configs):
+        raise ValueError(f'{len(starts)} checkpoints for {len(configs)} learners: give one checkpoint for all, or one a learner')
     env_config, scenes, names = pp.settings(configs)
     env = MjlabSoccerVecEnv('g1_soccer_population', scenes * len(configs), **{'seed': int(configs[0].get('seed') or 0), **env_config})
     shared = pp.Population(env, len(configs), seed=int(configs[0].get('seed') or 0), names=names, report=env.report)
@@ -271,7 +277,7 @@ def population(config_paths, checkpoint=None):
             view = shared.view(k)                   # after `load`, which copies the config: the learner's env is this view
             runner.params['config'].update(vec_env=view, env_info=view.get_env_info())
             runner.reset()
-            runner.run({'train': True, 'play': False, 'checkpoint': checkpoint})
+            runner.run({'train': True, 'play': False, 'checkpoint': starts[k]})
             shared.stop(f'{names[k]} finished')
         except BaseException as error:              # the others wait for this learner's actions: tell them
             if not shared.stopped:
@@ -374,7 +380,7 @@ def main(argv=None):
     sub.add_argument('--players', type=int, default=4)
     sub = command('population', checkpoint=False)
     sub.add_argument('--configs', nargs='+', required=True, help="a config a learner: one for every player of a scene")
-    sub.add_argument('--checkpoint', default=None, help='every learner starts from it')
+    sub.add_argument('--checkpoint', nargs='+', default=None, help='every learner starts from it; or one a learner, in the order of the configs')
     sub = command('speed', checkpoint=False)
     sub.add_argument('--team-size', type=int, default=0)
     sub.add_argument('--scenes', type=int, default=4096)
