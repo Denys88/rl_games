@@ -459,6 +459,7 @@ Additional environment supported properties and functions
   * Atari through EnvPool with `has_lives: True`: `scores/mean` counts a game the time limit ends as a game of its own. Before, its points were added to the next game's score. Configs with `has_lives: False` are not affected; see [docs/ENVPOOL.md](docs/ENVPOOL.md) (#382).
   * `RayVecEnv` with `concat_infos=False` returns one merged info dict, so `value_bootstrap` applies to Ray envs (#356).
   * SAC: the observation normalizer updates once per env frame, `log_prob` includes the action-scale Jacobian, and `utd_ratio` sets the updates per env frame (`num_updates_per_step` is still read). SAC curves differ from 1.6.5 (#356).
+  * SAC resumed from a checkpoint without a replay buffer (the default) collects the warm-up length with the restored policy before its first update. Before, updates started on the first stored step, because the warm-up is keyed on the restored epoch. `resume_refill_frames` sets the length; `0` gives the old behaviour (#459).
   * The `continuous_a2c` model and the `rnd_curiosity` network are removed; neither could be built (#377).
 * New:
   * Population Based Training in the core library, `rl_games.common.pbt`: the DexPBT and threshold replacement rules, restarts in place, through a supervisor or in the running process, and members on several GPUs. `examples/pbt` is a runnable CartPole population; see [docs/PBT.md](docs/PBT.md) (#359, #382).
