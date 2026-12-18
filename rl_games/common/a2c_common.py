@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import math
 import os
@@ -1211,6 +1212,47 @@ class A2CBase(BaseAlgorithm):
         self.set_stats_weights(weights)
         # restored stats are shared history, not fresh per-rank data
         self._seed_stats_sync_snapshots()
+
+    def check_pbt_support(self):
+        """PPO runs under PBT: it calls the observer's `after_steps` once per epoch."""
+
+    def load_state_in_process(self, state):
+        """Load `state`, another member's full checkpoint, into the running learner as a restarted
+        process would restore it (a PBT transfer in process), on every rank.
+
+        The whole state is loaded (weights, normalizers, optimizer, scaler, central value net):
+        ranks given the weights alone would step apart. Compiled models load through the modules
+        they wrap (`_uncompiled_models`). The learner keeps its epoch, frame and best reward (it
+        writes into its own run directory). What belonged to the old policy starts over: the
+        envs, its episodes and the RNN states.
+        """
+        best = self.last_mean_rewards
+        with self._uncompiled_models():
+            self.set_full_state_weights(state, set_epoch=False)
+        self.last_mean_rewards = best
+        self.reset_envs()
+        envs = self.num_agents * self.num_actors
+        self.init_current_rewards(envs, (envs, self.value_size))
+        self.clear_stats(clean_rewards=False)
+        if self.has_central_value and self.central_value_net.is_rnn:
+            critic = self.central_value_net
+            critic.rnn_states = [s.to(critic.ppo_device) for s in critic.model.get_default_rnn_state()]
+
+    @contextlib.contextmanager
+    def _uncompiled_models(self):
+        """The actor-critic and central value models as the modules torch.compile wraps, for a
+        load of checkpoint keys without '_orig_mod.' (`torch_ext.load_checkpoint` strips it), as
+        a restarted process restores before the runner compiles. The compiled models share their
+        parameters, so they compute with what was loaded."""
+        holders = [self] + ([self.central_value_net] if self.has_central_value else [])
+        models = [holder.model for holder in holders]
+        for holder, model in zip(holders, models):
+            holder.model = getattr(model, "_orig_mod", model)
+        try:
+            yield
+        finally:
+            for holder, model in zip(holders, models):
+                holder.model = model
 
     # the config keys set_param changes in a running learner ('mini_epochs' also as mini_epochs_num)
     SET_PARAMS = ('learning_rate', 'entropy_coef', 'weight_decay', 'kl_threshold', 'mini_epochs', 'grad_norm',
