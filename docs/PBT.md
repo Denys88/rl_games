@@ -217,10 +217,10 @@ is unset, rank 0's notice of the resolved rule shows the margin in use.
 
 Size the margin from the objective's noise. A member's `decisions.jsonl` has its objective at
 every iteration: how far it moves between consecutive iterations without a replacement, beyond its
-trend, is the noise of one reading. With a margin below that, members are replaced on noise, also
-one that leads on average. Set `replace_threshold_absolute` above the noise, or average more
-episodes (`objective_window` above the env count) until the noise is below the differences worth
-selecting on.
+trend, is the noise of one reading. With a margin below that, noise alone gets members replaced,
+including a member that leads on average. Set `replace_threshold_absolute` above the noise, or
+average more episodes (`objective_window` above the env count) until the noise is below the
+differences worth selecting on.
 
 The checkpoint summary's `Status` column shows how the deciding member sees each member:
 
