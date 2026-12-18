@@ -9,7 +9,8 @@ pytest.importorskip('h5py')
 pytest.importorskip('dm_control')
 
 from rl_games.envs import dmc_soccer_motion as motion_module                                    # noqa: E402
-from rl_games.envs.dmc_soccer_humanoid_sim import ACTION_DIM, CONTROL_TIMESTEP, HumanoidSoccerSim, obs_layout   # noqa: E402
+from rl_games.envs.dmc_soccer_humanoid_sim import (ACTION_DIM, CONTROL_TIMESTEP, HumanoidSoccerSim,              # noqa: E402
+                                                   build_humanoid_models, obs_layout)
 
 pytestmark = pytest.mark.skipif(not os.path.exists(motion_module.default_path()), reason='needs the CMU 2019 mocap file')
 
@@ -494,3 +495,231 @@ def test_stats_have_the_speed_over_the_ground(env):
     assert dones.sum() == 0                                   # so the sim still holds the state the step produced
     expected = env.sim.root_velocity()[..., :2].norm(dim=-1).mean()
     assert abs(env.pop_stats()['ground_speed'] - float(expected)) < 1e-9 and float(expected) > 0.5
+
+
+# --- impratio: a planted foot without the noslip pass -------------------------------------------------------------
+
+def test_impratio_reaches_every_model():
+    models, _ = build_humanoid_models(team_size=1, pitch_grid=2, impratio=10)
+    assert len(models) == 4 and all(model.opt.impratio == 10.0 for model in models)
+    models, _ = build_humanoid_models(team_size=1, pitch_grid=2)
+    assert len(models) == 4 and all(model.opt.impratio == 1.0 for model in models)        # the model's own
+
+
+def test_impratio_setting_reaches_the_physics(sim, env):
+    stepped = lambda game: [model.opt.impratio for model in game.physics.models]         # the models MujocoPhysics steps
+    assert stepped(sim) == [1.0] and stepped(env.sim) == [1.0]                            # not given: untouched
+    held = HumanoidSoccerSim(2, motion=MOTION, physics='mujoco', pitch_grid=1, seed=3, impratio=10)
+    assert stepped(held) == [10.0]
+    held.step(_zero(held))
+    assert torch.isfinite(held.qpos).all()
+    held_env = HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, seed=5, device='cpu', impratio=10)
+    assert stepped(held_env.sim) == [10.0]
+
+
+def test_impratio_must_be_positive():
+    for bad in (0, -2.0):
+        with pytest.raises(ValueError, match='impratio: above 0'):
+            build_humanoid_models(team_size=1, pitch_grid=1, impratio=bad)
+    with pytest.raises(ValueError, match='impratio: above 0'):
+        HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, impratio=0)
+
+
+def _foot_slide(impratio, pull=0.4, settle=1.5, lead=1.0, measure=1.5):
+    """How fast the feet of a standing humanoid slide under a forward pull of `pull` x its weight, half on each
+    foot: (mm/s along the pull at the foot contacts, each contact weighted by the load it carries; the load on
+    the feet as a share of the weight). Foot against pitch has friction 1.0, so a pull below 1.0 should be held.
+
+    Raw MuJoCo on the env's model with the noslip pass off and the solver's tolerance 0: the CPU set-up whose
+    sliding speeds match MuJoCo Warp's. The humanoid stands on its position servos (every target the joint's
+    zero angle); nothing balances it, so its trunk is kept from turning by a huge rotational inertia."""
+    import mujoco
+    import numpy as np
+    from dm_control.locomotion.soccer import RGBA_BLUE, Humanoid
+    model = build_humanoid_models(team_size=1, pitch_grid=1, impratio=impratio)[0][0]
+    model.opt.noslip_iterations, model.opt.tolerance = 0, 0.0
+    assert model.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC                 # rows of a contact: normal, tangent 1, tangent 2
+    obj = mujoco.mjtObj
+    body = lambda name: mujoco.mj_name2id(model, obj.mjOBJ_BODY, name)
+    pose = Humanoid(name='probe', marker_rgba=RGBA_BLUE, walker_id=0, visual=Humanoid.Visual.JERSEY, initializer=None).upright_pose
+    quat = np.asarray(pose.xquat, dtype=np.float64)
+    qpos = model.qpos0.copy()
+    for player, x in (('home0/', -3.0), ('away0/', 3.0)):                   # the free root joint carries the walker's name
+        q = int(model.jnt_qposadr[mujoco.mj_name2id(model, obj.mjOBJ_JOINT, player)])
+        qpos[q:q + 3], qpos[q + 3:q + 7] = (x, 0.0, pose.xpos[2]), quat / np.linalg.norm(quat)
+        model.body_inertia[body(player + 'root')] = 1.0e8
+    ball = int(model.jnt_qposadr[mujoco.mj_name2id(model, obj.mjOBJ_JOINT, 'soccer_ball/')])
+    qpos[ball:ball + 3] = (0.0, 5.0, 0.2)                                   # out of the way
+    joint = model.actuator_trnid[:, 0]
+    mid, half = 0.5 * (model.jnt_range[joint, 0] + model.jnt_range[joint, 1]), 0.5 * (model.jnt_range[joint, 1] - model.jnt_range[joint, 0])
+    data = mujoco.MjData(model)
+    data.qpos[:], data.ctrl[:] = qpos, np.clip(-mid / half, -1.0, 1.0)      # the servo's target is `mid + half * ctrl`
+    feet = [body(f'home0/{side}foot') for side in 'lr']
+    weight = float(model.body_subtreemass[body('home0/')] * -model.opt.gravity[2])
+    names = {f'home0/{side}{part}' for side in 'lr' for part in ('foot', 'toes')}
+    soles = {g for g in range(model.ngeom) if model.body(model.geom_bodyid[g]).name in names}
+    steps = lambda seconds: int(round(seconds / model.opt.timestep))
+    for _ in range(steps(settle)):
+        mujoco.mj_step(model, data)
+    data.xfrc_applied[feet, 0] = pull * weight / len(feet)
+    for _ in range(steps(lead)):
+        mujoco.mj_step(model, data)
+    load, along, force = 0.0, 0.0, np.zeros(6)
+    for _ in range(steps(measure)):
+        mujoco.mj_step(model, data)
+        for c in range(data.ncon):
+            contact = data.contact[c]
+            if (contact.geom1 in soles or contact.geom2 in soles) and contact.efc_address >= 0 and contact.dim >= 3:
+                mujoco.mj_contactForce(model, data, c, force)
+                tangent = data.efc_vel[contact.efc_address + 1:contact.efc_address + 3]       # the foot's speed over the ground, contact frame
+                sign = 1.0 if contact.geom2 in soles else -1.0
+                load += force[0]
+                along += force[0] * sign * (tangent[0] * contact.frame[3] + tangent[1] * contact.frame[6])    # its x part
+    return along / load * 1000, load / steps(measure) / weight
+
+
+def test_higher_impratio_holds_a_pulled_foot():
+    slide, load = _foot_slide(impratio=1)
+    assert slide > 8.0 and 0.95 < load < 1.05                 # measured: 15.3 mm/s
+    slide, load = _foot_slide(impratio=100)
+    assert abs(slide) < 3.0 and 0.95 < load < 1.05            # measured: 0.18 mm/s
+
+
+# --- the ball's bounce ---------------------------------------------------------------------------------------------
+# dm_control's regulation ball has contact damping ratio 0.4: it gives back about a sixth of a 2 m drop.
+# ball_damp_ratio sets the ratio and defaults to 0.3, a ball that gives back about a quarter of it. From 0.4 up the contact
+# keeps dm_control's time constant of 0.02 s. MuJoCo's contact stiffness goes with 1 / (time constant x ratio)^2, so
+# below 0.4 the time constant grows as the ratio falls (0.008 / ratio): the ball keeps the regulation ball's
+# hardness and loses only damping. With the time constant left at 0.02 s a ball at 0.1 gains height on every bounce.
+
+def _ball_model(**options):
+    """(the env's model on one pitch size, its ball geom)"""
+    import mujoco
+    model = build_humanoid_models(team_size=1, pitch_grid=1, **options)[0][0]
+    return model, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'soccer_ball/geom')
+
+
+def _regulation_ball():
+    """dm_control's regulation ball compiled by itself, as it comes: (model, its geom)"""
+    import mujoco
+    from dm_control.locomotion.soccer import regulation_soccer_ball
+    root = regulation_soccer_ball().mjcf_model
+    model = mujoco.MjModel.from_xml_string(root.to_xml_string(), root.get_assets())
+    assert model.ngeom == 1
+    return model, 0
+
+
+def _bounce_tops(sim, height=2.0, steps=400):
+    """The ball of match 0 let go with its underside `height` above the ground, the players in two far corners of the
+    field: the tops of its underside after each landing, in order (the ball's body origin is its lowest point)."""
+    sim.reset()
+    lay, q = sim.layout, sim.qpos
+    half = sim.bank_field[sim.pitch[0], :2]
+    for player in range(sim.players):
+        side = -1.0 if player % 2 else 1.0
+        q[0, lay.q_slice[player, 0]], q[0, lay.q_slice[player, 1]] = side * 0.7 * half[0], 0.7 * half[1]
+    q[0, lay.ball_q:lay.ball_q + 3] = torch.stack([0.0 * half[0], -0.5 * half[1], torch.as_tensor(height, dtype=q.dtype, device=q.device)])
+    sim.qvel[0, lay.ball_d:lay.ball_d + 6] = 0.0
+    sim.physics.refresh()
+    zero = torch.zeros(sim.num_matches, sim.players, ACTION_DIM, dtype=sim.dtype, device=sim.device)
+    z = [height]
+    for _ in range(steps):
+        sim.step(zero)
+        assert not bool(sim.broken[0])
+        z.append(float(sim.qpos[0, lay.ball_q + 2]))
+    landed = next(i for i in range(len(z) - 1) if z[i + 1] > z[i])
+    return [z[i] for i in range(landed + 1, len(z) - 1) if z[i - 1] < z[i] >= z[i + 1] and z[i] > 0.05]
+
+
+def test_the_ball_is_lively_by_default():
+    model, ball = _ball_model()
+    assert model.geom_solref[ball].tolist() == pytest.approx([0.008 / 0.3, 0.3])
+    assert model.geom_priority[ball] == 1, "the ball's contact settings are the ones used in every contact it has"
+    assert model.geom_size[ball, 0] == pytest.approx(0.117) and model.body_mass[model.geom_bodyid[ball]] == pytest.approx(0.45)
+
+
+def test_ball_damp_ratio_0_4_is_dm_controls_regulation_ball():
+    import numpy as np
+    model, ball = _ball_model(ball_damp_ratio=0.4)
+    alone, geom = _regulation_ball()
+    assert alone.geom_solref[geom].tolist() == pytest.approx([0.02, 0.4])                  # dm_control's own
+    for name in ('geom_solref', 'geom_solimp', 'geom_friction', 'geom_size', 'geom_priority', 'geom_condim'):
+        assert np.array_equal(getattr(model, name)[ball], getattr(alone, name)[geom]), name
+    assert model.body_mass[model.geom_bodyid[ball]] == pytest.approx(0.45)
+
+
+def test_ball_damp_ratio_changes_the_ball_contact_and_nothing_else():
+    import numpy as np
+    dull, ball = _ball_model(ball_damp_ratio=0.4)
+    lively, same = _ball_model(ball_damp_ratio=0.1)
+    assert ball == same and dull.ngeom == lively.ngeom
+    others = np.arange(dull.ngeom) != ball
+    assert np.array_equal(dull.geom_solref[others], lively.geom_solref[others])
+    assert not np.array_equal(dull.geom_solref[ball], lively.geom_solref[ball])
+    for name in ('geom_solimp', 'geom_friction', 'geom_priority', 'geom_condim', 'geom_size', 'geom_pos', 'body_mass',
+                 'body_inertia', 'qpos0', 'jnt_range', 'actuator_gainprm', 'actuator_biasprm'):
+        assert np.array_equal(getattr(dull, name), getattr(lively, name)), name
+    assert dull.opt.timestep == lively.opt.timestep and dull.opt.impratio == lively.opt.impratio
+
+
+@pytest.mark.parametrize('ratio', [0.4, 0.5, 1.0])
+def test_from_0_4_up_the_ball_contact_keeps_dm_controls_time_constant(ratio):
+    model, ball = _ball_model(ball_damp_ratio=ratio)
+    assert model.geom_solref[ball].tolist() == pytest.approx([0.02, ratio])
+
+
+@pytest.mark.parametrize('ratio', [0.3, 0.2, 0.1, 0.05, 0.02])
+def test_below_0_4_the_ball_keeps_its_hardness_and_loses_only_damping(ratio):
+    model, ball = _ball_model(ball_damp_ratio=ratio)
+    time_const, damp_ratio = model.geom_solref[ball].tolist()
+    assert damp_ratio == pytest.approx(ratio)
+    assert time_const * damp_ratio == pytest.approx(0.02 * 0.4), 'the stiffness of the regulation ball'
+
+
+@pytest.mark.parametrize('ratio', [0.0, -0.5, 0.01, float('nan')])
+def test_a_ball_damp_ratio_below_the_tested_range_is_refused(ratio):
+    with pytest.raises(ValueError, match='ball_damp_ratio'):
+        build_humanoid_models(team_size=1, pitch_grid=1, ball_damp_ratio=ratio)
+    with pytest.raises(ValueError, match='ball_damp_ratio'):
+        HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, ball_damp_ratio=ratio)
+
+
+def test_the_lively_ball_comes_back_up_and_never_gains_height(sim):
+    assert sim.ball_damp_ratio == 0.3                               # the default
+    tops = _bounce_tops(sim)
+    assert 0.36 < tops[0] < 0.56, tops                              # measured: 0.46 m of a 2 m drop
+    assert len(tops) >= 2 and all(later < earlier for earlier, later in zip(tops, tops[1:])), tops
+
+
+def test_the_regulation_ball_setting_bounces_much_less():
+    dull = HumanoidSoccerSim(2, motion=MOTION, physics='mujoco', pitch_grid=1, seed=3, ball_damp_ratio=0.4)
+    tops = _bounce_tops(dull)
+    assert 0.2 < tops[0] < 0.45, tops                               # measured: 0.33 m of a 2 m drop
+
+
+def test_the_env_passes_ball_damp_ratio_to_the_sim(env):
+    solref = lambda game: [model.geom_solref[game.layout.ball_geom].tolist() for model in game.physics.models]   # the models stepped
+    assert solref(env.sim) == [pytest.approx([0.008 / 0.3, 0.3])]                           # not given: the default
+    dull = HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, seed=5, device='cpu', ball_damp_ratio=0.4)
+    assert solref(dull.sim) == [pytest.approx([0.02, 0.4])] and dull.sim.ball_damp_ratio == 0.4
+
+
+@pytest.mark.parametrize('config', ['humanoid_soccer_run_amp.yaml', 'humanoid_soccer_getup_amp.yaml'])
+def test_the_humanoid_configs_name_the_ball_and_the_impratio(config):
+    import yaml
+    path = os.path.join(os.path.dirname(__file__), '..', 'rl_games', 'configs', 'dm_control', config)
+    with open(path) as stream:
+        env_config = yaml.safe_load(stream)['params']['config']['env_config']
+    assert env_config['ball_damp_ratio'] == 0.3
+    assert env_config['impratio'] == 10
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU')
+def test_gpu_lively_ball_bounces_as_on_the_cpu():
+    pytest.importorskip('mujoco_warp')
+    import warp
+    if not warp.is_cuda_available():            # on WSL2 Warp needs LD_LIBRARY_PATH=/usr/lib/wsl/lib
+        pytest.skip('Warp sees no CUDA device')
+    tops = _bounce_tops(HumanoidSoccerSim(2, motion=MOTION, physics='warp', pitch_grid=1, seed=3, device='cuda:0'))
+    assert 0.36 < tops[0] < 0.56, tops
+    assert len(tops) >= 2 and all(later < earlier for earlier, later in zip(tops, tops[1:])), tops

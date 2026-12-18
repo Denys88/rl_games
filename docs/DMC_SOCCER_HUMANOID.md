@@ -125,6 +125,8 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 | `report`, `health_every` | False, 2000 | print falls and speed every so many steps |
 | `seed`, `device` | 0, `cuda:0` | the env's own random stream (spawns, reference windows) and where it lives |
 | `noslip_iterations`, `threads` | None, 1 | CPU physics only: MuJoCo's noslip pass (default 5 iterations) and stepping threads |
+| `impratio` | None | ratio of friction to normal contact impedance, MuJoCo's `opt.impratio` (None: the model's own 1.0), for both kinds of physics; above 1 makes a planted foot hold on the GPU physics, which has no noslip pass. See [Feet sliding on the GPU physics](#feet-sliding-on-the-gpu-physics) |
+| `ball_damp_ratio` | 0.3 | damping ratio of the ball's contacts with the ground, the walls and the players: lower is livelier. 0.3 gives back about a quarter of a 2 m drop, 0.2 about 0.4, 0.1 about 0.6; 0.4 is dm_control's regulation ball unchanged (about a sixth). At least 0.02. See [The ball's bounce](#the-balls-bounce) |
 | `cuda_graph` | True | replay the control step as one CUDA graph |
 
 ## Facts about the model worth knowing
@@ -138,6 +140,109 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 - The pitch has four wall planes 1.2 m beyond the field lines that the players collide with. The goal frame
   is solid.
 - The model's soccer sensors measure in the root body's inertial frame, not the root body frame.
+
+## Feet sliding on the GPU physics
+
+dm_control's model asks for MuJoCo's noslip pass (5 iterations). MuJoCo Warp 3.12 has no such pass, so with
+`physics: warp` the env runs without it, and a foot that carries weight creeps under a horizontal load: 5 to
+35 mm/s under a pull of 0.2 to 0.8 of body weight, where the noslip pass holds it to about 0.1 mm/s. Raising
+`impratio` (the model's friction cone is already elliptic) reduces the creep in proportion: 10 gives about
+10 times less, 100 about 100 times less. MuJoCo's [modeling guide](https://mujoco.readthedocs.io/en/stable/modeling.html)
+names elliptic cones with impratio 10 as the value to start from, and 10 to 100 for legged locomotion.
+
+The set-up: the model stands on its position servos with its trunk kept from turning, and a horizontal pull
+forward on its two feet, given as a share of its body weight, tries to slide them (foot against pitch has
+friction 1.0, so every pull below 1.0 should be held). Measured is the sliding speed at the foot contacts along
+the pull, on CPU MuJoCo, with the solver's tolerance at 0 for the rows without the noslip pass.
+
+Columns: the pull as a share of body weight. Cells: the sliding speed in mm/s; 0 is a foot that holds.
+
+| setting | 0.2 | 0.4 | 0.6 | 0.8 |
+|---|---|---|---|---|
+| noslip 5, impratio 1 (dm_control's own) | 0.0 | -0.1 | 0.0 | 0.1 |
+| noslip 0, impratio 1 | 5.3 | 15.3 | 26.8 | 35.5 |
+| noslip 0, impratio 10 | 0.7 | 1.5 | 2.7 | 3.6 |
+| noslip 0, impratio 20 | 0.4 | 0.8 | 1.3 | 1.8 |
+| noslip 0, impratio 50 | 0.2 | 0.3 | 0.5 | 0.8 |
+| noslip 0, impratio 100 | 0.1 | 0.2 | 0.3 | 0.4 |
+
+On MuJoCo Warp the foot bodies moved 5.0 / 16.3 / 27.9 mm/s at impratio 1, 1.2 / 1.5 / 2.8 at 10,
+1.1 / 0.7 / 1.3 at 20 and 1.1 / 0.1 / 0.1 at 50, at pulls of 0.2 / 0.4 / 0.6: equal to the CPU at tolerance 0,
+whose foot bodies moved 5.0 / 16.3 / 28.0, 1.2 / 1.5 / 2.8, 1.1 / 0.7 / 1.3 and 1.1 / 0.1 / 0.1 mm/s.
+
+- **On the CPU, keep the noslip pass.** With `physics: mujoco` leave `noslip_iterations` at its default; with it
+  the contacts slid 0.1 mm/s or less at impratio 10 and 20, and 0.15 or less at 50. With `noslip_iterations: 0` and the model's solver
+  tolerance (1e-8) the solver stops early and a higher impratio can make the sliding worse: at a pull of 0.2,
+  6.4 mm/s at impratio 1, 7.8 at 10 and 14.0 at 100.
+- **Limits.** The sliding speeds are those of a standing humanoid under a steady pull, the speeds below those of
+  random actions: a trained policy's contacts differ. What `impratio` does to training is not measured.
+- **The configs.** `humanoid_soccer_run_amp.yaml` and `humanoid_soccer_getup_amp.yaml` set `impratio: 10`, the
+  value MuJoCo's modeling guide names to start from: about 90% less creep than at 1.0 for 12% to 18% of the
+  simulator's speed (the tables here). 20 halves the creep that is left for 2 to 3 points more. The runs reported
+  under Results were trained before that, at 1.0; continuing one of their checkpoints at 10 is not tested.
+- **A newer MuJoCo Warp.** Version 4.1.0 has a noslip solver. This env does not run on it as it is (its data
+  holds quaternions where the rotation matrices read here were). Tried on the bare model, 5 noslip iterations held
+  the feet about as well as impratio 10 and cost about 65% of the physics step's speed (1 iteration: 36%),
+  against 18% for impratio 10 and 22% for 20 in the same measurement, which ran beside another job on the card.
+
+What it costs on the GPU physics: the simulator alone, 4,096 matches (8,192 players) on one RTX PRO 6000
+Blackwell Max-Q, random actions, 200 control steps, twice (the two rounds agree within 1%). Two set-ups: a
+player that falls is put back on a reference frame (the default), or left lying (`recovery_episode_prob: 1`).
+MuJoCo Warp iterates its solver until the slowest match is done, and a higher impratio needs more iterations.
+Most of the cost comes with the first step from 1 to 10; from 10 to 20 it is 2 to 3 points more.
+
+Columns: the set-up. Cells: player steps a second, the change against impratio 1, and in brackets the solver's
+iterations (mean over the matches; the largest seen; the limit is 100).
+
+| impratio | players put back when they fall | players left lying |
+|---|---|---|
+| 1 | 103,400 (3.2; 13) | 90,800 (4.7; 15) |
+| 10 | 91,300, -11.7% (3.6; 16) | 74,900, -17.5% (5.6; 21) |
+| 20 | 88,900, -14.0% (3.7; 16) | 72,200, -20.5% (5.7; 24) |
+| 50 | 85,200, -17.6% (3.8; 20) | 69,500, -23.4% (5.9; 25) |
+| 100 | 82,300, -20.4% (3.9; 19) | 68,100, -25.1% (6.0; 24) |
+
+No match diverged in these runs. A match reached the line search's iteration limit in three of the twenty runs:
+both runs at impratio 100 with the players left lying, and one run at impratio 1 during its warm-up.
+
+## The ball's bounce
+
+The ball is dm_control's regulation ball (radius 0.117 m, 0.45 kg). Its contacts are a spring and damper that
+MuJoCo describes by a time constant and a damping ratio (`solref`); dm_control sets 0.02 s and 0.4, and such a ball
+gives back a sixth of a 2 m drop. `ball_damp_ratio` sets the ratio; the env's default is 0.3, a ball that gives
+back about a quarter of that drop. The ball has contact priority 1, so its setting is the one used in every contact
+it has.
+
+What comes back of a drop: the ball let go at rest with its underside 1 m and 2 m above the pitch, in the env's
+own sim on the CPU physics, read at the control steps. Columns: the setting; the contact's time constant that
+goes with it; the top of the first bounce from each height, in metres and as a share of the drop.
+
+| `ball_damp_ratio` | time constant | from 1 m | from 2 m |
+|---|---|---|---|
+| 0.4 (dm_control's ball) | 0.02 s | 0.06 m (6%) | 0.33 m (16%) |
+| 0.3 (the default) | 0.027 s | 0.13 m (13%) | 0.46 m (23%) |
+| 0.2 | 0.04 s | 0.24 m (24%) | 0.75 m (38%) |
+| 0.1 | 0.08 s | 0.51 m (51%) | 1.21 m (61%) |
+| 0.05 | 0.16 s | 0.73 m (73%) | 1.47 m (74%) |
+
+At 0.2 the second bounce is 0.08 m and 0.25 m, at 0.1 it is 0.26 m and 0.63 m; every bounce is lower than the one
+before, down to 0.02 too. The default was 0.1 at first and then 0.2; in match videos of the BoxHead soccer env 0.1
+looked too jumpy and 0.2 still a little too lively, and 0.3 was chosen for both envs.
+On the GPU physics the first bounces are the same to the millimetre at 0.4 and 0.1 (0.060 and 0.329 m; 0.511
+and 1.212 m).
+
+- **Why the time constant changes below 0.4.** MuJoCo's contact stiffness goes with
+  1 / (time constant x ratio)^2, so lowering the ratio alone also makes the contact stiffer. At 0.1 with the
+  0.02 s kept, the contact is too short for the 5 ms physics step and the ball gains height: dropped from 1 m it
+  came back 0.51, 0.73, 1.03 and then 5.9 m, and from 2 m its first bounce was 39.5 m. So from 0.4 up the time
+  constant stays 0.02 s, and below 0.4 it is 0.008 / ratio: the contact keeps the regulation ball's hardness
+  and loses only damping.
+- **`ball_damp_ratio: 0.4`** builds the same models as before the option, array for array.
+- **Limits.** The runs reported under Results were trained with dm_control's 0.4. Training with a ball other than 0.4
+  is not tested, nor is continuing a checkpoint trained at 0.4 on it. In `humanoid_soccer_run_amp.yaml` and
+  `humanoid_soccer_getup_amp.yaml` the ball is put somewhere else when a player's root comes within 1 m of it
+  (`ball_reach_radius`), so in those two tasks the players rarely touch the ball; both configs name
+  `ball_damp_ratio: 0.3`. The bounce off a wall, off the goal frame and off a player is not measured.
 
 ## Speed
 
