@@ -587,7 +587,7 @@ def test_higher_impratio_holds_a_pulled_foot():
 
 # --- the ball's bounce ---------------------------------------------------------------------------------------------
 # dm_control's regulation ball has contact damping ratio 0.4: it gives back about a sixth of a 2 m drop.
-# ball_damp_ratio sets the ratio and defaults to 0.2, a ball that gives back about 0.4 of it. From 0.4 up the contact
+# ball_damp_ratio sets the ratio and defaults to 0.3, a ball that gives back about a quarter of it. From 0.4 up the contact
 # keeps dm_control's time constant of 0.02 s. MuJoCo's contact stiffness goes with 1 / (time constant x ratio)^2, so
 # below 0.4 the time constant grows as the ratio falls (0.008 / ratio): the ball keeps the regulation ball's
 # hardness and loses only damping. With the time constant left at 0.02 s a ball at 0.1 gains height on every bounce.
@@ -633,7 +633,7 @@ def _bounce_tops(sim, height=2.0, steps=400):
 
 def test_the_ball_is_lively_by_default():
     model, ball = _ball_model()
-    assert model.geom_solref[ball].tolist() == pytest.approx([0.04, 0.2])
+    assert model.geom_solref[ball].tolist() == pytest.approx([0.008 / 0.3, 0.3])
     assert model.geom_priority[ball] == 1, "the ball's contact settings are the ones used in every contact it has"
     assert model.geom_size[ball, 0] == pytest.approx(0.117) and model.body_mass[model.geom_bodyid[ball]] == pytest.approx(0.45)
 
@@ -685,9 +685,9 @@ def test_a_ball_damp_ratio_below_the_tested_range_is_refused(ratio):
 
 
 def test_the_lively_ball_comes_back_up_and_never_gains_height(sim):
-    assert sim.ball_damp_ratio == 0.2                               # the default
+    assert sim.ball_damp_ratio == 0.3                               # the default
     tops = _bounce_tops(sim)
-    assert 0.62 < tops[0] < 0.88, tops                              # measured: 0.75 m of a 2 m drop
+    assert 0.36 < tops[0] < 0.56, tops                              # measured: 0.46 m of a 2 m drop
     assert len(tops) >= 2 and all(later < earlier for earlier, later in zip(tops, tops[1:])), tops
 
 
@@ -699,18 +699,19 @@ def test_the_regulation_ball_setting_bounces_much_less():
 
 def test_the_env_passes_ball_damp_ratio_to_the_sim(env):
     solref = lambda game: [model.geom_solref[game.layout.ball_geom].tolist() for model in game.physics.models]   # the models stepped
-    assert solref(env.sim) == [pytest.approx([0.04, 0.2])]                                  # not given: the default
+    assert solref(env.sim) == [pytest.approx([0.008 / 0.3, 0.3])]                           # not given: the default
     dull = HumanoidSoccer('humanoid', 4, physics='mujoco', pitch_grid=1, motion=MOTION, seed=5, device='cpu', ball_damp_ratio=0.4)
     assert solref(dull.sim) == [pytest.approx([0.02, 0.4])] and dull.sim.ball_damp_ratio == 0.4
 
 
 @pytest.mark.parametrize('config', ['humanoid_soccer_run_amp.yaml', 'humanoid_soccer_getup_amp.yaml'])
-def test_the_humanoid_configs_name_the_ball(config):
+def test_the_humanoid_configs_name_the_ball_and_the_impratio(config):
     import yaml
     path = os.path.join(os.path.dirname(__file__), '..', 'rl_games', 'configs', 'dm_control', config)
     with open(path) as stream:
         env_config = yaml.safe_load(stream)['params']['config']['env_config']
-    assert env_config['ball_damp_ratio'] == 0.2
+    assert env_config['ball_damp_ratio'] == 0.3
+    assert env_config['impratio'] == 10
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU')
@@ -720,5 +721,5 @@ def test_gpu_lively_ball_bounces_as_on_the_cpu():
     if not warp.is_cuda_available():            # on WSL2 Warp needs LD_LIBRARY_PATH=/usr/lib/wsl/lib
         pytest.skip('Warp sees no CUDA device')
     tops = _bounce_tops(HumanoidSoccerSim(2, motion=MOTION, physics='warp', pitch_grid=1, seed=3, device='cuda:0'))
-    assert 0.62 < tops[0] < 0.88, tops
+    assert 0.36 < tops[0] < 0.56, tops
     assert len(tops) >= 2 and all(later < earlier for earlier, later in zip(tops, tops[1:])), tops

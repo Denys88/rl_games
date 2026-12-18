@@ -126,7 +126,7 @@ velocities (56 each); hands, feet and head relative to the root in the heading f
 | `seed`, `device` | 0, `cuda:0` | the env's own random stream (spawns, reference windows) and where it lives |
 | `noslip_iterations`, `threads` | None, 1 | CPU physics only: MuJoCo's noslip pass (default 5 iterations) and stepping threads |
 | `impratio` | None | ratio of friction to normal contact impedance, MuJoCo's `opt.impratio` (None: the model's own 1.0), for both kinds of physics; above 1 makes a planted foot hold on the GPU physics, which has no noslip pass. See [Feet sliding on the GPU physics](#feet-sliding-on-the-gpu-physics) |
-| `ball_damp_ratio` | 0.2 | damping ratio of the ball's contacts with the ground, the walls and the players: lower is livelier. 0.2 gives back about 0.4 of a 2 m drop, 0.1 about 0.6; 0.4 is dm_control's regulation ball unchanged (about a sixth). At least 0.02. See [The ball's bounce](#the-balls-bounce) |
+| `ball_damp_ratio` | 0.3 | damping ratio of the ball's contacts with the ground, the walls and the players: lower is livelier. 0.3 gives back about a quarter of a 2 m drop, 0.2 about 0.4, 0.1 about 0.6; 0.4 is dm_control's regulation ball unchanged (about a sixth). At least 0.02. See [The ball's bounce](#the-balls-bounce) |
 | `cuda_graph` | True | replay the control step as one CUDA graph |
 
 ## Facts about the model worth knowing
@@ -176,9 +176,10 @@ whose foot bodies moved 5.0 / 16.3 / 28.0, 1.2 / 1.5 / 2.8, 1.1 / 0.7 / 1.3 and 
   6.4 mm/s at impratio 1, 7.8 at 10 and 14.0 at 100.
 - **Limits.** The sliding speeds are those of a standing humanoid under a steady pull, the speeds below those of
   random actions: a trained policy's contacts differ. What `impratio` does to training is not measured.
-- **The configs.** `humanoid_soccer_run_amp.yaml` and `humanoid_soccer_getup_amp.yaml` set `impratio: 20`: about
-  95% less creep than at 1.0 for 14% to 21% of the simulator's speed (the tables here). The runs reported under
-  Results were trained before that, at 1.0; continuing one of their checkpoints at 20 is not tested.
+- **The configs.** `humanoid_soccer_run_amp.yaml` and `humanoid_soccer_getup_amp.yaml` set `impratio: 10`, the
+  value MuJoCo's modeling guide names to start from: about 90% less creep than at 1.0 for 12% to 18% of the
+  simulator's speed (the tables here). 20 halves the creep that is left for 2 to 3 points more. The runs reported
+  under Results were trained before that, at 1.0; continuing one of their checkpoints at 10 is not tested.
 - **A newer MuJoCo Warp.** Version 4.1.0 has a noslip solver. This env does not run on it as it is (its data
   holds quaternions where the rotation matrices read here were). Tried on the bare model, 5 noslip iterations held
   the feet about as well as impratio 10 and cost about 65% of the physics step's speed (1 iteration: 36%),
@@ -208,8 +209,8 @@ both runs at impratio 100 with the players left lying, and one run at impratio 1
 
 The ball is dm_control's regulation ball (radius 0.117 m, 0.45 kg). Its contacts are a spring and damper that
 MuJoCo describes by a time constant and a damping ratio (`solref`); dm_control sets 0.02 s and 0.4, and such a ball
-gives back a sixth of a 2 m drop. `ball_damp_ratio` sets the ratio; the env's default is 0.2, a ball that gives
-back about 0.4 of that drop. The ball has contact priority 1, so its setting is the one used in every contact
+gives back a sixth of a 2 m drop. `ball_damp_ratio` sets the ratio; the env's default is 0.3, a ball that gives
+back about a quarter of that drop. The ball has contact priority 1, so its setting is the one used in every contact
 it has.
 
 What comes back of a drop: the ball let go at rest with its underside 1 m and 2 m above the pitch, in the env's
@@ -219,14 +220,14 @@ goes with it; the top of the first bounce from each height, in metres and as a s
 | `ball_damp_ratio` | time constant | from 1 m | from 2 m |
 |---|---|---|---|
 | 0.4 (dm_control's ball) | 0.02 s | 0.06 m (6%) | 0.33 m (16%) |
-| 0.3 | 0.027 s | 0.13 m (13%) | 0.46 m (23%) |
-| 0.2 (the default) | 0.04 s | 0.24 m (24%) | 0.75 m (38%) |
+| 0.3 (the default) | 0.027 s | 0.13 m (13%) | 0.46 m (23%) |
+| 0.2 | 0.04 s | 0.24 m (24%) | 0.75 m (38%) |
 | 0.1 | 0.08 s | 0.51 m (51%) | 1.21 m (61%) |
 | 0.05 | 0.16 s | 0.73 m (73%) | 1.47 m (74%) |
 
 At 0.2 the second bounce is 0.08 m and 0.25 m, at 0.1 it is 0.26 m and 0.63 m; every bounce is lower than the one
-before, down to 0.02 too. The default was 0.1 at first; in match videos of the BoxHead soccer env that ball looked
-too jumpy, and 0.2 was chosen for both envs.
+before, down to 0.02 too. The default was 0.1 at first and then 0.2; in match videos of the BoxHead soccer env 0.1
+looked too jumpy and 0.2 still a little too lively, and 0.3 was chosen for both envs.
 On the GPU physics the first bounces are the same to the millimetre at 0.4 and 0.1 (0.060 and 0.329 m; 0.511
 and 1.212 m).
 
@@ -241,7 +242,7 @@ and 1.212 m).
   is not tested, nor is continuing a checkpoint trained at 0.4 on it. In `humanoid_soccer_run_amp.yaml` and
   `humanoid_soccer_getup_amp.yaml` the ball is put somewhere else when a player's root comes within 1 m of it
   (`ball_reach_radius`), so in those two tasks the players rarely touch the ball; both configs name
-  `ball_damp_ratio: 0.2`. The bounce off a wall, off the goal frame and off a player is not measured.
+  `ball_damp_ratio: 0.3`. The bounce off a wall, off the goal frame and off a player is not measured.
 
 ## Speed
 
