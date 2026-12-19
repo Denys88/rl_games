@@ -183,7 +183,9 @@ def build_runner(algo_observer):
     return runner
 ```
 
-As you might have noticed from above, you can also add a custom observer to log whatever data you need. You can make your own by inheriting from `rl_games.common.algo_observer.AlgoObserver`. If you wish to log scores, your custom environment must have a "scores" key in the info dictionary (the info dict is returned when the environment is stepped). 
+As you might have noticed from above, you can also add a custom observer to log whatever data you need. You can make your own by inheriting from `rl_games.common.algo_observer.AlgoObserver`. If you wish to log scores, your custom environment must have a "scores" key in the info dictionary (the info dict is returned when the environment is stepped).
+
+For a figure showing how `ModelBuilder`, `NetworkBuilder`, `BaseModel` (`self.network`), and `BaseModelNetwork` (`self.model`) fit together, see [Models and Networks](ISAAC_GYM.md#models-and-networks).
 
 
 ### A complete example 
