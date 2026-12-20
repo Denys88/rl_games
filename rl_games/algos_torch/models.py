@@ -13,6 +13,16 @@ from torch.distributions import Normal, TransformedDistribution, TanhTransform
 import math
 
 
+def _script_if_available(module):
+    """Script a normalizer where torch still has ``torch.jit.script``.
+
+    torch 2.16 removed it. The plain module computes the same statistics and
+    has the same state dict keys, so checkpoints load across both.
+    """
+    script = getattr(torch.jit, 'script', None)
+    return module if script is None else script(module)
+
+
 class BaseModel():
     def __init__(self, model_class):
         self.model_class = model_class
@@ -46,12 +56,12 @@ class BaseModelNetwork(nn.Module):
         self.value_size = value_size
 
         if normalize_value:
-            self.value_mean_std = torch.jit.script(RunningMeanStd((self.value_size,)))
+            self.value_mean_std = _script_if_available(RunningMeanStd((self.value_size,)))
         if normalize_input:
             if isinstance(obs_shape, dict):
-                self.running_mean_std = torch.jit.script(RunningMeanStdObs(obs_shape, init_count=obs_init_count))
+                self.running_mean_std = _script_if_available(RunningMeanStdObs(obs_shape, init_count=obs_init_count))
             else:
-                self.running_mean_std = torch.jit.script(RunningMeanStd(obs_shape, init_count=obs_init_count))
+                self.running_mean_std = _script_if_available(RunningMeanStd(obs_shape, init_count=obs_init_count))
 
     def norm_obs(self, observation):
         with torch.no_grad():
