@@ -443,7 +443,7 @@ Additional environment supported properties and functions
 
 * Requirements and packaging:
   * Gymnasium only: `gym`, the cule and diambra integrations and `OldGymWrapper` are removed (#335, #376). `GymnasiumVecEnv` runs Gymnasium vector envs and custom env creators, including dict observations, seeds, terminal observations and time limits (#386, #408, #409, #416). With `next_step` autoreset, the reset-only step is left out of PPO batches, the SAC replay and the player's statistics (#356, #362, #424).
-  * Python 3.11 to 3.14, torch 2.7 or newer, numpy 1.26 or 2.x.
+  * Python 3.11 to 3.14, torch 2.7 or newer, numpy 1.26 or 2.x. torch 2.16, which removed `torch.jit.script`, is supported (#462).
   * Poetry and `setup.py` are replaced by `pyproject.toml` with uv, and `uv.lock` is committed (#343, #355).
   * EnvPool 1.2.6 on Python 3.12 and newer, 1.2.5 on Python 3.11 (#351, #375).
 * Changed defaults and behaviour. Check these before comparing runs with 1.6.x:
@@ -451,6 +451,7 @@ Additional environment supported properties and functions
   * Adaptive LR schedule: the default ceiling `max_lr` is 1e-3 instead of 1e-2. `min_lr` and `max_lr` are config keys (#360, #372).
   * The KL that drives the adaptive schedule is exact; the old formula's 1e-5 terms biased it at small sigma (#381).
   * `normalize_input`: the observation normalizer starts from a prior worth one PPO epoch of samples. `normalize_input_init_count: 1` gives the old start (#371).
+  * The observation and value normalizers are plain modules; they were `torch.jit.script` modules. Checkpoints load unchanged. A PPO epoch is as fast or up to 3% faster, and 7 to 18% faster with `torch_compile`, which now compiles the normalizer with the model. The batch mean and variance come from one pass, so the running statistics can differ from 1.6.5 in the last float32 digit.
   * `normalize_value`: the stored value predictions are normalized with the same running statistics as the returns, which shifts the `clip_value` window (#381).
   * Multi-GPU PPO averages gradients with `DistributedDataParallel` (`multi_gpu_grad_sync: 'flat_allreduce'` keeps the old path) and synchronizes the running normalization statistics across ranks (`multi_gpu_sync_stats`, on by default) (#363, #369).
   * A state-dependent sigma head (`fixed_sigma: false`) with `sigma_init: const_initializer` starts from a uniform std: the initial value goes to the bias, not to the weights (#360).

@@ -7,9 +7,9 @@ from typing import Dict, Optional, Tuple
 
 def _running_stats_dtype():
     # MPS doesn't support float64. On a CUDA-less Mac the only accelerator
-    # is MPS, so default the running-stat buffers to float32 there. JIT
-    # scripting freezes buffer dtypes at script time, so this has to be
-    # decided in __init__ rather than inside _apply.
+    # is MPS, so default the running-stat buffers to float32 there. This is
+    # decided in __init__ rather than inside _apply: a scripted copy of the
+    # module (torch below 2.16) freezes buffer dtypes at script time.
     if not torch.cuda.is_available() and getattr(torch.backends, 'mps', None) is not None \
             and torch.backends.mps.is_available():
         return torch.float32
@@ -77,8 +77,8 @@ class RunningMeanStd(nn.Module):
             if mask is not None:
                 mean, var = torch_ext.get_mean_var_with_masks(input, mask)
             else:
-                mean = input.mean(self.axis) # along channel axis
-                var = input.var(self.axis, unbiased=False)
+                # one pass over the batch for both moments, along the channel axis
+                var, mean = torch.var_mean(input, dim=self.axis, correction=0)
 
             self.running_mean, self.running_var, self.count = self._update_mean_var_count_from_moments(
                 self.running_mean,
@@ -107,16 +107,17 @@ class RunningMeanStd(nn.Module):
             current_mean = self.running_mean
             current_var = self.running_var
 
-        # get output
+        # get output. The first operation of each branch makes a new tensor; the ones after it work
+        # in place on that tensor, never on `input`. Same numbers and gradients as the out-of-place
+        # expression, with one allocation of the batch's size where there were three.
+        std = torch.sqrt(current_var.float() + self.epsilon)
         if denorm:
-            y = torch.clamp(input, min=-5.0, max=5.0)
-            y = torch.sqrt(current_var.float() + self.epsilon)*y + current_mean.float()
+            y = torch.clamp(input, min=-5.0, max=5.0).mul_(std).add_(current_mean.float())
         else:
             if self.norm_only:
-                y = input / torch.sqrt(current_var.float() + self.epsilon)
+                y = input / std
             else:
-                y = (input - current_mean.float()) / torch.sqrt(current_var.float() + self.epsilon)
-                y = torch.clamp(y, min=-5.0, max=5.0)
+                y = torch.sub(input, current_mean.float()).div_(std).clamp_(min=-5.0, max=5.0)
         return y
 
 
