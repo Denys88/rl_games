@@ -72,8 +72,9 @@ class RunningMeanStd(nn.Module):
         new_count = count + batch_count
         return new_mean, new_var, new_count
 
-    def forward(self, input, denorm:bool=False, mask:Optional[torch.Tensor]=None):
-        if self.training and input.size(0) > 0:
+    def update_stats(self, input: torch.Tensor, mask: Optional[torch.Tensor] = None):
+        """Update the running moments without producing a normalized batch."""
+        if input.size(0) > 0:
             if mask is not None:
                 mean, var = torch_ext.get_mean_var_with_masks(input, mask)
             else:
@@ -89,17 +90,22 @@ class RunningMeanStd(nn.Module):
                 input.size(0)
             )
 
-        # change shape
+    def forward(self, input, denorm:bool=False, mask:Optional[torch.Tensor]=None):
+        if self.training:
+            self.update_stats(input, mask)
+
+        # Keep the stats small through the casts and sqrt. The output
+        # operations broadcast these views over the batch and spatial axes.
         if self.per_channel:
             if len(self.insize) == 3:
-                current_mean = self.running_mean.view([1, self.insize[0], 1, 1]).expand_as(input)
-                current_var = self.running_var.view([1, self.insize[0], 1, 1]).expand_as(input)
+                current_mean = self.running_mean.view([1, self.insize[0], 1, 1])
+                current_var = self.running_var.view([1, self.insize[0], 1, 1])
             elif len(self.insize) == 2:
-                current_mean = self.running_mean.view([1, self.insize[0], 1]).expand_as(input)
-                current_var = self.running_var.view([1, self.insize[0], 1]).expand_as(input)
+                current_mean = self.running_mean.view([1, self.insize[0], 1])
+                current_var = self.running_var.view([1, self.insize[0], 1])
             elif len(self.insize) == 1:
-                current_mean = self.running_mean.view([1, self.insize[0]]).expand_as(input)
-                current_var = self.running_var.view([1, self.insize[0]]).expand_as(input)
+                current_mean = self.running_mean.view([1, self.insize[0]])
+                current_var = self.running_var.view([1, self.insize[0]])
             else:
                 current_mean = self.running_mean
                 current_var = self.running_var

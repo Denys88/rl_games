@@ -681,8 +681,7 @@ class SACAgent(BaseAlgorithm):
             return
         with torch.no_grad():
             rms = self.model.running_mean_std
-            rms.train()
-            rms(obs['obs'] if isinstance(obs, dict) else obs)
+            rms.update_stats(obs['obs'] if isinstance(obs, dict) else obs)
             rms.eval()
 
     def rescale_actions(self, actions):
