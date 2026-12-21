@@ -158,3 +158,45 @@ def test_an_empty_batch_in_training_mode_changes_nothing():
     assert out.shape == (0, 6)
     for key, value in before.items():
         assert torch.equal(rms.state_dict()[key], value)
+
+
+@pytest.mark.parametrize('insize, per_channel, shape', LAYOUTS)
+def test_a_training_update_writes_into_the_same_buffers(insize, per_channel, shape):
+    """A compiled model keeps the addresses of its buffers. A buffer replaced by a graph's output
+    is overwritten by the next run of that graph (see the CUDA test below)."""
+    rms = RunningMeanStd(insize, per_channel=per_channel).train()
+    before = {name: (buffer, buffer.data_ptr(), buffer.clone()) for name, buffer in rms.named_buffers()}
+
+    rms(torch.randn(shape) * 4 + 2)
+
+    for name, buffer in rms.named_buffers():
+        same, address, value = before[name]
+        assert buffer is same and buffer.data_ptr() == address, f'{name} was replaced'
+        assert not torch.equal(buffer, value), f'{name} was not updated'
+
+
+def test_a_training_update_does_not_attach_the_statistics_to_the_inputs_graph():
+    rms = RunningMeanStd((6,)).train()
+
+    rms(torch.randn(64, 6, requires_grad=True))
+
+    assert not any(buffer.requires_grad for buffer in rms.buffers())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graphs need a GPU')
+def test_training_updates_under_cuda_graphs_equal_the_eager_ones():
+    """torch_compile: 'reduce-overhead' puts the normalizer into a CUDA graph with the model."""
+    torch.manual_seed(3)
+    eager = RunningMeanStd((6,)).cuda().train()
+    module = RunningMeanStd((6,)).cuda().train()
+    compiled = torch.compile(module, mode='reduce-overhead')
+
+    with torch.no_grad():
+        for _ in range(8):  # eager warm-up, recording, replays
+            batch = torch.randn(64, 6, device='cuda') * 4 + 2
+            torch.compiler.cudagraph_mark_step_begin()
+            torch.testing.assert_close(compiled(batch), eager(batch), rtol=1e-5, atol=1e-5)
+
+    assert int(module.count) == int(eager.count) == 1 + 8 * 64
+    torch.testing.assert_close(module.running_mean, eager.running_mean)
+    torch.testing.assert_close(module.running_var, eager.running_var)
