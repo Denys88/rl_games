@@ -125,7 +125,7 @@ def start(command, log_path, mode="w"):
 
 def descendants(pid):
     """The processes under `pid` that run the member (its script or torch.distributed.run): worker
-    pools a member starts (torch inductor's compile workers on torch 2.7) don't count."""
+    pools a member starts don't count."""
     try:
         children = psutil.Process(pid).children(recursive=True)
     except psutil.NoSuchProcess:
