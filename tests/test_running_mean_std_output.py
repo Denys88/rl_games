@@ -62,6 +62,23 @@ def test_output_equals_the_defining_expression_bit_for_bit(insize, per_channel, 
         assert float(got.max()) == 5.0 or float(got.min()) == -5.0, 'no value reached the clamp: the test is too weak'
 
 
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_denorm_preserves_type_promotion_and_range(dtype):
+    rms = RunningMeanStd((2,)).eval()
+    rms.running_mean.copy_(torch.tensor([2048., 0.]))
+    rms.running_var.copy_(torch.tensor([1., 20000. ** 2]))
+    x = torch.tensor([[1., 4.], [-6., 6.]], dtype=dtype)
+    before = x.clone()
+    expected = reference(rms, x, denorm=True)
+
+    actual = rms(x, denorm=True)
+
+    assert torch.equal(x, before)
+    assert actual.dtype == expected.dtype
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual, expected)
+
+
 def test_norm_only_divides_without_centering_or_clamping():
     rms, x = _trained((6,), False, (64, 6), norm_only=True)
 
@@ -110,6 +127,7 @@ def test_training_updates_follow_the_batch_mean_and_variance(insize, per_channel
     """The statistics of three batches equal those of the batches put together (count 1 is the prior)."""
     torch.manual_seed(2)
     rms = RunningMeanStd(insize, per_channel=per_channel)
+    stats_dtype = rms.running_mean.dtype
     batches = [torch.randn(shape) * 3 + 1 for _ in range(3)]
     axis = [0] + list(range(2, len(shape))) if per_channel else [0]
     # the reference is the update rule applied to the mean and variance taken separately, in float64
@@ -125,9 +143,9 @@ def test_training_updates_follow_the_batch_mean_and_variance(insize, per_channel
         mean, count = mean + delta * n / total, total
 
     assert int(rms.count) == count
-    assert rms.running_mean.dtype == rms.running_var.dtype == torch.float64
-    torch.testing.assert_close(rms.running_mean, mean, rtol=1e-6, atol=1e-6)
-    torch.testing.assert_close(rms.running_var, var, rtol=1e-6, atol=1e-6)
+    assert rms.running_mean.dtype == rms.running_var.dtype == stats_dtype
+    torch.testing.assert_close(rms.running_mean.double(), mean, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(rms.running_var.double(), var, rtol=1e-6, atol=1e-6)
 
 
 def test_an_empty_batch_in_training_mode_changes_nothing():

@@ -112,7 +112,13 @@ class RunningMeanStd(nn.Module):
         # expression, with one allocation of the batch's size where there were three.
         std = torch.sqrt(current_var.float() + self.epsilon)
         if denorm:
-            y = torch.clamp(input, min=-5.0, max=5.0).mul_(std).add_(current_mean.float())
+            # Under autocast the value head can return half precision. Match
+            # the original fp32 promotion before scaling, using a fresh tensor.
+            if input.dtype == torch.float16 or input.dtype == torch.bfloat16:
+                y = input.float().clamp_(min=-5.0, max=5.0)
+            else:
+                y = torch.clamp(input, min=-5.0, max=5.0)
+            y.mul_(std).add_(current_mean.float())
         else:
             if self.norm_only:
                 y = input / std
