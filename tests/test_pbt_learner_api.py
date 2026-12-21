@@ -1,7 +1,6 @@
 """The learner API PBT's in-process paths build on: the observer hooks before_steps and
 after_train, set_param and the central value net's counters and schedule. CPU only."""
 
-import datetime
 import os
 import types
 
@@ -12,7 +11,7 @@ from rl_games.common import schedulers
 from rl_games.common.algo_observer import AlgoObserver
 from rl_games.common.pbt import MultiObserver, pbt_utils
 from tests.test_critical_fixes import make_cartpole_runner
-from tests.test_pbt import free_port, leave_rank
+from tests.test_pbt import enter_cpu_rank, free_port, leave_rank
 
 SCHEDULES = {
     "identity": {"lr_schedule": None},
@@ -307,12 +306,8 @@ DDP_SCENARIOS["rank0_only"] = ("identity", {"learning_rate": 6e-4}, (0,))   # co
 def _ddp_rank(rank, world_size, port, workdir):
     """One rank of a 2-rank CartPole member per scenario (gloo, DDP on CPU, a different env seed per
     rank); rank 0's stop_fn ends each run at epoch 3. Results: <workdir>/<scenario>_rank<r>.pt."""
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
+    enter_cpu_rank(rank, world_size, port)
     import torch.distributed as dist
-    dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
-                            timeout=datetime.timedelta(seconds=60))
-    dist.init_process_group = lambda *args, **kwargs: None   # the learner asks for NCCL: the group is up
-    torch.cuda.set_device = lambda *args: None                # setup_multi_gpu pins the rank's GPU
     for name, (schedule, values, ranks) in DDP_SCENARIOS.items():
         observer = SetParams(2, values, ranks)
         runner = make_cartpole_runner(multi_gpu=True, train_dir=workdir, full_experiment_name=f"{name}_{rank}",

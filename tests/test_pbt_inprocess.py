@@ -14,7 +14,7 @@ import yaml
 from rl_games.common.a2c_common import A2CBase
 from rl_games.common.pbt import PbtAlgoObserver, PbtCfg, pbt_utils
 from tests.test_critical_fixes import make_cartpole_runner
-from tests.test_pbt import free_port, leave_rank
+from tests.test_pbt import enter_cpu_rank, free_port, leave_rank
 from tests.test_pbt_decisions import decisions
 from tests.test_pbt_learner_api import SetParams, _CpuConfig, lrs
 from tests.test_pbt_records import (ENT, LR, PARAMS, Algo, ExecCalled, decide, execs, member_dir,  # noqa: F401
@@ -239,12 +239,7 @@ def _ddp_member(rank, world_size, port, workdir):
     frames per epoch): a self-mutation of grad_norm, mini_epochs and learning_rate (adaptive) at
     epoch 5 applied in process; two at epochs 3 and 5, the first from the member's own yaml
     (`twice`); then one that restarts. Results: <workdir>/<scenario>_rank<r>.pt."""
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
-    import torch.distributed as dist
-    dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
-                            timeout=datetime.timedelta(seconds=60))
-    dist.init_process_group = lambda *args, **kwargs: None   # the learner asks for NCCL: the group is up
-    torch.cuda.set_device = lambda *args: None                # setup_multi_gpu pins the rank's GPU
+    enter_cpu_rank(rank, world_size, port)
     exit_process = os._exit
     for scenario, pbt in (("in_process", {"start_after": 96}),
                           ("twice", {"start_after": 0, "leader_params_prob": 1.0}),

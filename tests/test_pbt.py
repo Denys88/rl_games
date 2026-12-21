@@ -804,6 +804,23 @@ class TestReviewRound2:
         assert (state["frame"], state["epoch"]) == (7000, 55)
 
 
+def enter_cpu_rank(rank, world_size, port):
+    """Make this spawned process rank `rank` of a gloo group, for a learner with multi_gpu: True
+    that trains on the CPU. The GPUs are hidden from the process first: with CUDA available the
+    learner checks NCCL on GPU `rank` and the PBT observer puts its all-reduce on `cuda:<rank>`,
+    which fails for rank 1 when exactly one GPU is visible. So the rank runs the same on a machine
+    with no GPU, one or several. The learner still pins the rank's GPU and opens an NCCL group;
+    both calls are replaced."""
+    import datetime
+    import torch.distributed as dist
+    os.environ.update(CUDA_VISIBLE_DEVICES="", RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
+    assert not torch.cuda.is_available(), "CUDA was initialized in this process before its GPUs could be hidden"
+    dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
+                            timeout=datetime.timedelta(seconds=60))
+    dist.init_process_group = lambda *args, **kwargs: None  # the learner asks for NCCL: the group is up
+    torch.cuda.set_device = lambda *args: None               # the learner pins the rank's GPU
+
+
 def leave_rank():
     """End a spawned rank whose results are saved, without the interpreter's teardown: the teardown
     of gloo, and of a learner's summary-writer thread, sometimes aborts the process ("terminate
