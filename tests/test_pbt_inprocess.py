@@ -14,7 +14,7 @@ import yaml
 from rl_games.common.a2c_common import A2CBase
 from rl_games.common.pbt import PbtAlgoObserver, PbtCfg, pbt_utils
 from tests.test_critical_fixes import make_cartpole_runner
-from tests.test_pbt import enter_cpu_rank, free_port, leave_rank
+from tests.test_pbt import enter_cpu_rank, leave_rank, spawn_cpu_ranks
 from tests.test_pbt_decisions import decisions
 from tests.test_pbt_learner_api import SetParams, _CpuConfig, lrs
 from tests.test_pbt_records import (ENT, LR, PARAMS, Algo, ExecCalled, decide, execs, member_dir,  # noqa: F401
@@ -266,8 +266,7 @@ def _ddp_member(rank, world_size, port, workdir):
 
 
 def test_two_ranks_apply_an_in_process_self_mutation_alike_and_restart_together(tmp_path):
-    import torch.multiprocessing as mp
-    mp.spawn(_ddp_member, args=(2, free_port(), str(tmp_path)), nprocs=2, join=True)
+    spawn_cpu_ranks(_ddp_member, str(tmp_path))
     r0, r1 = (torch.load(tmp_path / f"in_process_rank{rank}.pt", weights_only=False) for rank in (0, 1))
     assert all(torch.equal(r0["model"][key], r1["model"][key]) for key in r0["model"])
     assert r0["lrs"] == r1["lrs"] and r0["values"] == r1["values"]
@@ -314,7 +313,7 @@ class OwnBroadcast(PbtAlgoObserver):
 def _own_broadcast_rank(rank, world_size, port, workdir, results):
     """One rank of a 2-rank member on a stand-in learner (4 envs per rank, interval 100, 60 frames
     per step), self-mutating at every iteration; dist.broadcast is counted per step."""
-    os.environ.update(CUDA_VISIBLE_DEVICES="", RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank))
+    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank))
     import torch.distributed as dist
     dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
                             timeout=datetime.timedelta(seconds=60))
@@ -342,7 +341,7 @@ def test_a_subclass_that_applies_its_self_mutations_gets_no_values_from_the_base
     import torch.multiprocessing as mp
     with mp.Manager() as manager:
         results = manager.dict()
-        mp.spawn(_own_broadcast_rank, args=(2, free_port(), str(tmp_path), results), nprocs=2, join=True)
+        spawn_cpu_ranks(_own_broadcast_rank, str(tmp_path), results)
         (trace0, broadcasts0, set0, applied0, lr0), (trace1, broadcasts1, set1, applied1, lr1) = results[0], results[1]
     # boundaries at frames 120, 240, 300, 420, 540, 600: rank 0 self-mutated at each, the subclass alone
     # applied the values (the base set none on either rank) and its broadcast stayed aligned with the base's

@@ -11,7 +11,7 @@ from rl_games.common import schedulers
 from rl_games.common.algo_observer import AlgoObserver
 from rl_games.common.pbt import MultiObserver, pbt_utils
 from tests.test_critical_fixes import make_cartpole_runner
-from tests.test_pbt import enter_cpu_rank, free_port, leave_rank
+from tests.test_pbt import enter_cpu_rank, leave_rank, spawn_cpu_ranks
 
 SCHEDULES = {
     "identity": {"lr_schedule": None},
@@ -324,8 +324,7 @@ def _ddp_rank(rank, world_size, port, workdir):
 
 
 def test_two_process_gloo_set_param_on_every_rank_keeps_the_replicas_identical(tmp_path):
-    import torch.multiprocessing as mp
-    mp.spawn(_ddp_rank, args=(2, free_port(), str(tmp_path)), nprocs=2, join=True)
+    spawn_cpu_ranks(_ddp_rank, str(tmp_path))
     for name in DDP_SCENARIOS:
         r0, r1 = (torch.load(tmp_path / f"{name}_rank{rank}.pt", weights_only=False) for rank in (0, 1))
         same = all(torch.equal(r0["model"][key], r1["model"][key]) for key in r0["model"])

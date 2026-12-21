@@ -13,7 +13,7 @@ import yaml
 
 from rl_games.common.algo_observer import AlgoObserver
 from rl_games.common.pbt import MultiObserver, PbtAlgoObserver, pbt_utils
-from tests.test_pbt import BandWriter, FakeAlgo, free_port, leave_rank, make_observer, synthetic_ckpt
+from tests.test_pbt import BandWriter, FakeAlgo, leave_rank, make_observer, spawn_cpu_ranks, synthetic_ckpt
 
 NAN, INF = float("nan"), float("inf")
 DONE4 = torch.arange(4).reshape(-1, 1)          # every env of a 4-env rank finished
@@ -497,7 +497,6 @@ def _gloo_member(rank, world_size, port, workdir, scenario):
     objective is NaN from epoch 3 on: for epochs 3-6, two boundaries ("recover", the member stops
     after 3), or for good ("diverge", the member stops after 2). Results: <workdir>/rank<r>.json."""
     import datetime
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank))
     import torch.distributed as dist
     dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
@@ -548,8 +547,7 @@ def _gloo_member(rank, world_size, port, workdir, scenario):
 
 
 def run_gloo_member(tmp_path, scenario):
-    import torch.multiprocessing as mp
-    mp.spawn(_gloo_member, args=(2, free_port(), str(tmp_path), scenario), nprocs=2, join=True)
+    spawn_cpu_ranks(_gloo_member, str(tmp_path), scenario)
     return [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in (0, 1)]
 
 

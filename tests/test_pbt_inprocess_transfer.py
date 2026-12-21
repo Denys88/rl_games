@@ -15,7 +15,7 @@ from rl_games.common.pbt import PbtAlgoObserver, PbtCfg, pbt_utils, restart_info
 from tests.test_critical_fixes import make_cartpole_runner
 from tests.test_pbt_decisions import decisions
 from tests.test_pbt_inprocess import SCHEDULES, Learner, Member
-from tests.test_pbt import enter_cpu_rank, free_port, leave_rank
+from tests.test_pbt import enter_cpu_rank, leave_rank, spawn_cpu_ranks
 from tests.test_pbt_learner_api import CRITIC, StatesEnv, _CpuConfig
 from tests.test_pbt_records import (ENT, INTERVAL, LR, PARAMS, Algo, decide, execs, load_record,  # noqa: F401
                                     member_dir, restore_environ)
@@ -405,9 +405,8 @@ def _ddp_rank(rank, world_size, port, workdir):
 
 
 def test_two_ranks_load_the_donor_alike(tmp_path):
-    import torch.multiprocessing as mp
     donor = save_donor(tmp_path, **SCHEDULES["adaptive"])
-    mp.spawn(_ddp_rank, args=(2, free_port(), str(tmp_path)), nprocs=2, join=True)
+    spawn_cpu_ranks(_ddp_rank, str(tmp_path))
     r0, r1 = (torch.load(tmp_path / f"rank{rank}.pt", weights_only=False) for rank in (0, 1))
     # every rank loaded the donor's weights, optimizer and scaler at the start of epoch 6
     for result in (r0, r1):
