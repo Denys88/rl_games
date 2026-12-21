@@ -1028,14 +1028,16 @@ class SACAgent(BaseAlgorithm):
         return obs
 
     def cast_obs(self, obs):
+        # Tensors and arrays are copied: the env may write its next step into them before the replay stores this one.
         if isinstance(obs, torch.Tensor):
             self.is_tensor_obses = True
+            obs = obs.clone()
         elif isinstance(obs, np.ndarray):
             assert(self.observation_space.dtype != np.int8)
             if self.observation_space.dtype == np.uint8:
-                obs = torch.ByteTensor(obs).to(self._device)
+                obs = torch.ByteTensor(obs).to(self._device, copy=True)
             else:
-                obs = torch.FloatTensor(obs).to(self._device)
+                obs = torch.FloatTensor(obs).to(self._device, copy=True)
 
         return obs
 
@@ -1076,7 +1078,7 @@ class SACAgent(BaseAlgorithm):
         if self.is_tensor_obses:
             return self.obs_to_tensors(obs), rewards.to(self._device), dones.to(self._device), infos
         else:
-            return torch.from_numpy(obs).to(self._device), torch.from_numpy(rewards).to(self._device, dtype=torch.float32), torch.from_numpy(dones).to(self._device), infos
+            return torch.from_numpy(obs).to(self._device, copy=True), torch.from_numpy(rewards).to(self._device, dtype=torch.float32), torch.from_numpy(dones).to(self._device), infos
 
     def env_reset(self):
         with torch.no_grad():
@@ -1191,7 +1193,7 @@ class SACAgent(BaseAlgorithm):
                 if isinstance(final_obs, dict):
                     final_obs = final_obs['obs']
                 if final_obs is not None:
-                    final_obs = self.cast_obs(final_obs).to(replay_next_obs.dtype)
+                    final_obs = torch.as_tensor(final_obs, device=self._device, dtype=replay_next_obs.dtype)
                     replay_next_obs[truncated_mask] = final_obs[truncated_mask]
                 else:
                     replay_next_obs[truncated_mask] = obs[truncated_mask]
@@ -1253,7 +1255,8 @@ class SACAgent(BaseAlgorithm):
 
             step_start = time.perf_counter()
             with torch.no_grad():
-                next_obs, rewards, dones, infos = self.env_step(action)
+                # a copy: the replay stores the action after the step, and an env may change it in place
+                next_obs, rewards, dones, infos = self.env_step(action.clone())
 
             step_end = time.perf_counter()
             total_time += (step_end - step_start)
@@ -1267,9 +1270,7 @@ class SACAgent(BaseAlgorithm):
             # truncations train as hard terminations (legacy behavior).
             truncated_mask = torch.zeros(dones.shape[0], dtype=torch.bool, device=self._device)
             if self.value_bootstrap and 'time_outs' in infos:
-                truncated_mask = self.cast_obs(infos['time_outs'])
-                if truncated_mask.dtype != torch.bool:
-                    truncated_mask = truncated_mask.bool()
+                truncated_mask = torch.as_tensor(infos['time_outs'], device=self._device).bool()
             terminated = dones.bool() & ~truncated_mask
 
             if isinstance(next_obs, dict):
