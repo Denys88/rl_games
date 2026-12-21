@@ -292,12 +292,14 @@ def test_an_agent_behind_a_view_trains_exactly_as_one_that_steps_the_env_itself(
     assert not torch.equal(start.model.state_dict()['a2c_network.mu.weight'], agent.model.state_dict()['a2c_network.mu.weight'])
 
 
-@needs_warp
 def test_a_population_of_one_trains_as_rl_games_does_on_the_same_env():
-    """On the real env two runs of the same thing differ a little (the physics on the card is not exactly
-    repeatable), so the loop is held to that difference: measured here with two runs of rl_games alone."""
-    params = small(max_epochs=3, minibatch_size=1024)
-    population = Population(params, fresh('one'), learners=1, cross=0, own=64, seed=5, device=DEVICE, out=lambda line: None)
+    """On the CPU, where the physics repeats exactly: the loop must give rl_games' own weights to the last bit. (On a
+    card two runs of rl_games alone already differ, by up to a third of what three epochs of training change.)"""
+    pytest.importorskip('mujoco_warp')
+    from rl_games.envs.dmc_soccer_wp import SoccerWp
+    params = small(max_epochs=3, minibatch_size=1024, device='cpu', device_name='cpu')
+    params['params']['config']['env_config']['device'] = 'cpu'
+    population = Population(params, fresh('one'), learners=1, cross=0, own=64, seed=5, device='cpu', out=lambda line: None)
     population.train()
     mine = population.agents[0]
 
@@ -311,13 +313,10 @@ def test_a_population_of_one_trains_as_rl_games_does_on_the_same_env():
     def gap(x, y):
         return max(float((a.float() - b.float()).abs().max()) for (key, a), b in
                    zip(x.model.state_dict().items(), y.model.state_dict().values()) if key.startswith('a2c_network'))
-    first, second, start = alone('alone1'), alone('alone2'), alone('start', train=False)
-    assert mine.frame == first.frame == 3 * 8 * 256 and mine.epoch_num == first.epoch_num == 3, (mine.frame, first.frame)
-    loop, floor, moved = gap(mine, first), gap(first, second), gap(first, start)
-    print(f'    network weights after 3 epochs: the loop against rl_games alone {loop:.3g}, rl_games alone twice {floor:.3g}, '
-          f'moved by training {moved:.3g}')
-    assert loop <= 3 * floor + 1e-6, 'the loop differs from rl_games alone by more than rl_games alone differs from itself'
-    assert moved > 3 * loop, 'training moved the weights too little for the comparison to show anything'
+    direct, start = alone('alone'), alone('start', train=False)
+    assert mine.frame == direct.frame == 3 * 8 * 256 and mine.epoch_num == direct.epoch_num == 3, (mine.frame, direct.frame)
+    assert gap(direct, start) > 1e-3, 'training moved the weights too little for the comparison to show anything'
+    assert gap(mine, direct) == 0, 'the loop does not train as rl_games does on the same env'
 
 
 @needs_warp
