@@ -45,6 +45,12 @@ def project_weights(module):
 class UnitLinear(nn.Module):
     """Bias-free linear map with unit-norm rows, (members, B, in) -> (members, B, out) when members > 0."""
 
+    # for optimizers.build_optimizer: no weight decay. The projection after every step undoes a decoupled decay,
+    # and an L2 term in the gradient (adam, nadam, radam) turns the rows instead of shrinking them: on the
+    # point_mass_tracking test task, 4,720 updates at 0.01 left 50 to 75 % of the entries below 1 % of the
+    # root mean square of their row, at 1e-4 1 to 4 %, against 1 % without decay.
+    fixed_norm = ('weight',)
+
     def __init__(self, in_dim, out_dim, members=0):
         super().__init__()
         shape = (members, out_dim, in_dim) if members else (out_dim, in_dim)
@@ -64,6 +70,8 @@ class UnitLinear(nn.Module):
 
 class UnitBatchNorm(nn.Module):
     """Batch norm over the batch dim with (weight, bias) kept at joint norm sqrt(d); per member when members > 0."""
+
+    no_weight_decay = ('weight', 'bias')  # for optimizers.split_decay: 2-D per member, and not weights
 
     def __init__(self, dim, members=0, momentum=0.01, eps=1e-5):
         super().__init__()
@@ -96,6 +104,8 @@ class UnitBatchNorm(nn.Module):
 
 
 class UnitRMSNorm(nn.Module):
+    no_weight_decay = ('weight',)
+
     def __init__(self, dim, members=0, eps=1e-6):
         super().__init__()
         self.weight = nn.Parameter(torch.ones((members, dim) if members else (dim,)))
@@ -228,6 +238,8 @@ class EnsembleCritic(nn.Module):
     forward(obs (B, O), actions (B, A) or one view per member (M, B, A)) -> Q (M, B) and, for a
     categorical head, log-probs (M, B, num_bins) on bins evenly spaced over [v_min, v_max] (else None).
     """
+
+    no_weight_decay = ('out_bias',)
 
     def __init__(self, obs_dim, action_dim, num_heads, units, blocks, expansion, num_bins=0, v_min=-5.0,
                  v_max=5.0, window=None, momentum=0.01):

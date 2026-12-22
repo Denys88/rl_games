@@ -170,7 +170,8 @@ def _nccl_worker(rank, world_size, port, results, config):
     {'mixed_precision': 'fp16', 'update_cuda_graph': True},
     {'mixed_precision': False, 'multi_gpu_overlap': False},
     {'mixed_precision': 'fp16', 'multi_gpu_grad_dtype': 'bfloat16'},
-], ids=['fp16_graph_overlap', 'fp32_flat', 'fp16_bf16_traffic'])
+    {'mixed_precision': 'fp16', 'update_cuda_graph': True, 'optimizer': 'adamw', 'actor_weight_decay': 0.01},
+], ids=['fp16_graph_overlap', 'fp32_flat', 'fp16_bf16_traffic', 'fp16_graph_adamw'])
 def test_nccl_two_gpus_stay_identical(config):
     """Real NCCL on two GPUs (overlapped all-reduce, CUDA graph capture): each rank on its own GPU, same networks."""
     import torch.multiprocessing as mp

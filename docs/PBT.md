@@ -582,8 +582,10 @@ config value):
 - Under `adaptive`, `max_lr` caps `learning_rate` mutations. The clamp applies only when
   `learning_rate` changed, so an unchanged resume continues exactly.
 - `weight_decay` always comes from the config, in the actor's and the central value net's
-  optimizers, and is written to every param group: an optimizer with a weight decay of its own in
-  some groups loses it on a restore.
+  optimizers, and is written to every param group not marked `no_decay` (the group of biases and
+  gains of an `optimizer` other than the default stays at 0, see [OPTIMIZERS.md](OPTIMIZERS.md)):
+  an optimizer of your own with a weight decay of its own in some groups loses it on a restore
+  unless it marks them.
 - When a restore leaves a `learning_rate`, `entropy_coef` or `weight_decay` other than the
   checkpoint's, rank 0 prints one line with each such value, from the checkpoint's to the new one:
   `restore: the config changes the checkpoint's learning_rate 0.0002 -> 0.0003, entropy_coef 0.004
@@ -1157,7 +1159,7 @@ the new `learning_rate` and `entropy_coef`. The in-process modes build on it.
   LR times new/old until rank 0's next scheduler step; under adaptive the adapted LR times new/old
   within `[min_lr, max_lr]`, the restore's rule. `entropy_coef` under a linear entropy schedule
   moves the schedule's start and scales the current value by new/old. An old value of 0 takes the
-  new one. `weight_decay` applies to every param group. `kl_threshold` is
+  new one. `weight_decay` applies to every param group not marked `no_decay`. `kl_threshold` is
   kept on every rank, and rank 0's adaptive scheduler uses it.
 - `mini_epochs` is an int, every other value a float, so YAML integers such as `critic_coef: 2`
   can be set to fractions.

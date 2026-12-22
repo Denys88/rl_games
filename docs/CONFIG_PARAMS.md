@@ -72,6 +72,24 @@ On default-size policy networks compile is a net loss of about 1 % of total thro
 torch 2.13), and it adds startup time. It pays on large networks, about +2–3 % at
 `[4096, 2048, 1024]`. `docs/TORCH_COMPILE.md` covers the modes.
 
+## Optimizer (under `config:`)
+
+### `optimizer`
+
+**Type:** string or mapping | **Default:** `adam` | **Applies:** PPO, the central value network (its own key in `central_value_config`), SAC
+
+A registered optimizer name (`adam`, `adamw`, `nadam`, `radam`, `sgd`), the import path of any other
+optimizer class (`torch.optim.RMSprop`), or a mapping `{name: ..., <settings>}` with either. The default builds the
+Adam each algorithm built before. With any other optimizer `weight_decay` acts on weight tensors only; PPO's default
+`adam` keeps its L2 term on every parameter. The settings, the param groups and what is refused are in
+[OPTIMIZERS.md](OPTIMIZERS.md).
+
+```yaml
+config:
+  optimizer: adamw
+  weight_decay: 0.01
+```
+
 ## Adaptive LR (under `config:`)
 
 ### `schedule_type`
@@ -196,7 +214,8 @@ On a PPO restore (`--checkpoint`, a PBT restart) the config's
 schedule has moved (`lr_schedule: adaptive` or `linear`, `schedule_entropy`)
 continues from the checkpoint, and is scaled by config/stored when the
 config value differs from the one the checkpoint was trained with.
-`weight_decay` is written to every param group of the optimizer.
+`weight_decay` is written to every param group of the optimizer that decays: with
+an `optimizer` other than the default, the group of biases and gains stays at 0.
 
 Changed in 2.0.0: in 1.6.5 a resume started the adaptive learning rate over
 from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
@@ -507,6 +526,8 @@ combines them (FlashSAC recipe) on a GPU-vectorized test task with two action gr
 | `held_noise` | `False` | Exploration `tanh(mu + sigma * eps)` with `eps` reused for `n ~ zeta(held_noise_zeta_mu)` on `1..held_noise_max_steps` steps (defaults 2.0, 16), drawn per env; an env starting an episode draws fresh noise. |
 | `lr_schedule` | constant | `cosine`: linear warm-up over `lr_warmup_steps` updates, cosine to `lr_end_factor` (0.5) x LR at `lr_decay_steps` (default: the run's update count from `max_frames` or `max_epochs`). |
 | `lr_per_optimizer_step` | `False` | Index each schedule by its own optimizer's steps: the actor and temperature, stepped every `policy_frequency` updates, then end mid-cosine. |
+| `optimizer` | `adam` | Optimizer of the actor and the critic: a name or a mapping with its settings, see [OPTIMIZERS.md](OPTIMIZERS.md). `actor_optimizer` and `critic_optimizer` override it for one network. |
+| `actor_weight_decay`, `critic_weight_decay` | `0.0` | Weight decay of the weight tensors: an L2 term under `adam`, decoupled under `adamw`. On `flash_sac` it acts on the policy head and the window encoder only ([OPTIMIZERS.md](OPTIMIZERS.md#param-groups-and-weight-decay)). SAC does not read PPO's `weight_decay`. |
 | `replay_memory_efficient` | `False` | Store every obs once and read the next obs `n_step` env steps later in the ring; true final obs of time-outs go to a side pool. Same-step autoreset only. |
 | `replay_obs_dtype` | `float32` | Obs storage dtype (`float16`, `bfloat16`); sampled back as float32. The first stored batch prints its round-trip error, with the columns that lose more than 1e-3. |
 | `replay_storage` | `device` | `host`: page-locked host memory read and written by the GPU through a mapped view. |
@@ -516,6 +537,9 @@ combines them (FlashSAC recipe) on a GPU-vectorized test task with two action gr
 | `multi_gpu` | `False` | Data-parallel SAC under torchrun: each rank steps its own envs into its own replay and samples its own batch; gradients, batch-norm statistics and reward-scale moments are averaged over the ranks every update, so all ranks hold the same networks. `batch_size`, the UTD ratio, `replay_buffer_size` and `num_warmup_frames` are per rank; frames and `max_frames` count all ranks. To keep a one-GPU recipe's batch and updates per frame on N GPUs, divide `batch_size` and multiply `num_updates_per_step` by N; batch norm then normalizes over each rank's `2 * batch_size / N` rows, not the whole batch. What it buys, measured at tracking size (77.8M-parameter critic, batch 4096): splitting the batch this way gives 1.34x updates/s on 2 GPUs and 1.63x on 4 with `bfloat16` gradient traffic (1.14x / 1.27x with float32); the full one-GPU batch on every rank of 4 GPUs gave no wall-clock gain (6.0 vs 9.0 updates/s, and a 4x batch was worth about 1.5 one-GPU updates at the same learning rate). |
 | `multi_gpu_overlap` | `True`, `False` with `torch_compile` | All-reduce each gradient from a backward hook, overlapping the traffic with the rest of backward; `False`: one flat all-reduce after backward. Under `torch_compile` all gradients arrive at once and the hooks hide nothing. |
 | `multi_gpu_grad_dtype` | `float32` | Precision of the gradient traffic; `bfloat16` halves it. |
+
+On a restore the settings and the weight decay of the actor's and the critic's optimizer are the config's
+([OPTIMIZERS.md](OPTIMIZERS.md#restoring-a-checkpoint)). `update_cuda_graph` takes `adam` and `adamw` only.
 
 Network `flash_sac` (model `soft_actor_critic`): batch norm, unit-norm linear residual blocks and RMS
 norm, re-projected after every optimizer step; an ensemble critic with `2 x groups` members, a

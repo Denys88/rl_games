@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn.utils import clip_grad_norm_
 import torch.distributed as dist
-from rl_games.algos_torch import torch_ext
+from rl_games.algos_torch import optimizers, torch_ext
 from rl_games.algos_torch.running_mean_std import RunningMeanStd, RunningMeanStdObs
 from rl_games.common import common_losses
 from rl_games.common import datasets
@@ -103,15 +103,15 @@ class CentralValueTrain(nn.Module):
         self.clip_value = config['clip_value']
 
         self.writter = writter
-        self.weight_decay = config.get('weight_decay', 0.0)
+        self.weight_decay = optimizers.number(config.get('weight_decay', 0.0))  # PyYAML reads 1e-4 as a string
         self.model = self.model.to(self.ppo_device)  # Move explicitly to the device
-        self.optimizer = torch.optim.Adam(
-            self.model.parameters(),
-            float(self.lr),
-            eps=1e-08,
-            weight_decay=self.weight_decay,
-            fused=True
-        )
+        # optimizer: a registered name or {name: ..., settings} (optimizers.py), this network's own key. The
+        # default adam decays every parameter; the others decay weight tensors only
+        try:
+            self.optimizer = optimizers.build_optimizer(config.get('optimizer'), self.model, float(self.lr),
+                                                        self.weight_decay, decay_all=True, eps=1e-08, fused=True)
+        except ValueError as error:  # the learner has the same keys: say whose these are
+            raise ValueError(f'central_value_config: {error}') from None
         self.frame = 0
         self.epoch_num = 0
         self.running_mean_std = None
@@ -149,6 +149,9 @@ class CentralValueTrain(nn.Module):
             if self.global_rank != 0:
                 config['print_stats'] = False
                 config['lr_schedule'] = None
+
+        if self.global_rank == 0 and not optimizers.is_default(config.get('optimizer')):
+            print(f'central value optimizer: {optimizers.describe(self.optimizer, self.weight_decay)}')
 
         self.dataset = datasets.PPODataset(self.batch_size, self.minibatch_size, True, self.is_rnn, self.ppo_device, self.seq_length)
 

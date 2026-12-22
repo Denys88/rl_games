@@ -8,7 +8,7 @@ from rl_games.common import vecenv
 
 from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
-from rl_games.algos_torch import torch_ext
+from rl_games.algos_torch import optimizers, torch_ext
 from rl_games.common import schedulers
 from rl_games.common.experience import ExperienceBuffer
 from rl_games.common.interval_summary_writer import IntervalSummaryWriter
@@ -303,7 +303,7 @@ class A2CBase(BaseAlgorithm):
         self.ppo_device = config.get('device', 'cuda:0')
         self.value_size = self.env_info.get('value_size', 1)
         self.observation_space = self.env_info['observation_space']
-        self.weight_decay = config.get('weight_decay', 0.0)
+        self.weight_decay = optimizers.number(config.get('weight_decay', 0.0))  # PyYAML reads 1e-4 as a string
         self.use_action_masks = config.get('use_action_masks', False)
         self.is_train = config.get('is_train', True)
 
@@ -374,6 +374,11 @@ class A2CBase(BaseAlgorithm):
         if self.is_adaptive_lr and 'max_lr' not in config and self.global_rank == 0:
             warnings.warn("lr_schedule: adaptive without max_lr: the default ceiling changed from 1e-2 "
                           "to 1e-3 in rl_games 2.0. Set max_lr: 1.0e-2 for the old ceiling.", stacklevel=2)
+        if self.is_adaptive_lr and float(config['learning_rate']) > self.max_lr and self.global_rank == 0:
+            # an SGD rate under a ceiling made for Adam: where the schedule means to raise the rate, it cuts it
+            warnings.warn(f"learning_rate {float(config['learning_rate']):g} is above max_lr {self.max_lr:g}: the "
+                          f"adaptive schedule's first raise sets the rate to max_lr. Set max_lr above learning_rate.",
+                          stacklevel=2)
         if self.is_adaptive_lr:
             self.kl_threshold = float(config['kl_threshold'])
             self.scheduler = schedulers.AdaptiveScheduler(
@@ -583,6 +588,17 @@ class A2CBase(BaseAlgorithm):
 
         self.soft_aug = config['features'].get('soft_augmentation', None)
         self.aux_loss_dict = {}
+
+    def build_optimizer(self):
+        """The config's `optimizer` (a registered name or {name: ..., settings}, see optimizers.py) over the
+        model. The default adam is built as before: one param group, weight_decay on every parameter. The
+        others decay weight tensors only."""
+        spec = self.config.get('optimizer')
+        optimizer = optimizers.build_optimizer(spec, self.model, float(self.last_lr), self.weight_decay,
+                                               decay_all=True, eps=1e-08, fused=True)
+        if not optimizers.is_default(spec) and self.global_rank == 0:
+            print(f'PPO optimizer: {optimizers.describe(optimizer, self.weight_decay)}')
+        return optimizer
 
     def trancate_gradients_and_step(self):
         if self.multi_gpu:
@@ -1056,6 +1072,7 @@ class A2CBase(BaseAlgorithm):
             self.epoch_num = weights['epoch']
             self.frame = weights['frame']
 
+        restore_notes = []
         if self.has_central_value and 'assymetric_vf_nets' not in weights:
             # a checkpoint trained without central_value_config: the actor
             # resumes and the central value network starts untrained
@@ -1067,13 +1084,19 @@ class A2CBase(BaseAlgorithm):
         elif self.has_central_value:
             self.central_value_net.load_state_dict(weights['assymetric_vf_nets'])
             if 'assymetric_vf_optimizer' in weights:
-                self.central_value_net.optimizer.load_state_dict(weights['assymetric_vf_optimizer'])
+                notes = optimizers.load_state(self.central_value_net.optimizer, weights['assymetric_vf_optimizer'])
+                restore_notes += [f'central value: {note}' for note in notes]
             if 'assymetric_vf_scaler' in weights and self.central_value_net.scaler.is_enabled():
                 self.central_value_net.scaler.load_state_dict(weights['assymetric_vf_scaler'])
             if set_epoch:
                 self.central_value_net.restore_epoch(int(weights['epoch']))
 
-        self.optimizer.load_state_dict(weights['optimizer'])
+        # the optimizer's settings stay the config's; LR and weight decay are set in _restore_hyperparameters
+        notes = optimizers.load_state(self.optimizer, weights['optimizer'])
+        # with a central value network two optimizers report: say whose each note is
+        restore_notes += [f'learner: {note}' for note in notes] if self.has_central_value else notes
+        if restore_notes and self.global_rank == 0:
+            print('restore: ' + '; '.join(restore_notes))
         if 'scaler' in weights and self.scaler.is_enabled():
             self.scaler.load_state_dict(weights['scaler'])
             self._last_scale = self.scaler.get_scale()
@@ -1162,17 +1185,16 @@ class A2CBase(BaseAlgorithm):
         # no runtime state: the config wins over the values load_state_dict put back. The
         # critic's LR is its schedule's value at its epoch (set from the learner's on a restore
         # with set_epoch, see restore_epoch; else its own), from its configured LR
-        changes['weight_decay'] = replaced('weight_decay', float(self.weight_decay))
-        for param_group in self.optimizer.param_groups:
-            param_group['weight_decay'] = self.weight_decay
+        old_decay = optimizers.set_weight_decay(self.optimizer, self.weight_decay)
+        changes['weight_decay'] = replaced('weight_decay', float(self.weight_decay), old_decay)
         changes = [f"{key} {change}" for key, change in changes.items() if change]
         if changes and self.global_rank == 0:
             # the learner trains with other values than the checkpoint's: say so, once
             print("restore: the config changes the checkpoint's " + ", ".join(changes))
         if self.has_central_value:
             critic = self.central_value_net
+            optimizers.set_weight_decay(critic.optimizer, critic.weight_decay)
             for param_group in critic.optimizer.param_groups:
-                param_group['weight_decay'] = critic.weight_decay
                 param_group['lr'] = critic.lr
 
     def set_central_value_function_weights(self, weights):
@@ -1304,8 +1326,7 @@ class A2CBase(BaseAlgorithm):
                 self.scheduler.start_entropy_coef = new
         elif key == 'weight_decay':
             self.weight_decay = self.config['weight_decay'] = float(param_value)
-            for param_group in self.optimizer.param_groups:
-                param_group['weight_decay'] = self.weight_decay
+            optimizers.set_weight_decay(self.optimizer, self.weight_decay)
         elif key == 'kl_threshold':
             # kept on every rank; only rank 0 runs an adaptive scheduler
             self.kl_threshold = self.config['kl_threshold'] = float(param_value)
