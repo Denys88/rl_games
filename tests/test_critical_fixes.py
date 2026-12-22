@@ -1,6 +1,8 @@
 """Regression tests for a batch of critical fixes: runner CLI on py3.12+,
 max_frames/max_steps handling, LR scheduling, and checkpoint save/restore round-trips."""
+import multiprocessing.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,8 @@ SAC_YAML = os.path.join(REPO, 'rl_games', 'configs', 'mujoco', 'sac_halfcheetah.
 
 # Agents create runs/<name>_<timestamp>/ at construction; keep test debris out of the real runs/.
 TEST_TRAIN_DIR = tempfile.mkdtemp(prefix='rl_games_test_runs_')
+# not atexit, which a spawned worker process skips
+multiprocessing.util.Finalize(None, shutil.rmtree, (TEST_TRAIN_DIR, True), exitpriority=0)
 
 
 def _load_params(path):

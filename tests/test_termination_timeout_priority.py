@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from rl_games.common.gymnasium_vecenv import GymnasiumVecEnv
-from test_sac_correctness import make_fake_env_sac_agent, _completed_training_buffer
+from tests.test_sac_correctness import make_fake_env_sac_agent, _completed_training_buffer
 
 
 class EndingEnv(gym.Env):

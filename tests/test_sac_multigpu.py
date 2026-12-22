@@ -12,6 +12,7 @@ from test_sac_flash import flash_network, make_agent
 
 from rl_games.algos_torch import sac_helper
 from rl_games.envs.test.point_mass_tracking import PointMassTracking
+from tests.test_pbt import free_port
 
 
 DEFAULT_NETWORK = {'name': 'soft_actor_critic', 'separate': True, 'space': {'continuous': {}},
@@ -76,7 +77,7 @@ def _run(replay_memory_efficient, overlap):
     key = (replay_memory_efficient, overlap)
     if key not in _RESULTS:
         import torch.multiprocessing as mp
-        port = 29700 + os.getpid() % 1000 + 2 * int(replay_memory_efficient) + int(overlap)
+        port = free_port()
         config = {'max_frames': 960, 'max_epochs': -1, 'replay_memory_efficient': replay_memory_efficient,
                   'lr_schedule': 'cosine',
                   'mixed_precision': False, 'multi_gpu_overlap': overlap}
@@ -125,7 +126,7 @@ def test_overlapped_and_flat_allreduce_agree():
 def test_default_network_with_obs_normalizer_stays_identical():
     """Plain SAC (MLP networks, no batch norm) with normalize_input: the obs statistics are pooled each epoch."""
     import torch.multiprocessing as mp
-    port = 29720 + os.getpid() % 1000
+    port = free_port()
     config = {'max_epochs': 3, 'normalize_input': True, 'normalize_reward': False, 'held_noise': False,
               'num_groups': 1, 'n_step': 1, 'mixed_precision': False}
     with mp.Manager() as manager:
@@ -139,7 +140,7 @@ def test_default_network_with_obs_normalizer_stays_identical():
 def test_restored_obs_normalizer_is_not_counted_once_per_rank():
     """A restored normalizer is the same history on every rank: the first merge adds only the new frames."""
     import torch.multiprocessing as mp
-    port = 29730 + os.getpid() % 1000
+    port = free_port()
     config = {'max_epochs': 3, 'normalize_input': True, 'normalize_reward': False, 'held_noise': False,
               'num_groups': 1, 'n_step': 1, 'mixed_precision': False, 'preset_obs_count': 1e6}
     with mp.Manager() as manager:
@@ -174,7 +175,7 @@ def _nccl_worker(rank, world_size, port, results, config):
 def test_nccl_two_gpus_stay_identical(config):
     """Real NCCL on two GPUs (overlapped all-reduce, CUDA graph capture): each rank on its own GPU, same networks."""
     import torch.multiprocessing as mp
-    port = 29740 + os.getpid() % 1000 + len(str(config))
+    port = free_port()
     with mp.Manager() as manager:
         results = manager.dict()
         mp.spawn(_nccl_worker, args=(2, port, results, dict(config, max_epochs=4)), nprocs=2, join=True)
