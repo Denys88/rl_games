@@ -1662,16 +1662,14 @@ class DiscreteA2CBase(A2CBase):
                 # delta uses a bogus value target): update the normalizer's
                 # statistics from valid rows only, then normalize everything
                 valid = rnn_masks.bool()
-                self.value_mean_std.train()
-                self.value_mean_std(values[valid])
-                self.value_mean_std(returns[valid])
+                self.value_mean_std.update_stats(values[valid])
+                self.value_mean_std.update_stats(returns[valid])
                 self.value_mean_std.eval()
                 values = self.value_mean_std(values)
                 returns = self.value_mean_std(returns)
             else:
-                self.value_mean_std.train()
-                self.value_mean_std(values)
-                self.value_mean_std(returns)
+                self.value_mean_std.update_stats(values)
+                self.value_mean_std.update_stats(returns)
                 self.value_mean_std.eval()
                 # Old predictions and targets must share the final statistics,
                 # especially when value clipping compares their differences.
@@ -2008,16 +2006,14 @@ class ContinuousA2CBase(A2CBase):
                 # delta uses a bogus value target): update the normalizer's
                 # statistics from valid rows only, then normalize everything
                 valid = rnn_masks.bool()
-                self.value_mean_std.train()
-                self.value_mean_std(values[valid])
-                self.value_mean_std(returns[valid])
+                self.value_mean_std.update_stats(values[valid])
+                self.value_mean_std.update_stats(returns[valid])
                 self.value_mean_std.eval()
                 values = self.value_mean_std(values)
                 returns = self.value_mean_std(returns)
             else:
-                self.value_mean_std.train()
-                self.value_mean_std(values)
-                self.value_mean_std(returns)
+                self.value_mean_std.update_stats(values)
+                self.value_mean_std.update_stats(returns)
                 self.value_mean_std.eval()
                 # Use the same final statistics for old predictions and targets.
                 values = self.value_mean_std(values)
