@@ -1,11 +1,11 @@
-"""Discrete evaluation keeps vector axes and multi-discrete action axes."""
+"""Evaluation keeps vector axes and action axes."""
 
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch
 
-from rl_games.algos_torch.players import PpoPlayerDiscrete
+from rl_games.algos_torch.players import PpoPlayerContinuous, PpoPlayerDiscrete, SACPlayer
 from rl_games.common.gymnasium_vecenv import GymnasiumVecEnv
 
 
@@ -88,3 +88,38 @@ def test_single_native_gymnasium_actor_accepts_player_actions(deterministic):
         player_for(env, 1, deterministic).run()
     finally:
         env.env.close()
+
+
+class OneActionEnv:
+    observation_space = gym.spaces.Box(-1, 1, (4,), dtype=np.float32)
+    action_space = gym.spaces.Box(-2, 2, (1,), dtype=np.float32)
+
+    def reset(self):
+        return np.zeros(4, dtype=np.float32)
+
+    def step(self, action):
+        assert action.shape == (1,)
+        return self.reset(), 1.0, True, {}
+
+
+@pytest.mark.parametrize("clip_actions", [True, False])
+@pytest.mark.parametrize("player_class", [PpoPlayerContinuous, SACPlayer])
+def test_a_single_env_with_one_continuous_action_gets_an_array(player_class, clip_actions):
+    env = OneActionEnv()
+    space = {"mu_activation": "None", "sigma_activation": "None", "mu_init": {"name": "default"},
+             "sigma_init": {"name": "const_initializer", "val": 0}, "fixed_sigma": True}
+    sac = player_class is SACPlayer
+    player_class({
+        "model": {"name": "soft_actor_critic" if sac else "continuous_a2c_logstd"},
+        "network": {
+            "name": "soft_actor_critic" if sac else "actor_critic", "separate": sac, "space": {"continuous": space},
+            "log_std_bounds": [-5, 2],
+            "mlp": {"units": [8], "activation": "relu", "initializer": {"name": "default"}},
+        },
+        "config": {
+            "env_name": "one-action-test", "vec_env": env, "clip_actions": clip_actions,
+            "env_info": {"observation_space": env.observation_space, "action_space": env.action_space, "agents": 1},
+            "device_name": "cpu", "normalize_input": False, "num_actors": 1,
+            "player": {"games_num": 1, "max_steps": 2, "print_stats": False},
+        },
+    }).run()
