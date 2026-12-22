@@ -174,6 +174,14 @@ def safe_filesystem_op(func, *args, **kwargs):
 def safe_save(state, filename):
     return safe_filesystem_op(torch.save, state, filename)
 
+def missing_gpu_to_cpu(storage, location):
+    """map_location for torch.load: a tensor of a GPU this machine does not have goes to the CPU, any other
+    (None) to where it was saved from."""
+    kind, _, index = location.partition(':')
+    missing = (kind == 'cuda' and int(index or 0) >= torch.cuda.device_count()
+               or kind == 'mps' and not torch.backends.mps.is_available())
+    return storage if missing else None
+
 def safe_load(filename):
     if hasattr(torch.serialization, 'safe_globals'):
         # PyTorch 2.6+: use safe_globals context manager
@@ -182,10 +190,10 @@ def safe_load(filename):
             "numpy.dtype": np.dtype,
             "numpy.dtypes.Float32DType": lambda: np.dtype("float32")
         }):
-            checkpoint = torch.load(filename, weights_only=False)
+            checkpoint = torch.load(filename, map_location=missing_gpu_to_cpu, weights_only=False)
     else:
         # PyTorch < 2.6: safe_globals not available
-        checkpoint = torch.load(filename, weights_only=False)
+        checkpoint = torch.load(filename, map_location=missing_gpu_to_cpu, weights_only=False)
     return checkpoint
 
 def save_checkpoint(filename, state):

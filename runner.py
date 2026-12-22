@@ -48,7 +48,9 @@ if __name__ == '__main__':
 
         if args['seed'] > 0:
             config['params']['seed'] = args['seed']
-            config['params']['config']['env_config']['seed'] = args['seed']
+            # the env reads its seed from env_config, which a config may leave out
+            env_config = config['params']['config'].get('env_config') or {}
+            config['params']['config']['env_config'] = {**env_config, 'seed': args['seed']}
 
         from rl_games.torch_runner import Runner
 

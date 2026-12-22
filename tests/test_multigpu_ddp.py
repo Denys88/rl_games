@@ -2,13 +2,12 @@
 2-process gloo group, the unused-value-head (0-coef term) config, and the
 state_dict invariance of the lazily created DDP wrapper."""
 
-import os
-
 import pytest
 import torch
 import torch.nn as nn
 
 from rl_games.algos_torch.torch_ext import wrap_model_ddp, flat_allreduce_grads, grad_scaler
+from tests.test_pbt import free_port
 
 
 class _TwoHeadNet(nn.Module):
@@ -57,7 +56,7 @@ def _parity_worker(rank, world_size, port, results):
 
 def test_ddp_and_flat_allreduce_grads_match_across_two_ranks():
     import torch.multiprocessing as mp
-    port = 29617 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_parity_worker, args=(2, port, results), nprocs=2, join=True)
@@ -96,7 +95,7 @@ def test_zero_coef_value_head_survives_ddp_bucket_accounting():
     # without the 0-coef term DDP raises "Expected to have finished reduction"
     # on the second forward; with it, several steps run and value grads are 0
     import torch.multiprocessing as mp
-    port = 29717 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_unused_head_worker, args=(2, port, results), nprocs=2, join=True)
@@ -114,7 +113,7 @@ def test_ddp_wrapper_stays_out_of_module_state_dict():
             self.__dict__['_ddp_model'] = None
 
     import torch.distributed as dist
-    port = 29817 + os.getpid() % 1000
+    port = free_port()
     dist.init_process_group(
         'gloo', rank=0, world_size=1, init_method=f'tcp://127.0.0.1:{port}')
     try:
@@ -198,7 +197,7 @@ def _bypass_guard_worker(rank, world_size, port, results):
 
 def test_bypassed_training_forward_raises_and_flag_clears():
     import torch.multiprocessing as mp
-    port = 31017 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_bypass_guard_worker, args=(1, port, results), nprocs=1, join=True)
@@ -258,7 +257,7 @@ def _cv_dead_head_worker(rank, world_size, port, results):
 
 def test_central_value_network_trains_under_default_ddp():
     import torch.multiprocessing as mp
-    port = 32017 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_cv_dead_head_worker, args=(1, port, results), nprocs=1, join=True)
@@ -341,7 +340,7 @@ def _setup_multi_gpu_worker(rank, world_size, port, results):
 
 def test_setup_multi_gpu_plumbs_find_unused_parameters_to_both_wraps():
     import torch.multiprocessing as mp
-    port = 33017 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_setup_multi_gpu_worker, args=(1, port, results), nprocs=1, join=True)

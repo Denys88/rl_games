@@ -255,18 +255,20 @@ training see [MJLab (MuJoCo Warp)](docs/MJLAB.md) and Isaac Lab.
 
 ```bash
 python runner.py --train --file rl_games/configs/atari/ppo_pong.yaml
-python runner.py --play --file rl_games/configs/atari/ppo_pong.yaml --checkpoint nn/PongNoFrameskip.pth
+python runner.py --play --file rl_games/configs/atari/ppo_pong.yaml --checkpoint runs/PongNoFrameskip_ray_22-10-15-30/nn/PongNoFrameskip_ray.pth
 ```
+
+The name of a run's folder ends with the day and time it started.
 
 ## Experiment tracking
 
 rl_games support experiment tracking with [Weights and Biases](https://wandb.ai).
 
 ```bash
-python runner.py --train --file rl_games/configs/atari/ppo_breakout_torch.yaml --track
-WANDB_API_KEY=xxxx python runner.py --train --file rl_games/configs/atari/ppo_breakout_torch.yaml --track
-python runner.py --train --file rl_games/configs/atari/ppo_breakout_torch.yaml --wandb-project-name rl-games-special-test --track
-python runner.py --train --file rl_games/configs/atari/ppo_breakout_torch.yaml --wandb-project-name rl-games-special-test -wandb-entity openrlbenchmark --track
+python runner.py --train --file rl_games/configs/atari/ppo_breakout.yaml --track
+WANDB_API_KEY=xxxx python runner.py --train --file rl_games/configs/atari/ppo_breakout.yaml --track
+python runner.py --train --file rl_games/configs/atari/ppo_breakout.yaml --wandb-project-name rl-games-special-test --track
+python runner.py --train --file rl_games/configs/atari/ppo_breakout.yaml --wandb-project-name rl-games-special-test --wandb-entity openrlbenchmark --track
 ```
 
 ## Population Based Training
@@ -401,7 +403,7 @@ python benchmarks/bench_triton_gae.py
 | use_smooth_clamp       | False                     |         | Use smooth clamp instead of regular for cliping                                                                                                              |
 | zero_rnn_on_done       | False                     | True    | If False RNN internal state is not reset (set to 0) when an environment is rest. Could improve training in some cases, for example when domain randomization is on |
 | player                 |                           |         | Player configuration block.                                                                                                                                  |
-| render                 | True                      | False   | Render environment                                                                                                                                           |
+| render                 | True                      | False   | Draw the env in a window. A Gymnasium env needs `render_mode: human` in `player.env_config`                                                                  |
 | deterministic          | True                      | True    | Use deterministic policy ( argmax or mu) or stochastic.                                                                                                      |
 | use_vecenv             | True                      | auto    | Use vecenv to create environment for player. Auto: True when the env is registered without an env_creator (envpool, pufferlib, plain gymnasium entries, config-registered `vecenv_type` envs); False for creator-based and unregistered names, so a subclass `create_env()` override runs |
 | games_num              | 200                       |         | Number of games to run in the player mode.                                                                                                                   |
@@ -431,10 +433,10 @@ Additional environment supported properties and functions
 | -------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | use_central_value          | False         | If true than returned obs is expected to be dict with 'obs' and 'state'                                                                                                                                  |
 | value_size                 | 1             | Shape of the returned rewards. Network wil support multihead value automatically.                                                                                                                        |
-| concat_infos               | False         | Should default vecenv convert list of dicts to the dicts of lists. Very usefull if you want to use value_boostrapping. in this case you need to always return 'time_outs' : True or False, from the env. |
+| concat_infos               | False         | If true, the Ray vecenv turns the list of info dicts into a dict of lists; every env must then return the same keys. Value bootstrapping does not need it: report a time limit as `truncated`. A `time_outs` in the info is ignored on a step that is `terminated`. |
 | get_number_of_agents(self) | 1             | Returns number of agents in the environment                                                                                                                                                              |
 | has_action_mask(self)      | False         | Returns True if environment has invalid actions mask.                                                                                                                                                    |
-| get_action_mask(self)      | None          | Returns action masks if  has_action_mask is true.  Good example is [SMAC Env](rl_games/envs/test/smac_env.py)                                                                                            |
+| get_action_mask(self)      | None          | Returns action masks if  has_action_mask is true.  Good example is [SMAC Env](rl_games/envs/smac_env.py)                                                                                            |
 
 
 ## Release Notes
@@ -477,7 +479,12 @@ Additional environment supported properties and functions
 * Fixes:
   * PPO: `normalize_rms_advantage` trains again (#365); action masks for multi-discrete heads of different sizes (#361); normalization of dict observations (#364); frame-based LR schedules anneal, and the ranks of a multi-GPU run keep the same learning rate (#355); a resume no longer overwrites the best checkpoint (#355); NaN from advantage normalization of a single transition and from the smoothed clip (#406, #407).
   * Recurrent training: `seq_len` is read as a fallback for `seq_length` (#367); minibatches that would split sequences are rejected (#394); the multi-agent central value keeps dones with their env and its state through bootstrap queries (#391, #405).
-  * Counts written with an exponent in YAML (`max_frames: 1e7`, `replay_buffer_size: 1e6`) are read as whole numbers. PyYAML gives such values as strings, and they failed with a `TypeError` that did not name the key. Covers `max_frames`, `max_steps` and `max_epochs` for PPO and SAC, and SAC's `replay_buffer_size`, `num_warmup_frames` and `resume_refill_frames` (#464).
+  * Numbers written with an exponent in YAML (`max_frames: 1e7`, `entropy_coef: 1e-3`) are read as numbers in the whole config. PyYAML gives such values as strings, and they failed with a `TypeError` that did not name the key. Text that looks like such a number becomes one too, except under the keys listed in [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md#numbers-written-with-an-exponent). `max_frames`, `max_steps`, `max_epochs` and SAC's `replay_buffer_size`, `num_warmup_frames` and `resume_refill_frames` refuse a value that is not a whole number and name the key (#464, #471).
+  * Shipped configs: 29 that could not train are repaired, among them Atari with `atari_gym`, CarRacing, MiniGrid images, StarCraft with stacked frames, multiwalker and the test envs. `CarRacing-v3` is a registered Ray env with 84x84x4 grayscale frames; `env_name: gymnasium` with `env_config: {env_name: CarRacing-v3}` gives the raw ones. The Connect4 and PyBullet Reacher configs, whose envs left the library, are removed, and so is the `dm_control` env name, which needed `dm2gym`; see [docs/DEEPMIND_CONTROL.md](docs/DEEPMIND_CONTROL.md) (#471).
+  * `--play` with `render: True` no longer stops at the first step. To see a window, set `render_mode: human` in `player.env_config` (a copy of `env_config` with that key added) and play with `--num_actors 1`: a vector env opens one window per env (#471).
+  * `runner.py --seed` works with configs that have no `env_config`, and a checkpoint written on a GPU loads on a machine without that GPU (#471).
+  * Stacked frames of several agents with `flatten` (the default of `env_name: smac` and `smac_v2`) keep each agent's own observations; they mixed the agents. The stacked central-value state has the declared shape (#471).
+  * Ray envs: a step that is reported as terminated never counts as a time-out, also when the env sets `time_outs` itself. Report a time limit as `truncated` (#471).
   * SAC: checkpoints save what restore reads (#355); replay buffer fixes for batches larger than the capacity, NumPy 2 and prioritized sampling (#384, #392, #393, #397); the player runs without autograd (#421).
   * Player: action masks of vector envs (#410), the `env_config` seed reaches the envs (#426), discrete action shapes (#420), balanced reward statistics (#412), evaluation checkpoints and evaluation without `dir_to_monitor` (#411, #432).
   * `RayVecEnv` with a single worker batches dict observations (#385).
@@ -644,7 +651,6 @@ with open('rl_games/configs/atari/ppo_pong.yaml') as f:
 
 runner = Runner()
 runner.load(cfg)
-runner.load_config(runner.default_config)
 
 agent = runner.algo_factory.create(
     runner.algo_name, base_name='run', params=runner.params

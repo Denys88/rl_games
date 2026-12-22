@@ -15,8 +15,12 @@ class TcnnNet(nn.Module):
                                         requires_grad=True)
         self.model = tcnn.NetworkWithInputEncoding(n_input_dims=num_inputs, n_output_dims=actions_num+1,
                                               encoding_config=params["encoding"], network_config=params["network"])
+
     def is_rnn(self):
         return False
+
+    def get_aux_loss(self):
+        return None
 
     def forward(self, obs):
         obs = obs['obs']

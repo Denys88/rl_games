@@ -1,13 +1,17 @@
 import gymnasium as gym
 import numpy as np
-from pettingzoo.sisl import multiwalker_v9
+try:
+    from pettingzoo.sisl import multiwalker_v10 as multiwalker
+except ImportError:
+    from pettingzoo.sisl import multiwalker_v9 as multiwalker
 
 
 class MultiWalker(gym.Env):
     def __init__(self, name="multiwalker", **kwargs):
         gym.Env.__init__(self)
         self.name = name
-        self.env = multiwalker_v9.parallel_env()
+        self.render_mode = kwargs.pop('render_mode', None)
+        self.env = multiwalker.parallel_env(render_mode=self.render_mode)
         self.use_central_value = kwargs.pop('central_value', False)
         self.use_prev_actions = kwargs.pop('use_prev_actions', False)
         self.apply_agent_ids = kwargs.pop('apply_agent_ids', False)
@@ -71,8 +75,8 @@ class MultiWalker(gym.Env):
             }
         return obses, {}
 
-    def render(self, mode='ansi'):
-        self.env.render()
+    def render(self):
+        return self.env.render()
 
     def get_number_of_agents(self):
         return 3

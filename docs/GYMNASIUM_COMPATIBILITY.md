@@ -17,7 +17,11 @@ This page lists what changed for environments since 1.6.5. Everything else that 
 
 An environment with the old four-value `step` or the one-value `reset` does not run: the worker
 unpacks five values and two. rl_games writes `info['time_outs']` from `truncated`; an env that
-already sets `time_outs` in its info keeps its own value.
+already sets `time_outs` in its info keeps its own value, except that a step reported as terminated
+never counts as a time-out. Report a time limit as `terminated=False, truncated=True`.
+
+The wrappers in `rl_games.common.wrappers` follow the same API since 2.0.0. In 1.6.5 their `reset`
+returned the observation only and their `step` four values.
 
 **A vectorized environment**, a class with the `IVecEnv` interface
 (`rl_games/common/ivecenv.py`) registered with `rl_games.common.vecenv.register`, keeps rl_games'
