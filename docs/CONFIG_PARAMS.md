@@ -84,7 +84,7 @@ config:
   lr_schedule: adaptive
   schedule_type: per_minibatch   # default; 'legacy' is a permanent alias
   kl_threshold: 0.008
-  # set both bounds per task; keep the dot: YAML 1.1 reads a bare 1e-5 as a string
+  # set both bounds per task
   min_lr: 1.0e-5
   max_lr: 1.0e-3
 ```

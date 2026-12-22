@@ -1,17 +1,19 @@
-"""Frame and step counts written with an exponent in a YAML config.
+"""Numbers written with an exponent in a YAML config.
 
-PyYAML reads `1e5`, `1.0e5` and `1e+5` as strings; only `1.0e+5` is a float. The counts below
-were used as they came, so `max_frames: 1e7` or `resume_refill_frames: 1e5` failed with a
-TypeError that did not name the key. They are read as whole numbers now, and a value that is not
-a whole number is refused with the key in the message.
+PyYAML reads `1e5`, `1.0e5` and `1e+5` as strings; only `1.0e+5` is a float. `entropy_coef: 1e-3` or
+`max_frames: 1e7` then failed with a TypeError that did not name the key. The Runner converts them in the
+whole config. The learners read their counts through `config_count` as well, for configs that do not
+come through the Runner, and refuse a value that is not a whole number with the key in the message.
 """
 
 import math
 
 import pytest
+import torch
 import yaml
 
-from rl_games.common.config_counts import config_count
+from rl_games.common.config_counts import config_count, read_exponents
+from rl_games.torch_runner import Runner
 from tests.test_critical_fixes import make_cartpole_agent, make_sac_pendulum_agent
 
 
@@ -53,6 +55,60 @@ def test_negative_counts_pass_unless_a_minimum_is_given():
     assert config_count({"resume_refill_frames": 0}, "resume_refill_frames", minimum=0) == 0
     with pytest.raises(ValueError, match="resume_refill_frames must be >= 0"):
         config_count({"resume_refill_frames": "-1e2"}, "resume_refill_frames", minimum=0)
+
+
+# ---------------------------------------------------------------------------------------------
+# the whole config
+
+@pytest.mark.parametrize("text, value", [
+    ("1e-3", 0.001), ("-1e-6", -1e-6), ("2.5e3", 2500), ("1e2", 100), ("1.e-2", 0.01), (".5e1", 5), ("1e300", 1e300)])
+def test_every_exponent_number_is_read_as_a_number(text, value):
+    number = read_exponents(as_yaml(text))
+
+    assert number == value and type(number) is type(value)
+
+
+@pytest.mark.parametrize("text", ["12e4567", "e5", "1e", "1e5x", "relu", "2024-12-01", "None", ""])
+def test_other_text_stays_text(text):
+    assert read_exponents(text) == text
+
+
+def test_exponents_are_read_at_every_level_and_names_are_left_alone():
+    params = yaml.safe_load("""
+        seed: 1e1
+        network: {name: 1e5, mlp: {units: [1e2, 64], initializer: {name: default, scale: 2e-2}}}
+        config: {name: 7e3, full_experiment_name: 2e4, env_name: 3e1, gamma: 99e-2, normalize_input: True,
+                 reward_shaper: {scale_value: 1e-1}, env_config: {frames: 4, limits: [[-1e1, 1e1]]},
+                 player: {dir_to_monitor: 1e5}}
+    """)
+
+    assert read_exponents(params) == {
+        "seed": 10,
+        "network": {"name": "1e5", "mlp": {"units": [100, 64], "initializer": {"name": "default", "scale": 0.02}}},
+        "config": {"name": "7e3", "full_experiment_name": "2e4", "env_name": "3e1", "gamma": 0.99,
+                   "normalize_input": True, "reward_shaper": {"scale_value": 0.1},
+                   "env_config": {"frames": 4, "limits": [[-10, 10]]},
+                   "player": {"dir_to_monitor": "1e5"}}}
+
+
+def test_ppo_trains_with_every_number_written_as_an_exponent(tmp_path):
+    with open("rl_games/configs/ppo_cartpole.yaml") as f:
+        doc = yaml.safe_load(f)
+    config = doc["params"]["config"]
+    exponents = {"learning_rate": "3e-4", "entropy_coef": "1e-3", "e_clip": "2e-1", "gamma": "99e-2", "tau": "95e-2",
+                 "critic_coef": "5e-1", "grad_norm": "1e0", "kl_threshold": "8e-3", "horizon_length": "1e1",
+                 "minibatch_size": "2e1", "mini_epochs": "2e0", "num_actors": "2e0", "max_epochs": "2e0"}
+    config.update({key: as_yaml(text) for key, text in exponents.items()})
+    assert all(isinstance(config[key], str) for key in exponents), "the premise: PyYAML left them as text"
+    config.update(train_dir=str(tmp_path), device="cpu", device_name="cpu", env_config={"use_async": False})
+    config.pop("minibatch_size_per_env", None)
+
+    runner = Runner()
+    runner.load(doc)
+    runner.run({"train": True})
+
+    checkpoint = next(tmp_path.rglob("*.pth"))
+    assert torch.load(checkpoint, weights_only=False)["epoch"] == 2
 
 
 # ---------------------------------------------------------------------------------------------
