@@ -216,11 +216,16 @@ decides there as on success alone, and no constant offset changes a decision. Wh
 is unset, rank 0's notice of the resolved rule shows the margin in use.
 
 Size the margin from the objective's noise. A member's `decisions.jsonl` has its objective at
-every iteration: how far it moves between consecutive iterations without a replacement, beyond its
-trend, is the noise of one reading. With a margin below that, members are replaced on noise, also
-one that leads on average. Set `replace_threshold_absolute` above the noise, or average more
-episodes (`objective_window` above the env count) until the noise is below the differences worth
-selecting on.
+every iteration: its differences between consecutive iterations without a replacement, beyond the
+trend, have about 1.4 times the standard deviation of one reading. Members that are equal still
+differ by that noise, and the rule compares the worst of them with one of the best: in 5% of the
+decisions the donor's lead is above 3.3 standard deviations of one reading with 4 members, 3.8 with
+8, 4.2 with 16 and 4.5 with 32. With a smaller margin, noise alone gets members replaced, including
+a member that leads on average. The default relative margin (5% of the donor's objective) covers
+this only while one reading's standard deviation is below about 1% of the objective. Otherwise set
+`replace_threshold_absolute` to about 4 standard deviations of one reading (3 times the standard
+deviation of those differences), or average more episodes (`objective_window` above the env count)
+until that is below the differences worth selecting on.
 
 The checkpoint summary's `Status` column shows how the deciding member sees each member:
 

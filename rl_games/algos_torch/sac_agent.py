@@ -11,6 +11,7 @@ from torch.utils.tensorboard import SummaryWriter
 from rl_games.algos_torch import model_builder, optimizers, sac_helper, torch_ext
 from rl_games.common import vecenv, schedulers, experience
 from rl_games.common.a2c_common import merge_rank_stats, print_statistics, seed_stats_sync_snapshot
+from rl_games.common.config_counts import config_count
 from rl_games.interfaces.base_algorithm import BaseAlgorithm
 
 
@@ -44,7 +45,8 @@ class SACAgent(BaseAlgorithm):
             print(f"WARNING: effective UTD {effective_utd:.3f} < 0.5 — the critic will be "
                   f"data-starved; set utd_ratio: 1.0 unless this is intentional")
         # Warmup: num_warmup_frames (total env frames) takes priority over num_warmup_steps (epochs)
-        num_warmup_frames = self.config.get("num_warmup_frames", None)
+        # (config_count: a count written as 1e5 in YAML arrives as a string)
+        num_warmup_frames = config_count(self.config, "num_warmup_frames")
         if num_warmup_frames is not None:
             frames_per_epoch = self.num_actors * self.num_steps_per_episode
             self.num_warmup_steps = int(np.ceil(num_warmup_frames / frames_per_epoch))
@@ -52,16 +54,14 @@ class SACAgent(BaseAlgorithm):
             self.num_warmup_steps = self.config.get("num_warmup_steps", 1000)
         # Frames (per rank) the restored policy collects before the first update after a restore
         # of a checkpoint without a replay buffer. None: the warm-up length. 0: update at once.
-        self.resume_refill_frames = self.config.get("resume_refill_frames", None)
+        self.resume_refill_frames = config_count(self.config, "resume_refill_frames", minimum=0)
         if self.resume_refill_frames is None:
             self.resume_refill_frames = self.num_warmup_steps * self.num_actors * self.num_steps_per_episode
-        if self.resume_refill_frames < 0:
-            raise ValueError(f"resume_refill_frames must be >= 0, got {self.resume_refill_frames}")
         self._refill_frames_left = 0
         self.batch_size = config["batch_size"]
         self.init_alpha = config["init_alpha"]
         self.learnable_temperature = config["learnable_temperature"]
-        self.replay_buffer_size = config["replay_buffer_size"]
+        self.replay_buffer_size = config_count(config, "replay_buffer_size", config["replay_buffer_size"])
         self.save_replay_buffer = config.get("save_replay_buffer", False)
         self.normalize_input = config.get("normalize_input", False)
         self.amp_dtype = torch_ext.resolve_mixed_precision(config.get("mixed_precision", False), self._device)
@@ -474,8 +474,8 @@ class SACAgent(BaseAlgorithm):
         self.rnn_states = None
         self.name = base_name
 
-        self.max_epochs = self.config.get('max_epochs', -1)
-        self.max_frames = self.config.get('max_frames', -1)
+        self.max_epochs = config_count(self.config, 'max_epochs', -1)
+        self.max_frames = config_count(self.config, 'max_frames', -1)
 
         # Optional user-supplied stop callback: callable(algo) -> bool.
         # See README "Custom stop callback" section.
@@ -711,8 +711,7 @@ class SACAgent(BaseAlgorithm):
             return
         with torch.no_grad():
             rms = self.model.running_mean_std
-            rms.train()
-            rms(obs['obs'] if isinstance(obs, dict) else obs)
+            rms.update_stats(obs['obs'] if isinstance(obs, dict) else obs)
             rms.eval()
 
     def rescale_actions(self, actions):
