@@ -115,6 +115,7 @@ class MultiDiscreteSmacWrapper(gym.Env):
 
     def step(self, actions):
         obses, reward, terminated, truncated, info = self.env.step(actions)
+        info['time_outs'] = truncated[0]   # one agent here, SMACEnv gives one per unit
         return obses['state'], reward[0], terminated[0], truncated[0], info
 
     def reset(self, **kwargs):

@@ -17,40 +17,6 @@ class HCRewardEnv(gym.RewardWrapper):
         return np.max([-10, reward])
 
 
-class DMControlWrapper(gym.Wrapper):
-    def __init__(self, env):
-        gym.Wrapper.__init__(self, env)
-        self.observation_space = self.env.observation_space['observations']
-        self.observation_space.dtype = np.dtype('float32')
-
-    def reset(self, **kwargs):
-        self.num_stops = 0
-        result = self.env.reset(**kwargs)
-        if isinstance(result, tuple):
-            return result[0]
-        return result
-
-    def step(self, action):
-        result = self.env.step(action)
-        if len(result) == 5:
-            observation, reward, terminated, truncated, info = result
-            done = terminated or truncated
-        else:
-            observation, reward, done, info = result
-        return observation, reward, done, info
-
-
-class DMControlObsWrapper(gym.ObservationWrapper):
-    def __init__(self, env):
-        gym.ObservationWrapper.__init__(self, env)
-
-    def observation(self, obs):
-        return obs['observations']
-
-
-
-
-
 def _create_gymnasium_single_env(**kwargs):
     env_name = kwargs.pop('env_name')
     flatten_obs = kwargs.pop('flatten_obs', False)
@@ -75,18 +41,6 @@ def create_atari_gym_env(**kwargs):
     episode_life = kwargs.pop('episode_life',True)
     wrap_impala = kwargs.pop('wrap_impala', False)
     env = wrappers.make_atari_deepmind(name, skip=skip, episode_life=episode_life, wrap_impala=wrap_impala, **kwargs)
-    return env
-
-
-def create_dm_control_env(**kwargs):
-    frames = kwargs.pop('frames', 1)
-    name = 'dm2gym:'+ kwargs.pop('name')
-    env = gym.make(name, environment_kwargs=kwargs)
-    env = DMControlWrapper(env)
-    env = DMControlObsWrapper(env)
-    env = wrappers.TimeLimit(env, 1000)
-    if frames > 1:
-        env = wrappers.FrameStack(env, frames, False)
     return env
 
 
@@ -153,7 +107,7 @@ def create_minigrid_env(name, **kwargs):
     from minigrid.wrappers import (
         PositionBonus, ActionBonus,
         RGBImgObsWrapper, RGBImgPartialObsWrapper,
-        ViewSizeWrapper, ImgObsWrapper,
+        ImgObsWrapper,
     )
 
     state_bonus = kwargs.pop('state_bonus', False)
@@ -161,6 +115,9 @@ def create_minigrid_env(name, **kwargs):
     rgb_fully_obs = kwargs.pop('rgb_fully_obs', False)
     rgb_partial_obs = kwargs.pop('rgb_partial_obs', True)
     view_size = kwargs.pop('view_size', 3)
+    if not rgb_fully_obs and rgb_partial_obs:
+        # the image is rendered from the env's own view size, which ViewSizeWrapper does not change
+        kwargs['agent_view_size'] = view_size
     env = gym.make(name, **kwargs)
 
     if state_bonus:
@@ -171,7 +128,6 @@ def create_minigrid_env(name, **kwargs):
     if rgb_fully_obs:
         env = RGBImgObsWrapper(env)
     elif rgb_partial_obs:
-        env = ViewSizeWrapper(env, view_size)
         env = RGBImgPartialObsWrapper(env, tile_size=84//view_size)
 
     env = ImgObsWrapper(env)
@@ -200,7 +156,8 @@ configurations = {
     },
     'CartPoleMaskedVelocity-v1' : {
         'vecenv_type' : 'RAY',
-        'env_creator' : lambda **kwargs : wrappers.MaskVelocityWrapper(gym.make('CartPole-v1'), 'CartPole-v1'),
+        'env_creator' : lambda **kwargs : wrappers.MaskVelocityWrapper(
+            gym.make('CartPole-v1', render_mode=kwargs.get('render_mode')), 'CartPole-v1'),
     },
     'MountainCarContinuous-v0' : {
         'vecenv_type' : 'GYMNASIUM',
@@ -241,8 +198,8 @@ configurations = {
             'wrap_env': lambda env: wrap_atari(env, frame_skip=4, noop_max=30),
         },
     },
-    'CarRacing-v2' : {
-        'env_creator' : lambda **kwargs :  wrappers.make_car_racing('CarRacing-v2', skip=4),
+    'CarRacing-v3' : {
+        'env_creator' : lambda **kwargs : wrappers.make_car_racing('CarRacing-v3', **kwargs),
         'vecenv_type' : 'RAY'
     },
     'LunarLanderContinuous-v3' : {
@@ -252,14 +209,16 @@ configurations = {
         'vecenv_type' : 'GYMNASIUM',
     },
     'BipedalWalkerCnn-v3' : {
-        'env_creator' : lambda **kwargs : wrappers.FrameStack(HCRewardEnv(gym.make('BipedalWalker-v3')), 4, False),
+        'env_creator' : lambda **kwargs : wrappers.FrameStack(
+            HCRewardEnv(gym.make('BipedalWalker-v3', render_mode=kwargs.get('render_mode'))), 4, False),
         'vecenv_type' : 'RAY'
     },
     'BipedalWalkerHardcore-v3' : {
         'vecenv_type' : 'GYMNASIUM',
     },
     'BipedalWalkerHardcoreCnn-v3' : {
-        'env_creator' : lambda **kwargs : wrappers.FrameStack(gym.make('BipedalWalkerHardcore-v3'), 4, False),
+        'env_creator' : lambda **kwargs : wrappers.FrameStack(
+            gym.make('BipedalWalkerHardcore-v3', render_mode=kwargs.get('render_mode')), 4, False),
         'vecenv_type' : 'RAY'
     },
     'smac' : {
@@ -274,10 +233,9 @@ configurations = {
         'env_creator' : lambda **kwargs : create_smac_cnn(**kwargs),
         'vecenv_type' : 'RAY'
     },
-    'dm_control' : {
-        'env_creator' : lambda **kwargs : create_dm_control_env(**kwargs),
-        'vecenv_type' : 'RAY'
-    },
+    # 'dm_control' was retired in favour of the gymnasium/envpool routes:
+    # `env_name: gymnasium` with `dm_control/<domain>-<task>-v0` (shimmy), or
+    # `env_name: envpool`. See docs/DEEPMIND_CONTROL.md.
     'atari_gym' : {
         'env_creator' : lambda **kwargs : create_atari_gym_env(**kwargs),
         'vecenv_type' : 'RAY'
@@ -328,14 +286,17 @@ configurations = {
     },
 }
 
+def env_attribute(env, name, default=None):
+    """`name` of the env, or of its base env: gymnasium wrappers do not pass custom attributes on."""
+    return getattr(env, name, getattr(getattr(env, 'unwrapped', env), name, default))
+
+
 def get_env_info(env):
     result_shapes = {}
     result_shapes['observation_space'] = env.observation_space
     result_shapes['action_space'] = env.action_space
-    result_shapes['agents'] = 1
-    result_shapes['value_size'] = 1
-    if hasattr(env, "get_number_of_agents"):
-        result_shapes['agents'] = env.get_number_of_agents()
+    result_shapes['agents'] = env_attribute(env, 'get_number_of_agents', lambda: 1)()
+    result_shapes['value_size'] = env_attribute(env, 'value_size', 1)
     '''
     if isinstance(result_shapes['observation_space'], gym.spaces.dict.Dict):
         result_shapes['observation_space'] = observation_space['observations']
@@ -344,8 +305,6 @@ def get_env_info(env):
         result_shapes['observation_space'] = observation_space['observations']
         result_shapes['state_space'] = observation_space['states']
     '''
-    if hasattr(env, "value_size"):
-        result_shapes['value_size'] = env.value_size
     print(result_shapes)
     return result_shapes
 
