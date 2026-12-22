@@ -461,6 +461,9 @@ def orthogonalize(matrix, steps=5, eps=1e-7):
     # the central value network steps inside the autocast region of its forward pass: these products stay out of it
     with torch.autocast(matrix.device.type, enabled=False):
         x = x / (x.norm() + eps)
+        # the row of a unit that gets no gradient any more shrinks at every step until its products are subnormal, which
+        # an Intel CPU computes many times slower. An entry under 1e-12 is far below the rounding of a 32-bit weight
+        x = x.masked_fill(x.abs() < 1e-12, 0.0)
         for _ in range(steps):
             gram = x @ x.T
             x = a * x + (b * gram + c * (gram @ gram)) @ x

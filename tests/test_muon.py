@@ -94,6 +94,19 @@ def test_orthogonalized_update_has_singular_values_near_one():
     assert np.linalg.svd(orthogonalize(torch.from_numpy(tiny)).numpy(), compute_uv=False).min() < 0.5
 
 
+def test_rows_that_have_decayed_to_nothing_stay_out_of_the_products():
+    """A unit that gets no gradient any more: its row of the momentum shrinks by 0.95 per step. Products of such small
+    numbers are subnormal, which an Intel CPU computes many times slower, so the row has to count as zero."""
+    matrix = torch.randn(24, 32, generator=torch.Generator().manual_seed(0))
+    zero, decayed = matrix.clone(), matrix.clone()
+    zero[:6] = 0.0
+    decayed[:6] *= 1e-19
+    for a, b in ((zero, decayed), (zero.T, decayed.T)):
+        out = orthogonalize(b)
+        assert torch.equal(out, orthogonalize(a))
+        assert not ((out != 0) & (out.abs() < 1e-30)).any()
+
+
 def test_the_iteration_keeps_its_dtype_inside_an_autocast_region():
     """PPO's central value network steps its optimizer inside the autocast region of mixed_precision."""
     matrix = torch.randn(24, 8, generator=torch.Generator().manual_seed(0))
