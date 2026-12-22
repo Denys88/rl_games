@@ -10,6 +10,7 @@ from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
 from rl_games.algos_torch import torch_ext
 from rl_games.common import schedulers
+from rl_games.common.config_counts import config_count
 from rl_games.common.experience import ExperienceBuffer
 from rl_games.common.interval_summary_writer import IntervalSummaryWriter
 from rl_games.common.diagnostics import DefaultDiagnostics, PpoDiagnostics
@@ -338,8 +339,9 @@ class A2CBase(BaseAlgorithm):
 
         # TODO: do we still need it?
         self.ppo = config.get('ppo', True)
-        self.max_epochs = self.config.get('max_epochs', -1)
-        self.max_frames = max(self.config.get('max_frames', -1), self.config.get('max_steps', -1))
+        # config_count: a limit written as 1e7 in YAML arrives as a string
+        self.max_epochs = config_count(self.config, 'max_epochs', -1)
+        self.max_frames = max(config_count(self.config, 'max_frames', -1), config_count(self.config, 'max_steps', -1))
 
         # Optional user-supplied stop callback: callable(algo) -> bool.
         # Set programmatically (algo.stop_fn = ...) or via config['stop_fn'].
