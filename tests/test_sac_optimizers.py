@@ -233,8 +233,7 @@ def test_restore_takes_the_decay_from_the_config_and_keeps_the_moments(network, 
     child.set_full_state_weights(state)
     line, = restore_lines(capsys)
     for which in ('actor', 'critic'):
-        change = f'{which} optimizer weight_decay {donor_decay:g} -> {decay:g}'
-        assert f"the config changes the checkpoint's {change}" in line
+        assert f"the config changes the checkpoint's {which}_weight_decay {donor_decay:g} -> {decay:g}" in line
         assert decays(getattr(child, f'{which}_optimizer')) == [decay, 0.0]
         saved, loaded = moments(donor, which), moments(child, which)
         for name in saved:
@@ -245,22 +244,75 @@ def test_restore_takes_the_decay_from_the_config_and_keeps_the_moments(network, 
     assert_temperature_on_plain_adam(child)
 
 
-def test_restore_takes_the_settings_from_the_config_says_so_and_keeps_the_lr_of_the_checkpoint(capsys):
-    """The actor's and the critic's settings are the config's. The temperature optimizer is loaded as before:
-    its settings are the checkpoint's."""
-    _, state = trained(plain_agent, actor_lr=1e-3)
-    child = plain_agent(actor_betas=[0.5, 0.9], critic_betas=[0.6, 0.95], alphas_betas=[0.7, 0.9], actor_lr=5e-4,
-                        critic_optimizer={'name': 'adam', 'eps': 1e-6})
+def rates(agent):
+    return [{float(group['lr']) for group in optimizer.param_groups}
+            for optimizer in (agent.actor_optimizer, agent.critic_optimizer, agent.log_alpha_optimizer)]
+
+
+def test_restore_takes_the_settings_and_the_learning_rates_from_the_config_and_says_so(capsys):
+    """All three optimizers: the settings and the rates are the config's, and one line names what they replace."""
+    _, state = trained(plain_agent, actor_lr=1e-3, critic_lr=5e-4, alpha_lr=7e-4)
+    child = plain_agent(actor_betas=[0.5, 0.9], critic_betas=[0.6, 0.95], alphas_betas=[0.7, 0.9], actor_lr=4e-4,
+                        critic_lr=5e-4, alpha_lr=1e-4, critic_optimizer={'name': 'adam', 'eps': 1e-6})
     capsys.readouterr()
     child.set_full_state_weights(state)
     line, = restore_lines(capsys)
     assert "actor: the config changes the checkpoint's betas (0.9, 0.999) -> (0.5, 0.9)" in line
     assert "critic: the config changes the checkpoint's betas (0.9, 0.999) -> (0.6, 0.95)" in line
     assert "critic: the config changes the checkpoint's eps 1e-08 -> 1e-06" in line
+    assert "alpha: the config changes the checkpoint's betas (0.9, 0.999) -> (0.7, 0.9)" in line
+    assert "the config changes the checkpoint's actor_lr 0.001 -> 0.0004" in line
+    assert "the config changes the checkpoint's alpha_lr 0.0007 -> 0.0001" in line
+    assert 'critic_lr' not in line
     assert betas(child.actor_optimizer) == {(0.5, 0.9)} and betas(child.critic_optimizer) == {(0.6, 0.95)}
+    assert betas(child.log_alpha_optimizer) == {(0.7, 0.9)}
     assert child.critic_optimizer.param_groups[0]['eps'] == 1e-6
-    assert child.actor_optimizer.param_groups[0]['lr'] == 1e-3  # a constant LR continues from the checkpoint
-    assert betas(child.log_alpha_optimizer) == {(0.9, 0.999)}
+    assert rates(child) == [{4e-4}, {5e-4}, {1e-4}]
+
+
+def test_the_groups_a_subclass_makes_keep_their_rates_and_decays_through_a_restore(capsys):
+    """An optimizer of its own for the critic and a param group added to the actor's: these values are not the
+    config's, so they are the checkpoint's. The actor's first group follows the config."""
+    def subclassed(critic_lrs, extra_lr, **config):
+        agent = plain_agent(**config)
+        first, *others = agent.model.sac_network.critic.parameters()
+        agent.critic_optimizer = torch.optim.AdamW([{'params': [first], 'lr': critic_lrs[0]}, {'params': others}],
+                                                   critic_lrs[1], weight_decay=0.05)
+        extra = torch.nn.Parameter(torch.ones(3))
+        agent.actor_optimizer.add_param_group({'params': [extra], 'lr': extra_lr, 'weight_decay': 0.1})
+        return agent
+
+    _, state = trained(subclassed, critic_lrs=(5e-5, 5e-4), extra_lr=1e-5, actor_lr=1e-3)
+    child = subclassed(critic_lrs=(1.0, 1.0), extra_lr=1.0, actor_lr=4e-4)
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    assert restore_lines(capsys) == ["restore: the config changes the checkpoint's actor_lr 0.001 -> 0.0004"]
+    assert [group['lr'] for group in child.actor_optimizer.param_groups] == [4e-4, 1e-5]
+    assert [group['lr'] for group in child.critic_optimizer.param_groups] == [5e-5, 5e-4]
+    assert (decays(child.actor_optimizer), decays(child.critic_optimizer)) == ([0.0, 0.1], [0.05, 0.05])
+
+
+def test_another_optimizer_starts_from_a_checkpoint_at_its_own_learning_rate(capsys):
+    """An Adam checkpoint restored with SGD, whose steps need a much larger rate."""
+    _, state = trained(plain_agent, actor_lr=3e-4)
+    child = plain_agent(actor_optimizer='sgd', actor_lr=0.01, **DECAY)
+    assert len(child.actor_optimizer.param_groups) == 2
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    assert rates(child)[0] == {0.01}
+    assert "the config changes the checkpoint's actor_lr 0.0003 -> 0.01" in restore_lines(capsys)[0]
+
+
+def test_the_cosine_schedule_continues_after_a_restore_from_the_learning_rate_of_the_config(capsys):
+    schedule = dict(lr_schedule='cosine', lr_warmup_steps=0, lr_decay_steps=1000)
+    donor, state = trained(plain_agent, actor_lr=1e-3, **schedule)
+    child = plain_agent(actor_lr=4e-4, max_epochs=4, resume_refill_frames=0, **schedule)
+    capsys.readouterr()
+    child.set_full_state_weights(state)
+    assert restore_lines(capsys) == []
+    child.train()
+    assert child.update_counter > donor.update_counter
+    assert all(3.9e-4 < rate < 4e-4 for rate in rates(child)[0])
 
 
 def test_a_checkpoint_of_unfused_adams_resumes_under_the_gradient_scalers():
@@ -320,19 +372,20 @@ def test_every_optimizer_trains_and_restores(network, spec, capsys):
     capsys.readouterr()
     child.set_full_state_weights(default_state)
     count = sum(len(group['params']) for group in child.actor_optimizer.param_groups)
-    assert (f"actor: the checkpoint's optimizer state of {count} tensors (rule adam) is not loaded into "
-            f"{type(child.actor_optimizer).__name__}") in capsys.readouterr().out
+    rule = child.actor_optimizer.param_groups[0]['rule']
+    assert (f"actor: the checkpoint's optimizer state of {count} tensors is not loaded: it is adam's, not {rule}'s"
+            in capsys.readouterr().out)
     assert not any(child.actor_optimizer.state.get(p) for p in child.model.sac_network.actor.parameters())
 
 
-@pytest.mark.parametrize('config, key, got', [
-    ({'optimizer': 'nadam'}, 'actor_optimizer', 'NAdam'), ({'optimizer': 'radam'}, 'actor_optimizer', 'RAdam'),
-    ({'optimizer': 'sgd'}, 'actor_optimizer', 'SGD'), ({'critic_optimizer': 'sgd'}, 'critic_optimizer', 'SGD'),
-    ({'optimizer': {'name': 'adamw', 'fused': False}}, 'actor_optimizer', 'AdamW with fused off'),
+@pytest.mark.parametrize('config, key', [
+    ({'optimizer': 'nadam'}, 'actor_optimizer'), ({'optimizer': 'radam'}, 'actor_optimizer'),
+    ({'optimizer': 'sgd'}, 'actor_optimizer'), ({'critic_optimizer': 'sgd'}, 'critic_optimizer'),
+    ({'optimizer': {'name': 'adamw', 'fused': False}}, 'actor_optimizer'),
 ])
-def test_captured_update_takes_fused_adam_and_adamw_only(config, key, got):
+def test_captured_update_takes_fused_adam_and_adamw_only(config, key):
     """update_cuda_graph is refused at start for every other optimizer, before the device is looked at."""
-    with pytest.raises(ValueError, match=f'update_cuda_graph needs {key}: adam or adamw.*got {got}: a captured'):
+    with pytest.raises(ValueError, match=f'update_cuda_graph needs {key}: adam or adamw, and fused'):
         flash_agent(update_cuda_graph=True, **config)
     for name in ('adam', 'adamw'):  # these pass the optimizer check; the device check then stops the CPU agent
         with pytest.raises(ValueError, match='update_cuda_graph needs the flash_sac network on a CUDA device'):

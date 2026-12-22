@@ -1,13 +1,12 @@
 """rl_games.algos_torch.optimizers: the registry and the builder (every torch built-in from a name and from a
 mapping, the default adam as the algorithms built it, the param group layout, unknown names and settings, YAML
-numbers), the marks that keep a tensor from decaying, set_weight_decay and load_state (the config's settings,
-other layouts, other rules), a step after one the gradient scaler skipped, and docs/OPTIMIZERS.md against the
-registry. Muon and the combined optimizer are in tests/test_muon.py."""
+numbers), the marks that keep a tensor from decaying, set_in_groups and load_state (the config's settings, other
+layouts, other rules), a step after one the gradient scaler skipped, and docs/OPTIMIZERS.md against the registry.
+Muon and the combined optimizer are in tests/test_muon.py."""
 import copy
 import os
 import re
 import types
-import warnings
 
 import pytest
 import torch
@@ -216,7 +215,7 @@ def test_split_layout_names_and_marks_the_groups():
         assert (decay['weight_decay'], no_decay['weight_decay']) == (0.01, 0.0)
         assert 'no_decay' not in decay and no_decay['no_decay'] is True
         assert decay.get('rule') == no_decay.get('rule') == rule
-    # the default adam: split when a decay is asked for without decay_all, else one unnamed group
+    # the default adam: split when a decay is asked for without adam_decays_all, else one unnamed group
     optimizer = build_optimizer('adam', module, 1e-3, 0.01)
     assert group_names(optimizer, module) == [WEIGHTS, REST] and 'rule' not in optimizer.param_groups[0]
     for optimizer in (build_optimizer('adam', module, 1e-3), build_optimizer('adam', module, 1e-3, 0.01, True)):
@@ -281,11 +280,11 @@ def test_an_optimizer_by_its_import_path():
 
 
 @pytest.mark.parametrize('spec, message', [
-    ('torch.optim.RMSprob', "optimizer 'torch.optim.RMSprob' cannot be imported: module 'torch.optim' has no attribute"),
+    ('torch.optim.RMSprob', "'torch.optim.RMSprob' cannot be imported: module 'torch.optim' has no attribute"),
     ('no_such_package.Lion', "optimizer 'no_such_package.Lion' cannot be imported: No module named 'no_such_package'"),
     (':Lion', "optimizer ':Lion' cannot be imported: Empty module name"),
-    ({'name': 'torch.optim.RMSprop', 'alhpa': 0.9}, r"optimizer 'torch.optim.RMSprop' \(alhpa: 0.9\) cannot be built: "),
-    ({'name': 'torch.optim.RMSprop', 'weight_decay': 0.1}, 'takes no lr or weight_decay here. .* their own config keys'),
+    ({'name': 'torch.optim.RMSprop', 'alhpa': 0.9}, r"'torch.optim.RMSprop' \(alhpa: 0.9\) cannot be built: "),
+    ({'name': 'torch.optim.RMSprop', 'weight_decay': 0.1}, 'takes no lr or weight_decay here. .* own config keys'),
     ('torch.optim.LBFGS', "optimizer 'torch.optim.LBFGS' .no settings. cannot be built: LBFGS doesn't support per-"),
 ])
 def test_an_import_path_that_does_not_work_stops_at_start(spec, message):
@@ -301,23 +300,18 @@ def test_a_registered_name_is_not_case_sensitive():
         optimizer = build_optimizer(spec, module, 1e-3)
         assert type(optimizer) is torch.optim.RMSprop and optimizer.param_groups[0]['rule'] == 'rmsprop'
     optimizers.register_optimizer('Adam_Weights', torch.optim.Adam, settings=('betas', 'eps', 'fused'), rule='Adam')
-    default = build_optimizer(None, module, 1e-3, 0.01, decay_all=True, eps=1e-08, fused=True)
+    default = build_optimizer(None, module, 1e-3, 0.01, adam_decays_all=True, eps=1e-08, fused=True)
     set_gradients(module, 0)
     default.step()
     optimizer = build_optimizer('adam_weights', module, 1e-3, 0.01, eps=1e-08, fused=True)
     assert load_state(optimizer, copy.deepcopy(default.state_dict())) == [] and len(optimizer.state) == 10
 
 
-def test_a_weight_decay_on_an_optimizer_without_one_warns():
-    """torch.optim.Rprop has no weight decay: the group key is kept and never read."""
-    optimizers.register_optimizer('rprop', torch.optim.Rprop, settings=())
-    with pytest.warns(UserWarning, match='Rprop has no weight_decay setting: the weight decay 0.01 is'):
-        build_optimizer('rprop', network(), 1e-3, 0.01)
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        build_optimizer('rprop', network(), 1e-3, 0.0)
-        for spec in BUILTINS:
-            build_optimizer(spec, network(), 1e-3, 0.01)
+def test_a_weight_decay_on_an_optimizer_without_one_is_refused():
+    """torch.optim.Rprop has no weight decay: it would keep the group key and never read it."""
+    with pytest.raises(ValueError, match="optimizer 'torch.optim.Rprop' takes no weight decay, the config sets 0.01"):
+        build_optimizer('torch.optim.Rprop', network(), 1e-3, 0.01)
+    build_optimizer('torch.optim.Rprop', network(), 1e-3, 0.0)
 
 
 # the marks: no_weight_decay and fixed_norm
@@ -332,22 +326,32 @@ def test_no_weight_decay_takes_names_of_the_layers_own_parameters():
             self.gain = torch.nn.Parameter(torch.ones(3, 4))
 
     def split(names):
-        decay, rest = optimizers.split_decay(torch.nn.Sequential(Stacked(names)))
-        return [name for name, _ in decay], [name for name, _ in rest]
+        groups = build_optimizer('adamw', torch.nn.Sequential(Stacked(names)), 1e-3, 0.01).param_groups
+        return tuple([name for g in groups if g.get('no_decay', False) is rest for name in g['param_names']]
+                     for rest in (False, True))
 
     for names in (('gain',), ['gain'], {'gain'}, lambda: {'gain'}):
         assert split(names) == (['0.weight'], ['0.gain'])
-    for names in ('gain', True, 3):  # a string would be read letter by letter
-        with pytest.raises(ValueError, match="no_weight_decay of Stacked '0' must be a tuple of parameter names"):
-            split(names)
-    # a layer of one's own may use the name for something else: a submodule, a tensor, a method with an argument
-    for names in (torch.nn.LayerNorm(4), torch.tensor(1.0), torch.ones(2), lambda x: {'gain'}, [3]):
-        with pytest.raises(ValueError, match="no_weight_decay of Stacked '0' must be a tuple of parameter names"):
-            split(names)
-    with pytest.warns(UserWarning, match=r"no_weight_decay of Stacked '0' names no parameter of it: \['gian'\]"):
-        assert split(('gian',)) == (['0.weight', '0.gain'], [])
+    # a name it does not have, and a string, which is read letter by letter
+    for names, unknown in ((('gian',), "['gian']"), ('gain', "['a', 'g', 'i', 'n']")):
+        with pytest.warns(UserWarning, match=re.escape(f"no_weight_decay of Stacked '0' names no parameter of it: "
+                                                       f"{unknown}")):
+            assert split(names) == (['0.weight', '0.gain'], [])
     with pytest.warns(UserWarning, match='names no parameter of it'):  # a method may name what a variant lacks
         assert split(lambda: {'gain', 'absent'}) == (['0.weight'], ['0.gain'])
+
+
+def test_a_mark_on_a_shared_or_a_hidden_layer_finds_the_tensor():
+    """In the network a shared tensor has one name, the one under its first parent, whichever parent names it. A
+    network may list a part of its tensors only, such as those it trains."""
+    shared = torch.nn.Linear(4, 4)
+    first, second = torch.nn.Sequential(shared), torch.nn.Sequential(shared)
+    second.no_weight_decay = ('0.weight',)
+    module = torch.nn.ModuleList([first, second])
+    group, = build_optimizer('adamw', module, 1e-3, 0.01).param_groups
+    assert group['no_decay'] and group['param_names'] == ['0.0.weight', '0.0.bias']
+    module.named_parameters = lambda *args, **kwargs: [('0.0.bias', shared.bias)]
+    assert build_optimizer('adamw', module, 1e-3, 0.01).param_groups[0]['param_names'] == ['0.0.bias']
 
 
 @pytest.mark.parametrize('spec', BUILTINS + [{'name': 'nadam', 'decoupled_weight_decay': True}])
@@ -368,15 +372,21 @@ def test_a_fixed_norm_tensor_does_not_decay_under_any_optimizer(spec):
     assert module[1].weight.norm() < free.norm()
 
 
-def test_set_weight_decay_keeps_the_marked_groups_at_zero():
+def test_set_in_groups_returns_what_it_replaced_and_keeps_the_marked_groups_at_zero():
     module = network()
     optimizer = build_optimizer('adamw', module, 1e-3, 0.01)
-    assert optimizers.set_weight_decay(optimizer, 0.05) == [0.01]
+    assert optimizers.set_in_groups(optimizer, 'weight_decay', 0.05) == [0.01]
     assert [g['weight_decay'] for g in optimizer.param_groups] == [0.05, 0.0]
-    assert optimizers.set_weight_decay(optimizer, 0.05) == []
-    legacy = build_optimizer(None, module, 1e-3, 0, decay_all=True)
-    assert optimizers.set_weight_decay(legacy, 0.0) == [] and type(legacy.param_groups[0]['weight_decay']) is int
-    assert optimizers.set_weight_decay(legacy, 0.01) == [0] and legacy.param_groups[0]['weight_decay'] == 0.01
+    assert optimizers.set_in_groups(optimizer, 'weight_decay', 0.05) == []
+    default = build_optimizer(None, module, 1e-3, 0, adam_decays_all=True)
+    assert optimizers.set_in_groups(default, 'weight_decay', 0.0) == []
+    assert type(default.param_groups[0]['weight_decay']) is int  # a default checkpoint keeps its bytes
+    assert optimizers.set_in_groups(default, 'weight_decay', 0.01) == [0]
+    # the learning rate goes to every group; one that comes back from a 32-bit tensor is not a change
+    assert optimizers.set_in_groups(optimizer, 'lr', 3e-4) == [1e-3]
+    optimizer.param_groups[1]['lr'] = torch.tensor(3e-4)
+    assert optimizers.set_in_groups(optimizer, 'lr', 3e-4) == []
+    assert [g['lr'] for g in optimizer.param_groups] == [3e-4, 3e-4]
 
 
 # load_state
@@ -403,8 +413,8 @@ def assert_same_entries(saved, loaded, names):
 
 
 @pytest.mark.parametrize('saved_layout, layout', [
-    (dict(spec=None, weight_decay=1e-4, decay_all=True), dict(spec='adamw', weight_decay=0.01)),
-    (dict(spec='adamw', weight_decay=0.01), dict(spec=None, weight_decay=1e-4, decay_all=True)),
+    (dict(spec=None, weight_decay=1e-4, adam_decays_all=True), dict(spec='adamw', weight_decay=0.01)),
+    (dict(spec='adamw', weight_decay=0.01), dict(spec=None, weight_decay=1e-4, adam_decays_all=True)),
     (dict(spec=None, weight_decay=0.0), dict(spec='adam', weight_decay=0.01)),
 ])
 def test_load_state_into_another_layout_keeps_every_parameters_state(saved_layout, layout):
@@ -435,7 +445,7 @@ def test_load_state_keeps_the_settings_of_the_config_and_the_lr_of_the_checkpoin
     assert decay['lr'] == rest['lr'] == 5e-4
     # the weight decay of a group that decays is the checkpoint's until the algorithm writes its own
     assert (decay['weight_decay'], rest['weight_decay'], rest['no_decay']) == (0.01, 0.0, True)
-    assert optimizers.set_weight_decay(optimizer, 0.03) == [0.01]
+    assert optimizers.set_in_groups(optimizer, 'weight_decay', 0.03) == [0.01]
     # the same config: nothing to report
     same = build_optimizer({'name': 'adamw', 'betas': [0.9, 0.999]}, network(), 1e-2, 0.01)
     assert load_state(same, copy.deepcopy(saved_optimizer.state_dict())) == []
@@ -443,16 +453,16 @@ def test_load_state_keeps_the_settings_of_the_config_and_the_lr_of_the_checkpoin
 
 def test_load_state_of_a_checkpoint_from_before_fused_names_the_change():
     """Releases up to 1.6.1 built Adam without fused: the group setting is None in their checkpoints, False in
-    one written under torch 1.13, and absent in one written under torch 1.12 or earlier."""
-    _, saved_optimizer = stepped(None, weight_decay=0.0, decay_all=True, eps=1e-08, fused=True)
+    one written under torch 1.13, and absent in one written under torch 1.12 or earlier: then no change is named."""
+    _, saved_optimizer = stepped(None, weight_decay=0.0, adam_decays_all=True, eps=1e-08, fused=True)
     for written in (None, False, 'no key'):
         saved = copy.deepcopy(saved_optimizer.state_dict())
         saved['param_groups'][0]['fused'] = written
         if written == 'no key':
             del saved['param_groups'][0]['fused']
-        optimizer = build_optimizer(None, network(), 1e-2, 0.0, decay_all=True, eps=1e-08, fused=True)
-        old = None if written == 'no key' else written
-        assert load_state(optimizer, saved) == [f"the config changes the checkpoint's fused {old} -> True"]
+        optimizer = build_optimizer(None, network(), 1e-2, 0.0, adam_decays_all=True, eps=1e-08, fused=True)
+        change = [] if written == 'no key' else [f"the config changes the checkpoint's fused {written} -> True"]
+        assert load_state(optimizer, saved) == change
         assert optimizer.param_groups[0]['fused'] is True
 
 
@@ -475,8 +485,7 @@ def test_load_state_does_not_load_the_state_of_another_rule():
     module = network()
     optimizer = build_optimizer({'name': 'sgd', 'momentum': 0.9}, module, 1e-2, 0.01)
     notes = load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict()))
-    assert notes == ["the checkpoint's optimizer state of 10 tensors (rule adam) is not loaded into SGD: they start "
-                     "without it"]
+    assert notes == ["the checkpoint's optimizer state of 10 tensors is not loaded: it is adam's, not sgd's"]
     assert state_by_name(module, optimizer) == {}
     set_gradients(module, 0)
     optimizer.step()
@@ -485,13 +494,12 @@ def test_load_state_does_not_load_the_state_of_another_rule():
 def test_state_made_in_a_constructor_survives_a_restore_that_loads_none():
     """torch's Adagrad creates its state when it is built. A restore from another rule must leave that state in
     place: without it the first step fails on torch 2.7."""
-    optimizers.register_optimizer('adagrad', torch.optim.Adagrad, settings=('lr_decay', 'eps'))
     _, saved_optimizer = stepped('adamw')
     module = network()
-    optimizer = build_optimizer('adagrad', module, 1e-2, 0.01)
+    optimizer = build_optimizer('torch.optim.Adagrad', module, 1e-2, 0.01)
     notes = load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict()))
-    assert notes == ["the checkpoint's optimizer state of 10 tensors (rule adam) is not loaded into Adagrad: they "
-                     "start without it"]
+    assert notes == ["the checkpoint's optimizer state of 10 tensors is not loaded: it is adam's, not "
+                     "torch.optim.adagrad's"]
     assert all('sum' in optimizer.state[p] for p in module.parameters())
     set_gradients(module, 0)
     optimizer.step()
@@ -505,8 +513,7 @@ def test_a_restore_from_another_rule_into_an_optimizer_that_has_stepped_drops_it
     module, optimizer = stepped('adamw', steps=2)
     assert len(state_by_name(module, optimizer)) == 10
     notes = load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict()))
-    assert notes == ["the checkpoint's optimizer state of 10 tensors (rule sgd) is not loaded into AdamW: they start "
-                     "without it"]
+    assert notes == ["the checkpoint's optimizer state of 10 tensors is not loaded: it is sgd's, not adam's"]
     assert state_by_name(module, optimizer) == {}
     set_gradients(module, 0)
     optimizer.step()
@@ -515,16 +522,93 @@ def test_a_restore_from_another_rule_into_an_optimizer_that_has_stepped_drops_it
     _, saved_optimizer = stepped('adamw')
     module, optimizer = stepped('adagrad', steps=2)
     assert all(float(optimizer.state[p]['step']) == 2 and optimizer.state[p]['sum'].any() for p in module.parameters())
-    for _ in range(2):  # the second restore must find the constructor's state untouched by the step between
-        load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict()))
+    before_the_first_update = build_optimizer(None, network(), 1e-3)
+    for saved in (saved_optimizer, saved_optimizer, before_the_first_update):
+        load_state(optimizer, copy.deepcopy(saved.state_dict()))
         assert all(float(optimizer.state[p]['step']) == 0 and not optimizer.state[p]['sum'].any()
                    for p in module.parameters())
         set_gradients(module, 0)
         optimizer.step()
 
 
-def test_a_registered_optimizer_with_state_of_other_shapes_restores():
-    """Adafactor keeps (rows, 1) and (1, cols) factors per matrix: the shape check is for the built-in rules."""
+class OwnValues(torch.optim.Optimizer):
+    """SGD with values that it keeps itself, as optimizers of other packages do: in the param groups a step count
+    (timm's Lamb) and a step size that it adapts from a start value (Prodigy), and a count for all tensors in the
+    state (MADGRAD)."""
+
+    def __init__(self, params, lr, weight_decay=0.0, size0=1.0, limit=2.0):
+        super().__init__(params, {'lr': lr, 'weight_decay': weight_decay, 'size0': size0, 'limit': limit,
+                                  'size': size0, 'table': torch.zeros(3)})
+
+    @torch.no_grad()
+    def step(self):
+        self.state['k'] = self.state.get('k', 0) + 1
+        for group in self.param_groups:
+            group['step'] = group.get('step', 0) + 1
+            group['size'] = min(group['limit'], 2 * group['size'])
+            group['table'] = group['table'] + 1
+            for p in group['params']:
+                p.add_(p.grad, alpha=-group['lr'] * group['size'])
+
+
+@pytest.mark.parametrize('muon', [False, True])
+@pytest.mark.parametrize('name', [f'{__name__}.OwnValues', 'listed', 'unlisted'])
+def test_values_an_optimizer_keeps_itself_continue_after_a_restore(name, muon):
+    optimizers.register_optimizer('listed', OwnValues, settings=('size0', 'limit'))
+    optimizers.register_optimizer('unlisted', lambda params, lr, **settings: OwnValues(params, lr, **settings))
+
+    def spec(**settings):
+        return {'name': 'muon', 'aux': {'name': name, **settings}} if muon else {'name': name, **settings}
+
+    _, donor = stepped(spec(size0=0.5, limit=8.0))
+    optimizer = build_optimizer(spec(limit=16.0), network(), 1e-3, 0.01)
+    # a setting that is no longer in the config goes back to the constructor's
+    assert load_state(optimizer, copy.deepcopy(donor.state_dict())) == [
+        "the config changes the checkpoint's size0 0.5 -> 1.0", "the config changes the checkpoint's limit 8.0 -> 16.0"]
+    own = [group for group in optimizer.param_groups if 'limit' in group]
+    assert own and all((g['size0'], g['limit']) == (1.0, 16.0) for g in own)
+    assert all((g['step'], g['size'], g['table'].tolist()) == (3, 4.0, [3.0, 3.0, 3.0]) for g in own)
+    assert all('step' not in group for group in optimizer.param_groups if 'limit' not in group)
+    assert optimizer.state['k'] == 3
+    other = build_optimizer(None, network(), 1e-3)
+    load_state(other, donor.state_dict())
+    assert 'k' not in other.state and 'size' not in other.param_groups[0]
+
+
+def test_settings_that_only_a_parent_class_takes_are_the_configs():
+    """AdamW gives Adam's constructor its decoupled_weight_decay; a class may pass on what it does not name."""
+    class Passes(torch.optim.Adam):
+        def __init__(self, params, lr, **settings):
+            super().__init__(params, lr, **settings)
+
+    optimizers.register_optimizer('passes', Passes, rule='adam')
+    _, donor = stepped({'name': 'adam', 'betas': [0.5, 0.9]}, weight_decay=0.0)
+    for name, decoupled in (('adamw', True), ('passes', False)):
+        optimizer = build_optimizer(name, network(), 1e-3)
+        assert load_state(optimizer, copy.deepcopy(donor.state_dict()))[0] == (
+            "the config changes the checkpoint's betas (0.5, 0.9) -> (0.9, 0.999)")
+        assert all(g['decoupled_weight_decay'] is decoupled for g in optimizer.param_groups)
+
+
+def test_a_factory_that_drops_the_names_restores_by_name():
+    """Its state would else pass for the default's, which is in module order."""
+    def flat(params, lr, **settings):
+        return torch.optim.Adam([p for group in params for _, p in group['params']], lr, **settings)
+
+    optimizers.register_optimizer('flat', flat, settings=('eps',), rule='adam')
+    for saved, own in (('adam', 'flat'), ('flat', 'adam'), ('flat', 'adamw'), ('flat', 'flat')):
+        module, donor = stepped(saved, weight_decay=0.0)
+        receiver = network()
+        optimizer = build_optimizer(own, receiver, 1e-3)
+        load_state(optimizer, copy.deepcopy(donor.state_dict()))
+        for (name, p), q in zip(module.named_parameters(), receiver.parameters()):
+            assert torch.equal(donor.state[p]['exp_avg'], optimizer.state[q]['exp_avg']), (saved, own, name)
+    # torch refuses groups with names next to groups without
+    assert_builds_steps_and_restores({'name': 'muon', 'exclude': [], 'aux': 'flat'})
+
+
+def test_an_optimizer_with_state_of_other_shapes_than_the_weights_restores():
+    """Adafactor keeps (rows, 1) and (1, cols) factors per matrix."""
     optimizers.register_optimizer('adafactor', torch.optim.Adafactor, settings=('beta2_decay', 'd'))
     saved_module, saved_optimizer = stepped('adafactor', steps=2)
     module = network()
@@ -537,46 +621,68 @@ def test_a_registered_optimizer_with_state_of_other_shapes_restores():
     assert all(torch.equal(a, b) for a, b in zip(saved_module.parameters(), module.parameters()))
 
 
-def test_load_state_refuses_a_state_that_does_not_fit():
+def test_load_state_refuses_the_state_of_other_parameters():
     module = network()
     optimizer = build_optimizer('adamw', module, 1e-3, 0.01)
 
     def state_of(other, spec=None):
-        donor = build_optimizer(spec, other, 1e-3, 0.01 if spec else 0.0)
-        set_gradients(other, 0)
-        donor.step()
-        return donor.state_dict()
+        return build_optimizer(spec, other, 1e-3, 0.01 if spec else 0.0).state_dict()
 
-    with pytest.raises(ValueError, match=r'param groups of \[2\] tensors without names; this network has 10 parameter '
-                                         r'tensors, in groups of \[4, 6\]'):
-        load_state(optimizer, state_of(torch.nn.Linear(4, 4)))
-    with pytest.raises(ValueError, match=r"names other parameters than this network has: \['0.bias', '0.weight', "):
-        load_state(optimizer, state_of(torch.nn.Linear(4, 4), 'adamw'))
-    wider = torch.nn.Sequential(torch.nn.Linear(6, 9), torch.nn.LayerNorm(9), torch.nn.Linear(9, 9),
-                                torch.nn.Conv1d(9, 9, 1), torch.nn.Linear(9, 3))
-    for spec in (None, 'adamw'):
-        with pytest.raises(ValueError, match='does not fit this network: a tensor of shape'):
-            load_state(optimizer, state_of(wider, spec))
-    mixed = state_of(network(), 'adamw')
-    del mixed['param_groups'][1]['param_names']
-    with pytest.raises(ValueError, match='names the parameters of some param groups only'):
-        load_state(optimizer, mixed)
+    fewer = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    with pytest.raises(ValueError, match="holds 2 tensors in 1 param groups and does not fit this network's 10 param"):
+        load_state(optimizer, state_of(fewer))
+    with pytest.raises(ValueError, match=r"names in one of them only: \['1.bias', '1.weight', '2.bias'"):
+        load_state(optimizer, state_of(fewer, 'adamw'))
+    part_named = state_of(network(), 'adamw')
+    del part_named['param_groups'][1]['param_names']
+    with pytest.raises(ValueError, match='holds 10 tensors in 2 param groups and does not fit'):
+        load_state(optimizer, part_named)
 
 
-@pytest.mark.parametrize('factory', [torch.optim.Adam, torch.optim.Adagrad])
-def test_a_fused_registered_optimizer_refuses_state_of_another_shape(factory):
-    """torch's fused steps do not check the shape of the state (one of another shape corrupts memory), so
-    load_state does, whatever name the optimizer is registered under."""
-    optimizers.register_optimizer('own_name', factory, settings=('fused',))
-    wider = torch.nn.Sequential(torch.nn.Linear(6, 9), torch.nn.Linear(9, 3))
-    saved = build_optimizer('own_name', wider, 1e-3, 0.01, fused=True)
-    set_gradients(wider, 0)
-    saved.step()
-    optimizer = build_optimizer('own_name', torch.nn.Sequential(torch.nn.Linear(6, 8), torch.nn.Linear(8, 3)),
-                                1e-3, 0.01, fused=True)
-    assert all(group['fused'] for group in optimizer.param_groups)
-    with pytest.raises(ValueError, match='does not fit this network: a tensor of shape'):
-        load_state(optimizer, saved.state_dict())
+@pytest.mark.parametrize('spec', [None, 'adamw'])
+def test_a_param_group_added_to_a_built_optimizer_restores_with_its_own_values(spec):
+    """A subclass may add parameters with a rate and a decay of their own. The state of the default has no names, and
+    torch lets a group without tensors join it."""
+    def extended():
+        extra = torch.nn.Parameter(torch.ones(3))
+        optimizer = build_optimizer(spec, network(), 1e-3, 0.01, adam_decays_all=True)
+        optimizer.add_param_group({'params': [('extra', extra) if spec else extra], 'lr': 1e-4, 'weight_decay': 0.05})
+        if spec is None:
+            optimizer.add_param_group({'params': []})
+        return optimizer, extra
+
+    donor, extra = extended()
+    extra.grad = torch.ones(3)
+    donor.step()
+    receiver, _ = extended()
+    assert load_state(receiver, copy.deepcopy(donor.state_dict())) == []
+    assert_same_state_dicts(receiver.state_dict(), donor.state_dict())
+    with pytest.raises(ValueError, match="holds 10 tensors in 1 param groups and does not fit this network's 11 param"):
+        load_state(receiver, build_optimizer(None, network(), 1e-3).state_dict())
+
+
+@pytest.mark.parametrize('spec', BUILTINS + ['torch.optim.RMSprop'])
+def test_a_param_group_added_without_a_weight_decay_gets_the_configs(spec):
+    """Not torch's default for the class, which is 0.01 in AdamW and 0 in the others."""
+    for weight_decay in (0.0, 0.05):
+        optimizer = build_optimizer(spec, network(), 1e-3, weight_decay, adam_decays_all=True)
+        extra = torch.nn.Parameter(torch.ones(3))
+        optimizer.add_param_group({'params': [extra if spec == 'adam' else ('extra', extra)]})
+        assert optimizer.param_groups[-1]['weight_decay'] == weight_decay
+
+
+@pytest.mark.parametrize('spec, first', [(None, 2), ('adamw', 4)])
+def test_a_state_without_names_in_the_param_groups_of_another_agent_is_refused(spec, first):
+    """Nothing says which tensor a state belongs to, also where the groups are as large as the optimizer's own."""
+    donor = network()
+    params = list(donor.parameters())
+    outside = torch.optim.Adam([{'params': params[:first]}, {'params': params[first:]}], 1e-3)
+    set_gradients(donor, 0)
+    outside.step()
+    optimizer = build_optimizer(spec, network(), 1e-3, 0.01 if spec else 0.0)
+    assert spec is None or [len(group['params']) for group in optimizer.param_groups] == [first, 10 - first]
+    with pytest.raises(ValueError, match='holds 10 tensors in 2 param groups and does not fit .*: it holds no param'):
+        load_state(optimizer, outside.state_dict())
 
 
 def test_load_state_of_an_optimizer_built_elsewhere_is_torchs():
@@ -644,7 +750,7 @@ def test_docs_examples_build():
         if isinstance(spec, dict):  # exclude patterns name the layers of rl_games' networks, not of this one
             spec = {key: value for key, value in spec.items() if key != 'exclude'}
         optimizer = build_optimizer(spec, network(), 1e-3, optimizers.number(config.get('weight_decay', 0.0)),
-                                    decay_all=True)
+                                    adam_decays_all=True)
         assert isinstance(optimizer, torch.optim.Optimizer)
 
 

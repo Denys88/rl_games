@@ -538,7 +538,7 @@ combines them (FlashSAC recipe) on a GPU-vectorized test task with two action gr
 | `multi_gpu_overlap` | `True`, `False` with `torch_compile` | All-reduce each gradient from a backward hook, overlapping the traffic with the rest of backward; `False`: one flat all-reduce after backward. Under `torch_compile` all gradients arrive at once and the hooks hide nothing. |
 | `multi_gpu_grad_dtype` | `float32` | Precision of the gradient traffic; `bfloat16` halves it. |
 
-On a restore the settings and the weight decay of the actor's and the critic's optimizer are the config's
+On a restore the learning rates, the weight decay and the settings of the three optimizers are the config's
 ([OPTIMIZERS.md](OPTIMIZERS.md#restoring-a-checkpoint)). `update_cuda_graph` takes `adam` and `adamw` only.
 
 Network `flash_sac` (model `soft_actor_critic`): batch norm, unit-norm linear residual blocks and RMS

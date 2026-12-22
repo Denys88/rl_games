@@ -166,10 +166,9 @@ class SACAgent(BaseAlgorithm):
         self.critic_optimizer = self._build_optimizer('critic', sac_network.critic, self.critic_lr,
                                                       self.critic_weight_decay)
 
-        self.log_alpha_optimizer = torch.optim.Adam([self.log_alpha],
-                                        lr=self.alpha_lr,
-                                        betas=self.config.get("alphas_betas", [0.9, 0.999]),
-                                        fused=True)
+        self.log_alpha_optimizer = optimizers.build_optimizer(
+            None, [('log_alpha', self.log_alpha)], self.alpha_lr,
+            betas=self.config.get('alphas_betas', [0.9, 0.999]), fused=True)
 
         self._init_lr_schedule(config)
         self.replay_buffer = self._build_replay_buffer(config)
@@ -621,23 +620,7 @@ class SACAgent(BaseAlgorithm):
             self.epoch_num = weights['epoch']
             self.frame = weights['frame']
 
-        # the optimizer's settings and the weight decay are the config's, whichever layout the checkpoint has
-        notes = []
-        for name, optimizer, decay in (('actor', self.actor_optimizer, self.actor_weight_decay),
-                                       ('critic', self.critic_optimizer, self.critic_weight_decay)):
-            notes += [f'{name}: {note}' for note in optimizers.load_state(optimizer, weights[f'{name}_optimizer'])]
-            replaced = optimizers.set_weight_decay(optimizer, decay)
-            if replaced:
-                notes.append(f"the config changes the checkpoint's {name} optimizer weight_decay "
-                             f"{'/'.join(f'{value:g}' for value in replaced)} -> {decay:g}")
-        if notes and self.global_rank == 0:
-            print('restore: ' + '; '.join(notes))
-        # its settings are the checkpoint's, but for fused: a state saved without it (release 1.6.1 and earlier) would
-        # put this Adam on torch's unfused step, which stops under a gradient scaler
-        saved = weights['log_alpha_optimizer']
-        self.log_alpha_optimizer.load_state_dict(
-            {**saved, 'param_groups': [{**group, 'fused': True} for group in saved['param_groups']]})
-
+        self._load_optimizers(weights)
         if 'log_alpha' in weights:
             self.log_alpha.data.copy_(weights['log_alpha'].to(self._device))
         self.update_counter = weights.get('update_counter', self.update_counter)
@@ -679,6 +662,25 @@ class SACAgent(BaseAlgorithm):
                       'checkpoint one; keeping the config value')
             else:
                 self.config['capability_manifest'] = weights['capability_manifest']
+
+    def _load_optimizers(self, weights):
+        """The states of the three optimizers. Their settings, learning rates and weight decay are the config's;
+        rank 0 names in one line what that changes."""
+        notes = []
+        for name, key, lr, decay in (('actor', 'actor', self.actor_lr, self.actor_weight_decay),
+                                     ('critic', 'critic', self.critic_lr, self.critic_weight_decay),
+                                     ('alpha', 'log_alpha', self.alpha_lr, 0.0)):
+            optimizer = getattr(self, f'{key}_optimizer')
+            notes += [f'{name}: {note}' for note in optimizers.load_state(optimizer, weights[f'{key}_optimizer'])]
+            for setting, value in (('lr', lr), ('weight_decay', decay)):
+                if setting == 'lr' and self.lr_schedule == 'cosine':
+                    continue  # the schedule sets the rate from the config's before every step
+                old = optimizers.set_in_groups(optimizer, setting, value, built_only=True)
+                if old:
+                    notes.append(f"the config changes the checkpoint's {name}_{setting} "
+                                 f"{'/'.join(f'{v:g}' for v in old)} -> {value:g}")
+        if notes and self.global_rank == 0:
+            print('restore: ' + '; '.join(notes))
 
     def restore(self, fn, set_epoch=True):
         if not os.path.exists(fn):

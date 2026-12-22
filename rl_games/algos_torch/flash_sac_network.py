@@ -71,7 +71,7 @@ class UnitLinear(nn.Module):
 class UnitBatchNorm(nn.Module):
     """Batch norm over the batch dim with (weight, bias) kept at joint norm sqrt(d); per member when members > 0."""
 
-    no_weight_decay = ('weight', 'bias')  # for optimizers.split_decay: 2-D per member, and not weights
+    no_weight_decay = ('weight', 'bias')  # for optimizers.build_optimizer: 2-D per member, and not weights
 
     def __init__(self, dim, members=0, momentum=0.01, eps=1e-5):
         super().__init__()
@@ -122,6 +122,8 @@ class UnitRMSNorm(nn.Module):
 
 class ResidualBlock(nn.Module):
     """x + relu(BN(W2 relu(BN(W1 x)))), hidden width expansion * dim."""
+
+    hidden_weights = ('w1.weight', 'w2.weight')  # for optimizers.build_optimizer: what muon updates
 
     def __init__(self, dim, expansion=4, members=0, momentum=0.01):
         super().__init__()

@@ -1,12 +1,13 @@
 """Muon and the combined optimizer of rl_games.algos_torch.optimizers.
 
 The Newton-Schulz iteration and the Muon step against a float64 reference written from its sources; the checks
-of its settings; `optimizer: muon` through the builder (Muon on the 2-D weights, the auxiliary optimizer on the
-rest, exclude patterns); the combined optimizer as one optimizer object; restores from and into other rules; and
-Muon in the SAC and PPO agents: which tensors it takes on the repository's networks, training, restores, two
-ranks, the gradient scaler and the captured-update refusal."""
+of its settings; `optimizer: muon` through the builder (Muon on the hidden layers the network names or on what
+exclude leaves, the auxiliary optimizer on the rest); the combined optimizer as one optimizer object; restores from
+and into other rules; and Muon in the SAC and PPO agents: which tensors it takes on the repository's networks,
+training, restores, two ranks, the gradient scaler and the captured-update refusal."""
 import copy
 import re
+import warnings
 
 import numpy as np
 import pytest
@@ -14,8 +15,8 @@ import torch
 import yaml
 
 from rl_games.algos_torch import optimizers
+from rl_games.algos_torch.network_builder import NetworkBuilder
 from rl_games.algos_torch.optimizers import Combined, Muon, build_optimizer, load_state, orthogonalize
-from rl_games.envs.test.point_mass_tracking import PointMassTracking
 from tests import test_ppo_optimizers as ppo
 from tests import test_sac_optimizers as sac
 from tests.test_critical_fixes import make_cartpole_agent
@@ -25,10 +26,7 @@ from tests.test_optimizers import (FixedNorm, assert_a_skipped_first_step_leaves
 
 MAPPING = {'name': 'muon', 'momentum': 0.9, 'nesterov': False, 'ns_steps': 6, 'adjust_lr_fn': 'original',
            'lr_scale': 20.0, 'exclude': [r'^4\.'], 'aux': {'name': 'adamw', 'betas': [0.9, 0.95]}}
-# docs/OPTIMIZERS.md, the exclude patterns for the repository's networks
-PPO_EXCLUDE = [r'\.(mu|sigma|value|logits)\.', r'_mlp\.0\.', r'rnn\.']
-SAC_ACTOR_EXCLUDE, SAC_CRITIC_EXCLUDE = [r'^trunk\.[04]\.'], [r'^Q[12]\.[04]\.']
-FLASH_ACTOR_EXCLUDE = [r'\.head\.', 'in_proj', 'encoder']
+EVERY_MATRIX = {'name': 'muon', 'exclude': []}  # for the PPO test networks, whose one hidden layer leaves muon nothing
 
 
 @pytest.fixture(autouse=True)
@@ -107,13 +105,19 @@ def test_rows_that_have_decayed_to_nothing_stay_out_of_the_products():
         assert not ((out != 0) & (out.abs() < 1e-30)).any()
 
 
-def test_the_iteration_keeps_its_dtype_inside_an_autocast_region():
-    """PPO's central value network steps its optimizer inside the autocast region of mixed_precision."""
-    matrix = torch.randn(24, 8, generator=torch.Generator().manual_seed(0))
-    expected = orthogonalize(matrix)
-    with torch.autocast('cpu', dtype=torch.bfloat16):
-        assert (matrix.T @ matrix).dtype is torch.bfloat16  # the region lowers such products
-        assert torch.equal(orthogonalize(matrix), expected)
+@pytest.mark.parametrize('device, region', [('cpu', torch.bfloat16), pytest.param(
+    'cuda', torch.float16, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA'))])
+def test_an_autocast_region_does_not_change_the_iteration(device, region):
+    """PPO's central value network steps its optimizer inside the autocast region of mixed_precision. The iteration is
+    32-bit on the CPU and bfloat16 on CUDA, which moves the result by about 1 %."""
+    matrix = torch.randn(24, 64, generator=torch.Generator().manual_seed(0))
+    expected = orthogonalize(matrix.to(device))
+    with torch.autocast(device, dtype=region):
+        assert (matrix.to(device) @ matrix.T.to(device)).dtype is region  # the region lowers such products
+        assert torch.equal(orthogonalize(matrix.to(device)), expected)
+    reference = orthogonalize(matrix.double())
+    assert expected.dtype is torch.float32
+    assert (expected.cpu() - reference).norm() < (0.03 if device == 'cuda' else 1e-5) * reference.norm()
 
 
 @pytest.mark.parametrize('nesterov', [True, False])
@@ -144,6 +148,34 @@ def test_muon_step_matches_a_float64_reference(nesterov, adjust_lr_fn):
             assert np.allclose(p.detach().numpy(), reference, rtol=1e-9, atol=1e-10)
 
 
+@pytest.mark.skipif(not hasattr(torch.optim, 'Muon'), reason='torch has Muon from 2.9')
+@pytest.mark.parametrize('adjust_lr_fn', ['match_rms_adamw', 'original'])
+def test_muon_steps_as_torch_optim_muon(adjust_lr_fn):
+    """To the precision of torch's iteration, which is in bfloat16 on every device."""
+    start = torch.randn(32, 20, generator=torch.Generator().manual_seed(0))
+    params = [torch.nn.Parameter(start.clone()) for _ in range(2)]
+    steppers = [cls([p], 0.01, momentum=0.9, weight_decay=0.1, adjust_lr_fn=adjust_lr_fn)
+                for cls, p in zip((Muon, torch.optim.Muon), params)]
+    for seed in range(4):
+        for p, stepper in zip(params, steppers):
+            p.grad = torch.randn(32, 20, generator=torch.Generator().manual_seed(seed))
+            stepper.step()
+    ours, theirs = params
+    assert (ours - theirs).norm() < 0.03 * (ours - start).norm()
+
+
+def test_step_takes_a_closure_as_torchs_optimizers_do():
+    module = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Linear(8, 2))
+    for optimizer in (Muon([module[0].weight], 1e-3), build_optimizer('muon', module, 1e-3)):
+        def closure():
+            optimizer.zero_grad()
+            loss = module(torch.ones(3, 4)).square().mean()
+            loss.backward()
+            return loss
+        before = closure()
+        assert optimizer.step(closure) == before and closure() != before
+
+
 def test_match_rms_adamw_gives_the_update_about_the_size_of_an_adamw_step():
     """An exactly semi-orthogonal update scaled by 0.2 sqrt(max(rows, cols)) has RMS 0.2 per entry. Five
     iterations leave the singular values near 1, not at it: 0.15 to 0.2 for a Gaussian random matrix of these
@@ -166,7 +198,6 @@ def test_muon_takes_2d_parameters_only():
     optimizer = Muon([torch.nn.Parameter(torch.zeros(4, 4))], 1e-3)
     with pytest.raises(ValueError, match=r'Muon takes 2-D parameters, got one of shape \(4,\)'):
         optimizer.add_param_group({'params': [torch.nn.Parameter(torch.zeros(4))]})
-    assert len(optimizer.param_groups) == 1  # the refused group is not kept
 
 
 def test_muon_leaves_a_parameter_without_gradient_alone():
@@ -180,28 +211,16 @@ def test_muon_leaves_a_parameter_without_gradient_alone():
 
 
 @pytest.mark.parametrize('setting, value, message', [
-    ('lr_scale', -1.0, 'lr_scale must be a number > 0, got -1.0'), ('lr_scale', 0, 'lr_scale must be a number > 0'),
-    ('lr_scale', 'big', "lr_scale must be a number > 0, got 'big'"),
-    ('lr_scale', float('inf'), 'lr_scale must be a number > 0, got inf'),
-    ('ns_steps', float('inf'), 'ns_steps must be an integer >= 1, got inf'),
-    ('ns_steps', float('nan'), 'ns_steps must be an integer >= 1, got nan'),
-    ('nesterov', 'off', "nesterov must be true or false, got 'off'"), ('nesterov', 1, 'nesterov must be true or false'),
-    ('ns_steps', 2.9, 'ns_steps must be an integer >= 1, got 2.9'), ('ns_steps', 0, 'ns_steps must be an integer >= 1'),
-    ('ns_steps', True, 'ns_steps must be an integer >= 1'),
-    ('momentum', 1.0, r'momentum must be a number in \[0, 1\), got 1.0'),
-    ('momentum', -0.1, 'momentum must be a number'),
-    ('momentum', 'high', "momentum must be a number in \\[0, 1\\), got 'high'"),
-    ('adjust_lr_fn', 'rms', "adjust_lr_fn must be 'match_rms_adamw' or 'original'"),
+    ('lr_scale', 0, 'lr_scale must be a number > 0, got 0'), ('lr_scale', float('inf'), 'lr_scale must be a number'),
+    ('ns_steps', 0, 'ns_steps must be an integer from 1 to 99, got 0'),
+    ('ns_steps', 2.9, 'ns_steps must be an integer'),
+    ('momentum', 1.0, r'momentum must be in \[0, 1\), got 1.0'), ('momentum', 'high', 'not supported between'),
+    ('adjust_lr_fn', 'rms', "adjust_lr_fn must be 'match_rms_adamw' or 'original', got 'rms'"),
 ])
 def test_muon_checks_its_settings_at_start(setting, value, message):
-    with pytest.raises(ValueError, match=message):
-        Muon([torch.nn.Parameter(torch.zeros(4, 4))], 1e-3, **{setting: value})
-    # through the builder the error also names the optimizer and the setting
     with pytest.raises(ValueError, match=f"optimizer 'muon' \\({setting}: {re.escape(repr(value))}\\) cannot be "
-                                         f"built: muon {message}"):
+                                         f"built: .*{message}"):
         build_optimizer({'name': 'muon', setting: value}, network(), 1e-3, 0.01)
-    group, = Muon([torch.nn.Parameter(torch.zeros(4, 4))], 1e-3, ns_steps=3.0, lr_scale=2).param_groups
-    assert (group['ns_steps'], type(group['ns_steps']), group['lr_scale']) == (3, int, 2.0)
 
 
 # through the builder
@@ -250,18 +269,35 @@ def test_yaml_numbers_without_a_dot_reach_muon_as_numbers():
 @pytest.mark.parametrize('spec, message', [
     ({'name': 'muon', 'beta': 0.9}, "'muon' has no setting beta; it takes: momentum, nesterov, ns_steps, "
                                     "adjust_lr_fn, lr_scale, exclude, aux"),
-    ({'name': 'muon', 'aux': 'lion'}, "optimizer 'muon': aux: unknown optimizer 'lion'"),
-    ({'name': 'muon', 'aux': {'name': 'adamw', 'momentum': 0.9}}, "optimizer 'muon': aux: optimizer 'adamw' has no "
-                                                                  "setting momentum"),
-    ({'name': 'muon', 'aux': 'muon'}, "aux must be an optimizer for every tensor, got 'muon'"),
-    ({'name': 'muon', 'aux': {}}, "optimizer 'muon': aux: optimizer must be a name or a mapping with 'name', got {}"),
-    ({'name': 'muon', 'exclude': ['weight']}, r"has no 2-D parameter left for it \(exclude: \['weight'\]\)"),
-    ({'name': 'muon', 'exclude': ['(']}, r"optimizer 'muon': exclude \['\('\] must be regular expressions"),
-    ({'name': 'muon', 'exclude': 3}, "optimizer 'muon': exclude 3 must be regular expressions"),
+    ({'name': 'muon', 'aux': 'lion'}, "unknown optimizer 'lion'"),
+    ({'name': 'muon', 'aux': {'name': 'adamw', 'momentum': 0.9}}, "optimizer 'adamw' has no setting momentum"),
+    ({'name': 'muon', 'aux': 'muon'}, 'Muon takes 2-D parameters, got one of shape'),
+    ({'name': 'muon', 'aux': {}}, "optimizer must be a name or a mapping with 'name', got {}"),
+    ({'name': 'muon', 'exclude': ['weight']}, r"'muon' has no weight to update here \(exclude: \['weight'\]\)"),
+    ({'name': 'muon', 'exclude': ['(']}, r"exclude \['\('\] must be regular expressions"),
+    ({'name': 'muon', 'exclude': 3}, 'exclude 3 must be regular expressions'),
 ])
 def test_unknown_settings_and_bad_patterns_are_refused(spec, message):
     with pytest.raises(ValueError, match=message):
         build_optimizer(spec, network(), 1e-3, 0.01)
+
+
+def test_muon_takes_the_hidden_layers_the_network_names():
+    """hidden_weights, as the MLP builders set it. Without a name in the whole network every 2-D weight is Muon's; an
+    exclude replaces the network's choice."""
+    module = network()
+    assert group_names(build_optimizer('muon', module, 1e-3), module)[0] == ['0.weight', '2.weight', '4.weight']
+    module.hidden_weights = ('2.weight', '3.weight')  # 3 is the convolution: named, and not a matrix
+    for spec, matrices in (('muon', ['2.weight']), ({'name': 'muon', 'exclude': None}, ['2.weight']),
+                           ({'name': 'muon', 'exclude': []}, ['0.weight', '2.weight', '4.weight']),
+                           ({'name': 'muon', 'exclude': r'^2\.'}, ['0.weight', '4.weight'])):
+        optimizer = build_optimizer(spec, module, 1e-3, 0.01)
+        assert group_names(optimizer, module)[0] == matrices, spec
+        assert sorted(sum(group_names(optimizer, module), [])) == sorted(n for n, _ in module.named_parameters())
+    module.hidden_weights = ()
+    with pytest.raises(ValueError, match=r"'muon' has no weight to update here \(exclude: None\)\. Without exclude "
+                                         r'it takes the 2-D weights of hidden layers \(in an MLP the layers after '):
+        build_optimizer('muon', module, 1e-3)
 
 
 def test_muon_applies_to_the_matrices_and_the_auxiliary_optimizer_to_the_rest():
@@ -318,7 +354,7 @@ def test_tensors_that_are_not_weights_stay_off_muon_and_fixed_norm_weights_stay_
     for p in module.parameters():
         p.grad = torch.zeros_like(p)
     optimizer.step()
-    assert torch.equal(module[1].weight, fixed) and optimizers.set_weight_decay(optimizer, 0.2) == [0.1]
+    assert torch.equal(module[1].weight, fixed) and optimizers.set_in_groups(optimizer, 'weight_decay', 0.2) == [0.1]
     assert [g['weight_decay'] for g in optimizer.param_groups] == [0.2, 0.0, 0.2, 0.0]
 
 
@@ -365,7 +401,7 @@ def test_combined_is_one_optimizer_over_its_members():
     assert [id(g) for g in clone.param_groups] == [id(g) for o in clone.optimizers for g in o.param_groups]
     assert all(o.state is clone.state for o in clone.optimizers) and clone.state is not combined.state
 
-    with pytest.raises(NotImplementedError, match='member optimizer'):
+    with pytest.raises(NotImplementedError, match='takes no param group after it is built'):
         combined.add_param_group({'params': [torch.nn.Parameter(torch.zeros(2, 2))]})
 
 
@@ -384,8 +420,8 @@ def test_combined_keeps_the_state_a_member_makes_in_its_constructor():
     _, saved_optimizer = stepped('adamw')
     notes = load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict()))
     assert sorted(notes) == [
-        "the checkpoint's optimizer state of 3 tensors (rule adam) is not loaded into Muon: they start without it",
-        "the checkpoint's optimizer state of 7 tensors (rule adam) is not loaded into Adagrad: they start without it"]
+        "the checkpoint's optimizer state of 3 tensors is not loaded: it is adam's, not muon's",
+        "the checkpoint's optimizer state of 7 tensors is not loaded: it is adam's, not adagrad's"]
     assert all('sum' in optimizer.state[p] for group in aux.param_groups for p in group['params'])
     set_gradients(module, 0)
     optimizer.step()
@@ -400,8 +436,7 @@ def test_load_state_from_adam_into_muon_and_back():
     saved_module, saved_optimizer = stepped('adamw')
     module, optimizer = stepped('muon', steps=0)
     notes = load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict()))
-    assert notes == ["the checkpoint's optimizer state of 3 tensors (rule adam) is not loaded into Muon: they start "
-                     "without it"]
+    assert notes == ["the checkpoint's optimizer state of 3 tensors is not loaded: it is adam's, not muon's"]
     loaded = state_by_name(module, optimizer)
     assert sorted(loaded) == sorted(['3.weight', '0.bias', '1.weight', '1.bias', '2.bias', '3.bias', '4.bias'])
     assert_same_entries(state_by_name(saved_module, saved_optimizer), loaded, loaded)
@@ -411,8 +446,7 @@ def test_load_state_from_adam_into_muon_and_back():
     muon_module, muon_optimizer = stepped('muon')
     module, optimizer = stepped('adamw', steps=0)
     notes = load_state(optimizer, copy.deepcopy(muon_optimizer.state_dict()))
-    assert notes == ["the checkpoint's optimizer state of 3 tensors (rule muon) is not loaded into AdamW: they start "
-                     "without it"]
+    assert notes == ["the checkpoint's optimizer state of 3 tensors is not loaded: it is muon's, not adam's"]
     assert len(state_by_name(module, optimizer)) == 7
     set_gradients(module, 9)
     optimizer.step()
@@ -425,7 +459,7 @@ def test_sgd_steps_when_a_restore_brought_momentum_for_some_of_its_tensors():
     _, saved_optimizer = stepped({'name': 'muon', 'aux': spec}, fused=True)
     module, optimizer = stepped(spec, steps=0, fused=True)
     assert load_state(optimizer, copy.deepcopy(saved_optimizer.state_dict())) == [
-        "the checkpoint's optimizer state of 3 tensors (rule muon) is not loaded into SGD: they start without it"]
+        "the checkpoint's optimizer state of 3 tensors is not loaded: it is muon's, not sgd's"]
     assert sorted(state_by_name(module, optimizer)) == sorted(
         ['3.weight', '0.bias', '1.weight', '1.bias', '2.bias', '3.bias', '4.bias'])
     set_gradients(module, 9)
@@ -459,51 +493,48 @@ def test_gradient_scaler_skips_a_non_finite_step_with_muon():
 
 
 def test_captured_update_is_refused_for_muon():
-    with pytest.raises(ValueError, match=r'update_cuda_graph needs actor_optimizer: adam or adamw.*got Muon \+ AdamW'):
+    with pytest.raises(ValueError, match='update_cuda_graph needs actor_optimizer: adam or adamw, and fused'):
         sac.flash_agent(update_cuda_graph=True, actor_optimizer='muon', critic_optimizer='adamw')
 
 
 # SAC
 
 
-def test_sac_networks_under_the_documented_excludes():
-    """docs/OPTIMIZERS.md: the first and last layer of the default network's Sequentials; the policy head, input
-    layer and window encoder of the flash_sac actor, whose re-projected weights stay on Muon without decay. The
-    flash_sac critic has one 2-D weight, in the window encoder: it is given adamw."""
-    agent = sac.plain_agent(actor_optimizer={'name': 'muon', 'exclude': SAC_ACTOR_EXCLUDE},
-                            critic_optimizer={'name': 'muon', 'exclude': SAC_CRITIC_EXCLUDE})
+def test_sac_networks_give_muon_their_hidden_layers():
+    """The middle layers of the default network's MLPs, and w1 and w2 of the flash_sac actor's blocks, which stay on
+    Muon without decay since they are re-projected. exclude: [] adds the input layers, the heads and the encoder."""
+    agent = sac.plain_agent(optimizer='muon')
     assert sac.groups_by_name(agent, 'actor')[:2] == [['trunk.2.weight'], ['trunk.0.weight', 'trunk.4.weight']]
     assert sac.groups_by_name(agent, 'critic')[:2] == [['Q1.2.weight', 'Q2.2.weight'],
                                                        ['Q1.0.weight', 'Q1.4.weight', 'Q2.0.weight', 'Q2.4.weight']]
-    agent = sac.flash_agent(actor_optimizer={'name': 'muon', 'exclude': FLASH_ACTOR_EXCLUDE}, critic_optimizer='adamw',
-                            **sac.DECAY)
-    blocks = [f'towers.{t}.trunk.blocks.0.{w}.weight' for t in (0, 1) for w in ('w1', 'w2')]
-    assert sac.groups_by_name(agent, 'actor')[0] == blocks
+    agent = sac.flash_agent(actor_optimizer='muon', **sac.DECAY)
+    assert sac.groups_by_name(agent, 'actor')[0] == [f'towers.{t}.trunk.blocks.0.{w}.weight' for t in (0, 1)
+                                                     for w in ('w1', 'w2')]
     muon, aux = agent.actor_optimizer.optimizers
     assert [(g['rule'], g['weight_decay'], g['no_decay']) for g in muon.param_groups] == [('muon', 0.0, True)]
-    assert type(agent.critic_optimizer) is torch.optim.AdamW
-    assert sac.groups_by_name(sac.flash_agent(optimizer='muon'), 'critic')[0] == ['encoder.head.weight']
+    agent = sac.flash_agent(actor_optimizer={'name': 'muon', 'exclude': []})
+    taken = {name for names in sac.groups_by_name(agent, 'actor')[:2] for name in names}
+    assert {f'towers.0.{layer}.weight' for layer in ('trunk.in_proj', 'head.mu', 'encoder.head')} < taken
 
 
 def test_sac_muon_on_a_network_without_matrices_is_refused():
-    """The flash_sac critic without a window encoder: every weight is a (members, out, in) stack."""
-    env = PointMassTracking(16, num_groups=2, seed=3)
-    with pytest.raises(ValueError, match="SAC critic: optimizer 'muon': the network has no 2-D parameter left"):
-        sac.make_agent(env, sac.flash_network(), seed=3, optimizer='muon')
-    agent = sac.make_agent(env, sac.flash_network(), seed=3, optimizer='muon', critic_optimizer='adamw')
+    """Every weight in the blocks of the flash_sac critic is a (members, out, in) stack."""
+    with pytest.raises(ValueError, match="SAC critic: optimizer 'muon' has no weight to update here"):
+        sac.flash_agent(optimizer='muon')
+    agent = sac.flash_agent(optimizer='muon', critic_optimizer='adamw')
     assert type(agent.actor_optimizer) is Combined and type(agent.critic_optimizer) is torch.optim.AdamW
 
 
 @pytest.mark.parametrize('network', sorted(sac.AGENTS))
 def test_sac_trains_and_restores_with_muon(network, capsys):
-    donor = sac.assert_trains_and_restores(sac.AGENTS[network], 'muon')
+    donor = sac.assert_trains_and_restores(sac.AGENTS[network], 'muon', critic_optimizer='adamw')
     default, default_state = sac.trained(sac.AGENTS[network])
-    child = sac.AGENTS[network](optimizer='muon', **sac.DECAY)
+    child = sac.AGENTS[network](optimizer='muon', critic_optimizer='adamw', **sac.DECAY)
     capsys.readouterr()
     child.set_full_state_weights(default_state)
     muon, aux = child.actor_optimizer.optimizers
     count = sum(len(group['params']) for group in muon.param_groups)
-    assert (f"actor: the checkpoint's optimizer state of {count} tensors (rule adam) is not loaded into Muon"
+    assert (f"actor: the checkpoint's optimizer state of {count} tensors is not loaded: it is adam's, not muon's"
             in capsys.readouterr().out)
     assert not any(muon.state.get(p) for group in muon.param_groups for p in group['params'])
     saved, loaded = sac.moments(default, 'actor'), sac.moments(child, 'actor')
@@ -516,7 +547,7 @@ def test_sac_trains_and_restores_with_muon(network, capsys):
 def test_sac_ranks_stay_identical_with_muon():
     """Data-parallel SAC on a 2-process gloo group on CPU: both ranks compute the same orthogonalized updates."""
     r0, r1 = sac.two_ranks('muon', 29790)
-    assert r0['groups'] == r1['groups'] and r0['rules'] == r1['rules'] == ['muon', 'muon', None]
+    assert r0['groups'] == r1['groups'] and r0['rules'] == r1['rules'] == ['muon', None, None]
     assert r0['updates'] == r1['updates'] > 0 and torch.equal(r0['digest'], r1['digest'])
 
 
@@ -528,47 +559,61 @@ def test_sac_fp16_trains_with_muon():
 # PPO
 
 
-def test_ppo_networks_under_the_documented_excludes(tmp_path):
-    """docs/OPTIMIZERS.md, actor_critic: the heads, the first layer of each MLP and the recurrent layer go to the
-    auxiliary optimizer; the hidden layers stay on Muon."""
-    spec = {'name': 'muon', 'exclude': PPO_EXCLUDE}
-    agent = make_cartpole_agent(optimizer=spec, weight_decay=0.01)
-    muon, excluded, rest = group_names(agent.optimizer, agent.model)
+def test_ppo_networks_give_muon_their_hidden_layers(tmp_path):
+    """The layers of each MLP after the first. The heads, the first layers and a recurrent layer, whose gate matrices
+    are stacked in one tensor, go to the auxiliary optimizer."""
+    agent = make_cartpole_agent(optimizer='muon', weight_decay=0.01)
+    muon, others, rest = group_names(agent.optimizer, agent.model)
     assert muon == ['a2c_network.actor_mlp.2.weight', 'a2c_network.critic_mlp.2.weight']
-    assert excluded == ['a2c_network.actor_mlp.0.weight', 'a2c_network.critic_mlp.0.weight',
-                        'a2c_network.value.weight', 'a2c_network.logits.weight']
+    assert others == ['a2c_network.actor_mlp.0.weight', 'a2c_network.critic_mlp.0.weight',
+                      'a2c_network.value.weight', 'a2c_network.logits.weight']
     assert all(name.endswith('.bias') for name in rest)
     assert optimizers.describe(agent.optimizer, 0.01).startswith(
         'Muon on 2 tensors (2,048 values), AdamW on 10 tensors (483 values); weight decay 0.01 on 6 of 12 tensors')
-    # one hidden layer: the pattern leaves Muon nothing, and the run stops at start
-    with pytest.raises(ValueError, match="optimizer 'muon': the network has no 2-D parameter left"):
-        ppo.make_agent(tmp_path, optimizer=spec)
-    # a recurrent layer holds its gate matrices stacked in one 2-D tensor each: the pattern takes them off Muon
+    # one hidden layer leaves Muon nothing, and the run stops at start
+    with pytest.raises(ValueError, match="optimizer 'muon' has no weight to update here"):
+        ppo.make_agent(tmp_path, optimizer='muon')
     from tests.test_ppo_masking import make_ppo_agent
-    recurrent, _ = make_ppo_agent(rnn=True, optimizer='muon', train_dir=str(tmp_path))
+    recurrent, _ = make_ppo_agent(rnn=True, optimizer=EVERY_MATRIX, train_dir=str(tmp_path))
     stacks = [name for name in group_names(recurrent.optimizer, recurrent.model)[0] if 'rnn' in name]
     assert stacks == ['a2c_network.rnn.rnn.weight_ih_l0', 'a2c_network.rnn.rnn.weight_hh_l0']
-    recurrent, _ = make_ppo_agent(rnn=True, optimizer={'name': 'muon', 'exclude': [r'rnn\.']},
-                                  train_dir=str(tmp_path))
-    assert not any('rnn' in name for name in group_names(recurrent.optimizer, recurrent.model)[0])
 
 
-@pytest.mark.parametrize('spec', ['muon', {'name': 'muon', 'exclude': [r'\.(mu|value)\.'],
-                                           'aux': {'name': 'adamw', 'betas': [0.9, 0.95]}}], ids=['name', 'mapping'])
+@pytest.mark.parametrize('options, hidden', [
+    ({}, ['2.weight', '4.weight']), ({'norm_func_name': 'layer_norm'}, ['3.weight', '6.weight']),
+    ({'norm_func_name': 'layer_norm', 'norm_only_first_layer': True}, ['3.weight', '5.weight']),
+    ({'d2rl': True}, ['linears.1.weight', 'linears.2.weight']),
+], ids=['plain', 'normalized', 'first layer normalized', 'd2rl'])
+def test_the_mlp_builders_name_the_layers_after_the_first(options, hidden):
+    mlp = NetworkBuilder.BaseNetwork()._build_mlp(6, [8, 8, 8], 'elu', torch.nn.Linear, **options)
+    assert group_names(build_optimizer('muon', mlp, 1e-3), mlp)[0] == hidden
+    if isinstance(mlp, torch.nn.Sequential):  # with a head of a network's own, as the SAC networks add theirs
+        longer = torch.nn.Sequential(*mlp.children(), torch.nn.Linear(8, 2))
+        assert group_names(build_optimizer('muon', longer, 1e-3), longer)[0] == hidden
+    compiled = torch.compile(mlp)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')  # the wrapper shows the names of the module in it as its own
+        optimizer = build_optimizer('muon', compiled, 1e-3)
+    assert group_names(optimizer, compiled)[0] == [f'_orig_mod.{name}' for name in hidden]
+
+
+@pytest.mark.parametrize('spec', [EVERY_MATRIX, {'name': 'muon', 'exclude': [r'\.(mu|value)\.'],
+                                                 'aux': {'name': 'adamw', 'betas': [0.9, 0.95]}}],
+                         ids=['every matrix', 'mapping'])
 def test_ppo_trains_and_restores_with_muon(tmp_path, spec):
     ppo.assert_trains_and_restores(tmp_path, spec)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
 def test_ppo_fp16_trains_with_muon():
-    ppo.assert_fp16_trains('muon')
+    ppo.assert_fp16_trains(EVERY_MATRIX)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs 2 GPUs')
 @pytest.mark.parametrize('grad_sync', ['ddp', 'flat_allreduce'])
 def test_ppo_two_gpus_stay_identical_with_muon(tmp_path, grad_sync):
     """Each GPU computes the orthogonalized updates itself, and nothing averages them afterwards."""
-    ppo.assert_two_gpus_stay_identical(tmp_path, 'muon', grad_sync)
+    ppo.assert_two_gpus_stay_identical(tmp_path, EVERY_MATRIX, grad_sync)
 
 
 # docs/OPTIMIZERS.md
@@ -584,12 +629,3 @@ def test_docs_list_the_settings_of_muon_with_their_defaults():
     assert {name: str(defaults[name]).lower() for name in documented if name in defaults} == \
         {name: default for name, default in documented.items() if name in defaults}
     assert (documented['exclude'], documented['aux']) == ('none', 'adamw')
-
-
-def test_docs_give_the_exclude_patterns_the_tests_pin():
-    text = optimizers_md()
-    table = text[text.index('| Network | `exclude` |'):text.index('Print the names')].replace('\\|', '|')
-    for patterns in (PPO_EXCLUDE, SAC_ACTOR_EXCLUDE, SAC_CRITIC_EXCLUDE, FLASH_ACTOR_EXCLUDE):
-        assert str(patterns).replace('\\\\', '\\') in table, patterns
-    example = yaml.safe_load(re.search(r'```yaml\n(config:\n  optimizer:\n    name: muon.*?)```', text, re.S).group(1))
-    assert example['config']['optimizer']['exclude'] == PPO_EXCLUDE

@@ -27,10 +27,11 @@ config:
 The learning rate and the weight decay keep their own keys. SAC's temperature always uses Adam without decay. An
 unknown name or setting, or a value the optimizer refuses, stops the run at start.
 
-An `sgd` step is the rate times the gradient: with `grad_norm: 1` it moves the whole network by at most the rate (ten
-times that with `momentum: 0.9`), where an Adam step moves every weight by about the rate. So `sgd` needs a much larger
-rate than `adam`. `lr_schedule: adaptive` raises no rate above `max_lr` (1e-3 by default, an Adam value): its first raise
-cuts an `sgd` rate of 0.03 to that. Set `max_lr` above `learning_rate`; rank 0 warns when it is not.
+An `sgd` step is the rate times the gradient: with `truncate_grads: True` and `grad_norm: 1` it moves the whole network
+by at most the rate (ten times that with `momentum: 0.9`), where an Adam step moves every weight by about the rate. So
+`sgd` needs a much larger rate than `adam`. `lr_schedule: adaptive` raises no rate above `max_lr` (1e-3 by
+default, an Adam value): its first raise cuts an `sgd` rate of 0.03 to that. Set `max_lr` above `learning_rate`; rank 0
+warns when it is not.
 
 ## Built in
 
@@ -41,7 +42,7 @@ cuts an `sgd` rate of 0.03 to that. Set `max_lr` above `learning_rate`; rank 0 w
 | `nadam` | `torch.optim.NAdam` | `betas`, `eps`, `momentum_decay`, `decoupled_weight_decay` | an L2 term; decoupled with `decoupled_weight_decay: true` |
 | `radam` | `torch.optim.RAdam` | `betas`, `eps`, `decoupled_weight_decay` | an L2 term; decoupled with `decoupled_weight_decay: true` |
 | `sgd` | `torch.optim.SGD` | `momentum`, `dampening`, `nesterov` | an L2 term |
-| `muon` | Muon on the 2-D weights, an auxiliary optimizer on the rest | `momentum`, `nesterov`, `ns_steps`, `adjust_lr_fn`, `lr_scale`, `exclude`, `aux` | decoupled |
+| `muon` | Muon on the hidden layers, an auxiliary optimizer on the rest | `momentum`, `nesterov`, `ns_steps`, `adjust_lr_fn`, `lr_scale`, `exclude`, `aux` | decoupled |
 
 PPO's `eps` of 1e-8, SAC's `actor_betas` and `critic_betas` and torch's fused implementation reach every optimizer
 that takes them. A setting in the mapping overrides them. `sgd` has no `fused`: after a first step that the gradient
@@ -65,10 +66,12 @@ scaler skipped, torch's fused SGD goes on with momentum buffers that nothing was
 
 ### Restoring a checkpoint
 
-- The optimizer's settings and the weight decay are the config's, not the checkpoint's. Rank 0 prints what differs
-  in one `restore:` line. The learning rate follows PPO's restore rule
-  ([CONFIG_PARAMS.md](CONFIG_PARAMS.md#hyperparameters-when-a-checkpoint-is-restored)); SAC keeps the checkpoint's.
-  SAC's temperature optimizer keeps the checkpoint's settings, except `fused`.
+- The settings, the weight decay and the learning rate are the config's, not the checkpoint's, for SAC's temperature
+  too. Rank 0 prints what that changes in `restore:` lines, except a new rate or decay of the central value network and
+  a new rate of SAC under `cosine`.
+- A learning rate that a schedule moves continues: PPO's `adaptive` and `linear` from the checkpoint's value
+  ([CONFIG_PARAMS.md](CONFIG_PARAMS.md#hyperparameters-when-a-checkpoint-is-restored)), SAC's `cosine` at the
+  checkpoint's update count, from the config's rate.
 - Every parameter keeps its step count and moments when the param groups change, from `adam` to `adamw` or back.
 - State of another update rule is not loaded: a checkpoint trained with `adam` and restored with `sgd` starts
   without optimizer state, and the `restore:` line says so.
@@ -83,30 +86,30 @@ Muon (Keller Jordan et al., [Muon: An optimizer for hidden layers in neural
 networks](https://kellerjordan.github.io/posts/muon/), [reference code](https://github.com/KellerJordan/Muon))
 replaces the momentum of each weight matrix by an approximation of the nearest semi-orthogonal matrix before it is
 applied. Its authors use it for hidden weight matrices and keep input layers, output heads, gains and biases on
-AdamW. `optimizer: muon` builds one optimizer object with two parts: Muon on every 2-D weight, and the auxiliary
-optimizer `aux` on everything else (biases, gains, convolutions, the stacked weights of the `flash_sac` critic).
-
-`exclude` moves 2-D weights to the auxiliary optimizer: regular expressions searched in the parameter names.
-Nothing is excluded by default, so name the input layers and the heads:
-
-| Network | `exclude` | Left on Muon |
-|---|---|---|
-| `actor_critic` (PPO), two or more hidden layers | `['\.(mu\|sigma\|value\|logits)\.', '_mlp\.0\.', 'rnn\.']`; with `d2rl` the first layer is `_mlp\.linears\.0\.` | `actor_mlp.2`, `critic_mlp.2`, ... |
-| `soft_actor_critic` (SAC), two hidden layers | actor `['^trunk\.[04]\.']`, critic `['^Q[12]\.[04]\.']`; with `normalization` the last layer is `6` (`5` with `norm_only_first_layer`), not `4` | `trunk.2`, `Q1.2`, `Q2.2` |
-| `flash_sac` actor | `['\.head\.', 'in_proj', 'encoder']` | `w1` and `w2` of the residual blocks |
-| `flash_sac` critic | use `critic_optimizer: adamw`: its weights are 3-D stacks | |
-
-Print the names with `[name for name, _ in agent.model.named_parameters()]` (SAC: `agent.model.sac_network.actor`
-and `.critic`). The start-up line says how many tensors each part got.
+AdamW. `optimizer: muon` does the same with one optimizer object: Muon on the hidden layers, the auxiliary optimizer
+`aux` on everything else. The start-up line says how many tensors each part got.
 
 ```yaml
 config:
-  optimizer:
-    name: muon
-    exclude: ['\.(mu|sigma|value|logits)\.', '_mlp\.0\.', 'rnn\.']
-    aux: {name: adamw, betas: [0.9, 0.95]}
+  optimizer: {name: muon, aux: {name: adamw, betas: [0.9, 0.95]}}
   weight_decay: 0.01
 ```
+
+The networks say which layers are hidden:
+
+| Network | On Muon |
+|---|---|
+| `actor_critic`, `resnet_actor_critic` (PPO), `soft_actor_critic` (SAC) | the linear layers of each MLP after the first; not the heads, recurrent layers and convolutions |
+| `flash_sac` actor | `w1` and `w2` of the residual blocks |
+| `flash_sac` critic | nothing, its weights are 3-D stacks: set `critic_optimizer: adamw` |
+
+- A network that leaves Muon nothing, such as MLPs with one hidden layer, stops the run at start.
+- In a network of your own, a module names its hidden layers in `hidden_weights`, for example
+  `hidden_weights = ('layer1.weight', 'layer2.weight')`. What no module names goes to `aux`, also when only a part of
+  the network is an MLP of this package. If no module has `hidden_weights`, Muon takes every 2-D weight.
+- `exclude` replaces the choice of the networks: Muon then takes every 2-D weight whose name none of the regular
+  expressions finds, and all of them with `exclude: []`. The names: `[name for name, _ in
+  agent.model.named_parameters()]` (SAC: `agent.model.sac_network.actor` and `.critic`).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -115,13 +118,14 @@ config:
 | `ns_steps` | `5` | Newton-Schulz iterations |
 | `adjust_lr_fn` | `match_rms_adamw` | Scale of the update. `match_rms_adamw` ([Muon is Scalable for LLM Training](https://arxiv.org/pdf/2502.16982)): about the size of an AdamW step, so one `learning_rate` serves both parts. `original`: the reference code's, which uses a learning rate of 0.02 |
 | `lr_scale` | `1.0` | Factor on the learning rate of the Muon weights only, and so on their weight decay per step |
-| `exclude` | none | Regular expressions on parameter names: 2-D weights for the auxiliary optimizer |
+| `exclude` | none | Regular expressions on parameter names: the 2-D weights for `aux`, instead of what the networks say |
 | `aux` | `adamw` | The auxiliary optimizer: a name or a mapping |
 
 Limits:
 
 - Convolution filters stay on the auxiliary optimizer (the reference code flattens them to 2-D).
-- Five iterations are 15 matrix products per weight and step, 32 GFLOP for one 1,024 x 1,024 weight.
+- Five iterations are 15 matrix products per weight and step, 32 GFLOP for one 1,024 x 1,024 weight. They run in
+  bfloat16 on a GPU that has it, as in the reference code, and in the weight's own precision elsewhere.
 - On several GPUs each rank computes them itself, and no weight is copied between ranks after the start of a run. The
   ranks stay equal only where the products give the same bits: do not mix GPU models in one run.
 
@@ -144,7 +148,10 @@ config:
 - The class is called as `Class(params, lr, **settings)`. A wrong setting stops the run at start with the class's own
   message. The algorithm's own values (PPO's `eps`, SAC's betas, `fused`) do not reach it.
 - Param groups, weight decay and restores work as for the built-in optimizers; its state is loaded into the same
-  class only.
+  class only. What the class keeps itself, such as a step count in its param groups, continues from the checkpoint. A
+  weight decay on a class without one (Rprop) stops the run at start.
+- A setting that needs state the checkpoint does not hold, such as `momentum` for an RMSprop that ran without, stops a
+  resumed run at its first step.
 - `step()` must need nothing but the gradients. LBFGS, SparseAdam and the schedule-free optimizers do not work here:
   each stops with an error, at start or at the first step. An optimizer for 2-D weights only, such as
   `torch.optim.Muon`, needs a registration with `matrices_only=True`.
@@ -172,9 +179,11 @@ config:
   or in a module of your own that the config names, `import_modules: [my_optimizers]` under `config:`. A name that is
   already registered is replaced; names are not case sensitive.
 - The factory is called as `factory(params, lr, **settings)`. `params` are param groups whose `params` are
-  `(name, tensor)` pairs. A torch optimizer class is a factory as it is.
+  `(name, tensor)` pairs. A torch optimizer class is a factory as it is. One registered as `adam` replaces the default
+  and gets what that gets: a plain list of tensors, under PPO with `weight_decay`; param groups when SAC sets a decay.
 - `settings`: the names the config may set, checked at start; `eps`, `betas` and `fused` in the list also receive the
   algorithm's own values. Without a list every setting goes to the factory unchecked.
 - `rule='adam'`: the optimizer keeps Adam's per-parameter state, so checkpoints move between the two. By default a
   state is loaded only into the optimizer of the same name.
-- `matrices_only=True`: the optimizer takes 2-D weights only, as Muon does, and `aux` updates the rest.
+- `matrices_only=True`: the optimizer takes 2-D weights only. It gets `exclude` and `aux` and the hidden layers, as
+  Muon does.

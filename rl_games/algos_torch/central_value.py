@@ -109,7 +109,8 @@ class CentralValueTrain(nn.Module):
         # default adam decays every parameter; the others decay weight tensors only
         try:
             self.optimizer = optimizers.build_optimizer(config.get('optimizer'), self.model, float(self.lr),
-                                                        self.weight_decay, decay_all=True, eps=1e-08, fused=True)
+                                                        self.weight_decay, adam_decays_all=True, eps=1e-08,
+                                                        fused=True)
         except ValueError as error:  # the learner has the same keys: say whose these are
             raise ValueError(f'central_value_config: {error}') from None
         self.frame = 0

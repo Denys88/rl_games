@@ -125,6 +125,8 @@ class NetworkBuilder:
             need_norm = True
             for unit in units:
                 layers.append(dense_func(in_size, unit))
+                # for optimizers.build_optimizer (muon): every layer but the first, which reads the input
+                layers[-1].hidden_weights = ('weight',) if len(layers) > 1 else ()
                 layers.append(self.activations_factory.create(activation))
                 in_size = unit
 

@@ -597,7 +597,7 @@ class A2CBase(BaseAlgorithm):
         others decay weight tensors only."""
         spec = self.config.get('optimizer')
         optimizer = optimizers.build_optimizer(spec, self.model, float(self.last_lr), self.weight_decay,
-                                               decay_all=True, eps=1e-08, fused=True)
+                                               adam_decays_all=True, eps=1e-08, fused=True)
         if not optimizers.is_default(spec) and self.global_rank == 0:
             print(f'PPO optimizer: {optimizers.describe(optimizer, self.weight_decay)}')
         return optimizer
@@ -1187,7 +1187,7 @@ class A2CBase(BaseAlgorithm):
         # no runtime state: the config wins over the values load_state_dict put back. The
         # critic's LR is its schedule's value at its epoch (set from the learner's on a restore
         # with set_epoch, see restore_epoch; else its own), from its configured LR
-        old_decay = optimizers.set_weight_decay(self.optimizer, self.weight_decay)
+        old_decay = optimizers.set_in_groups(self.optimizer, 'weight_decay', self.weight_decay)
         changes['weight_decay'] = replaced('weight_decay', float(self.weight_decay), old_decay)
         changes = [f"{key} {change}" for key, change in changes.items() if change]
         if changes and self.global_rank == 0:
@@ -1195,7 +1195,7 @@ class A2CBase(BaseAlgorithm):
             print("restore: the config changes the checkpoint's " + ", ".join(changes))
         if self.has_central_value:
             critic = self.central_value_net
-            optimizers.set_weight_decay(critic.optimizer, critic.weight_decay)
+            optimizers.set_in_groups(critic.optimizer, 'weight_decay', critic.weight_decay)
             for param_group in critic.optimizer.param_groups:
                 param_group['lr'] = critic.lr
 
@@ -1328,7 +1328,7 @@ class A2CBase(BaseAlgorithm):
                 self.scheduler.start_entropy_coef = new
         elif key == 'weight_decay':
             self.weight_decay = self.config['weight_decay'] = float(param_value)
-            optimizers.set_weight_decay(self.optimizer, self.weight_decay)
+            optimizers.set_in_groups(self.optimizer, 'weight_decay', self.weight_decay)
         elif key == 'kl_threshold':
             # kept on every rank; only rank 0 runs an adaptive scheduler
             self.kl_threshold = self.config['kl_threshold'] = float(param_value)
