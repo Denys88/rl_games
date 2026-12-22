@@ -1,11 +1,14 @@
 """`player.render: True` plays with every env, whether or not that env can open a window."""
 
+import inspect
+
 import gymnasium as gym
 import numpy as np
 import pytest
 
 from rl_games.algos_torch.players import PpoPlayerDiscrete
 from rl_games.common.gymnasium_vecenv import GymnasiumVecEnv, SyncVectorEnv
+from rl_games.common.player import window_renderer
 
 
 class ClassicEnv(gym.Env):
@@ -102,6 +105,15 @@ def test_a_wrapper_with_a_window_of_its_own_is_called():
     env = NoWindowEnv()
     play(ShowFrames(env))
     assert env.frames == ['human', 'human']
+
+
+def test_a_compiled_render_without_a_signature_is_called():
+    env = SimulatorEnv()
+    env.render = dir   # a builtin whose arguments Python cannot tell, like a method of a C++ simulator
+    with pytest.raises(ValueError):
+        inspect.signature(env.render)
+
+    assert window_renderer(env, {}) is env.render
 
 
 @pytest.mark.parametrize('env_type', [NoWindowEnv, NoRenderEnv])

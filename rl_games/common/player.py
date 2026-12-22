@@ -14,9 +14,16 @@ from rl_games.common import env_configurations
 from rl_games.algos_torch import model_builder, torch_ext
 
 
+def _parameters(function):
+    try:
+        return inspect.signature(function).parameters
+    except ValueError:   # compiled code does not have to tell its arguments
+        return {}
+
+
 def _takes_mode(render):
     """True for the render(mode=...) of old gym envs; Gymnasium envs get their mode when they are made."""
-    return any(p.name == 'mode' or p.kind is p.VAR_KEYWORD for p in inspect.signature(render).parameters.values())
+    return any(p.name == 'mode' or p.kind is p.VAR_KEYWORD for p in _parameters(render).values())
 
 
 def window_renderer(env, env_config):
@@ -24,7 +31,7 @@ def window_renderer(env, env_config):
     render = getattr(env, 'render', None)
     if render is not None:
         # a render(**kwargs) may only pass its arguments on: then the env inside has to take the mode too
-        if 'mode' in inspect.signature(render).parameters or (
+        if 'mode' in _parameters(render) or (
                 _takes_mode(render) and _takes_mode(getattr(getattr(env, 'unwrapped', env), 'render', render))):
             return lambda: render(mode='human')
         if not hasattr(env, 'render_mode'):

@@ -91,6 +91,16 @@ def test_exponents_are_read_at_every_level_and_names_are_left_alone():
                    "player": {"dir_to_monitor": "1e5"}}}
 
 
+def test_names_paths_and_ids_stay_text_in_the_env_config_too():
+    # an env of the user reads these; quotes in the YAML are gone by the time the config gets here
+    env_config = yaml.safe_load("{model_file: '7e3', asset_path: 1e2, log_dir: 2e2, task_id: '1e5', map_name: 3e1, "
+                                "7: 1e1, dt: 1e-3}")
+
+    assert read_exponents({"env_config": env_config}) == {"env_config": {
+        "model_file": "7e3", "asset_path": "1e2", "log_dir": "2e2", "task_id": "1e5", "map_name": "3e1",
+        7: 10, "dt": 0.001}}
+
+
 def test_ppo_trains_with_every_number_written_as_an_exponent(tmp_path):
     with open("rl_games/configs/ppo_cartpole.yaml") as f:
         doc = yaml.safe_load(f)

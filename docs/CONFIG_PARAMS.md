@@ -1,5 +1,12 @@
 # YAML Config Parameters
 
+## Numbers written with an exponent
+
+`1e-3`, `1e7` and `2.5e3` are read as numbers in the whole config, `env_config` included; a whole one
+becomes an int. PyYAML gives them as text, with or without quotes, so text that looks like such a number
+(`commit: '1234e56'`) becomes a number too. These stay text: `name`, `dir_to_monitor`, everything in
+`capability_manifest`, and keys that end in `_name`, `_dir`, `_path`, `_file` or `_id`.
+
 ## Top-level Parameters (under `params:`)
 
 ### `torch_threads`

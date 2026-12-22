@@ -196,6 +196,16 @@ def test_the_env_of_every_starcraft_config_steps(fake_starcraft):
     assert count > 50, 'found too few StarCraft configs; path wrong?'
 
 
+@pytest.mark.parametrize('env_name, stacked_state', [('smac', (2 * 48,)), ('smac_cnn', (2, 48))])
+def test_starcraft_as_a_single_agent_steps_with_stacked_frames(fake_starcraft, env_name, stacked_state):
+    worker = vecenv.RayWorker(env_name, {'name': '3m', 'frames': 2, 'central_value': True, 'as_single_agent': True})
+    assert worker.get_env_info()['observation_space'].shape == stacked_state
+    assert worker.reset().shape == stacked_state
+    assert worker.env.has_action_mask() and worker.get_action_mask().shape == (1, 3 * 5)
+    obs, reward, done, _ = worker.step(np.zeros(3, dtype=np.int64))
+    assert obs.shape == stacked_state and reward == 1.0 and not done
+
+
 class EndsAtTheLimit(gym.Env):
     observation_space = gym.spaces.Box(-1, 1, (1,), dtype=np.float32)
     action_space = gym.spaces.Discrete(2)
