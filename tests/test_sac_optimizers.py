@@ -7,6 +7,7 @@ what it changed, and keeps every parameter's step and moments across the param g
 of the registry trains; a captured update takes the fused Adam and AdamW only. Two ranks (gloo, CPU) stay identical
 with decay; fp16 training and a captured update are tested on CUDA. Muon is in tests/test_muon.py."""
 import copy
+import gc
 import os
 import sys
 
@@ -408,9 +409,20 @@ def test_fp16_trains_with_every_optimizer(spec):
     assert_fp16_trains(spec)
 
 
+@pytest.fixture
+def repeatable_updates():
+    """For the captured update below. With torch's default CUDA kernels two eager updates of one state differ by up to
+    1e-4. And a CUDA graph of an earlier agent that Python frees during a capture invalidates that capture."""
+    gc.collect()
+    before = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    yield
+    torch.use_deterministic_algorithms(before[0], warn_only=before[1])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
 @pytest.mark.parametrize('amp', [False, 'fp16'])
-def test_captured_update_with_fused_adamw_and_two_groups_matches_eager(amp):
+def test_captured_update_with_fused_adamw_and_two_groups_matches_eager(amp, repeatable_updates):
     """update_cuda_graph: the replayed update decays as the eager one, the LR schedule reaches both param groups,
     and a checkpoint with one group per optimizer restores into the two groups and is captured again."""
     from test_sac_cuda_graph import _restore, _snapshot, _state
