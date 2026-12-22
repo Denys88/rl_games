@@ -78,10 +78,10 @@ torch 2.13), and it adds startup time. It pays on large networks, about +2–3 %
 
 **Type:** string or mapping | **Default:** `adam` | **Applies:** PPO, the central value network (its own key in `central_value_config`), SAC
 
-A registered optimizer name (`adam`, `adamw`, `nadam`, `radam`, `sgd`), the import path of any other
+A registered optimizer name (`adam`, `adamw`, `nadam`, `radam`, `sgd`, `muon`), the import path of any other
 optimizer class (`torch.optim.RMSprop`), or a mapping `{name: ..., <settings>}` with either. The default builds the
 Adam each algorithm built before. With any other optimizer `weight_decay` acts on weight tensors only; PPO's default
-`adam` keeps its L2 term on every parameter. The settings, the param groups and what is refused are in
+`adam` keeps its L2 term on every parameter. The settings, the param groups, Muon and what is refused are in
 [OPTIMIZERS.md](OPTIMIZERS.md).
 
 ```yaml

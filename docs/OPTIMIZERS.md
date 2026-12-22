@@ -41,6 +41,7 @@ cuts an `sgd` rate of 0.03 to that. Set `max_lr` above `learning_rate`; rank 0 w
 | `nadam` | `torch.optim.NAdam` | `betas`, `eps`, `momentum_decay`, `decoupled_weight_decay` | an L2 term; decoupled with `decoupled_weight_decay: true` |
 | `radam` | `torch.optim.RAdam` | `betas`, `eps`, `decoupled_weight_decay` | an L2 term; decoupled with `decoupled_weight_decay: true` |
 | `sgd` | `torch.optim.SGD` | `momentum`, `dampening`, `nesterov` | an L2 term |
+| `muon` | Muon on the 2-D weights, an auxiliary optimizer on the rest | `momentum`, `nesterov`, `ns_steps`, `adjust_lr_fn`, `lr_scale`, `exclude`, `aux` | decoupled |
 
 PPO's `eps` of 1e-8, SAC's `actor_betas` and `critic_betas` and torch's fused implementation reach every optimizer
 that takes them. A setting in the mapping overrides them. `sgd` has no `fused`: after a first step that the gradient
@@ -76,6 +77,54 @@ scaler skipped, torch's fused SGD goes on with momentum buffers that nothing was
   resume on a release without this registry. Its groups hold torch's `param_names`, `no_decay` and, when the state
   is not Adam's, `rule`. These names are part of the checkpoint format.
 
+## Muon
+
+Muon (Keller Jordan et al., [Muon: An optimizer for hidden layers in neural
+networks](https://kellerjordan.github.io/posts/muon/), [reference code](https://github.com/KellerJordan/Muon))
+replaces the momentum of each weight matrix by an approximation of the nearest semi-orthogonal matrix before it is
+applied. Its authors use it for hidden weight matrices and keep input layers, output heads, gains and biases on
+AdamW. `optimizer: muon` builds one optimizer object with two parts: Muon on every 2-D weight, and the auxiliary
+optimizer `aux` on everything else (biases, gains, convolutions, the stacked weights of the `flash_sac` critic).
+
+`exclude` moves 2-D weights to the auxiliary optimizer: regular expressions searched in the parameter names.
+Nothing is excluded by default, so name the input layers and the heads:
+
+| Network | `exclude` | Left on Muon |
+|---|---|---|
+| `actor_critic` (PPO), two or more hidden layers | `['\.(mu\|sigma\|value\|logits)\.', '_mlp\.0\.', 'rnn\.']`; with `d2rl` the first layer is `_mlp\.linears\.0\.` | `actor_mlp.2`, `critic_mlp.2`, ... |
+| `soft_actor_critic` (SAC), two hidden layers | actor `['^trunk\.[04]\.']`, critic `['^Q[12]\.[04]\.']`; with `normalization` the last layer is `6` (`5` with `norm_only_first_layer`), not `4` | `trunk.2`, `Q1.2`, `Q2.2` |
+| `flash_sac` actor | `['\.head\.', 'in_proj', 'encoder']` | `w1` and `w2` of the residual blocks |
+| `flash_sac` critic | use `critic_optimizer: adamw`: its weights are 3-D stacks | |
+
+Print the names with `[name for name, _ in agent.model.named_parameters()]` (SAC: `agent.model.sac_network.actor`
+and `.critic`). The start-up line says how many tensors each part got.
+
+```yaml
+config:
+  optimizer:
+    name: muon
+    exclude: ['\.(mu|sigma|value|logits)\.', '_mlp\.0\.', 'rnn\.']
+    aux: {name: adamw, betas: [0.9, 0.95]}
+  weight_decay: 0.01
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `momentum` | `0.95` | `M <- momentum M + (1 - momentum) G` |
+| `nesterov` | `true` | Orthogonalize `(1 - momentum) G + momentum M` instead of `M` |
+| `ns_steps` | `5` | Newton-Schulz iterations |
+| `adjust_lr_fn` | `match_rms_adamw` | Scale of the update. `match_rms_adamw` ([Muon is Scalable for LLM Training](https://arxiv.org/pdf/2502.16982)): about the size of an AdamW step, so one `learning_rate` serves both parts. `original`: the reference code's, which uses a learning rate of 0.02 |
+| `lr_scale` | `1.0` | Factor on the learning rate of the Muon weights only, and so on their weight decay per step |
+| `exclude` | none | Regular expressions on parameter names: 2-D weights for the auxiliary optimizer |
+| `aux` | `adamw` | The auxiliary optimizer: a name or a mapping |
+
+Limits:
+
+- Convolution filters stay on the auxiliary optimizer (the reference code flattens them to 2-D).
+- Five iterations are 15 matrix products per weight and step, 32 GFLOP for one 1,024 x 1,024 weight.
+- On several GPUs each rank computes them itself, and no weight is copied between ranks after the start of a run. The
+  ranks stay equal only where the products give the same bits: do not mix GPU models in one run.
+
 ## Mixed precision and captured updates
 
 Every built-in works with `mixed_precision: fp16`. SAC's `update_cuda_graph` takes the fused `adam` and `adamw`
@@ -97,7 +146,8 @@ config:
 - Param groups, weight decay and restores work as for the built-in optimizers; its state is loaded into the same
   class only.
 - `step()` must need nothing but the gradients. LBFGS, SparseAdam and the schedule-free optimizers do not work here:
-  each stops with an error, at start or at the first step.
+  each stops with an error, at start or at the first step. An optimizer for 2-D weights only, such as
+  `torch.optim.Muon`, needs a registration with `matrices_only=True`.
 
 ## Registering an optimizer
 
@@ -127,3 +177,4 @@ config:
   algorithm's own values. Without a list every setting goes to the factory unchecked.
 - `rule='adam'`: the optimizer keeps Adam's per-parameter state, so checkpoints move between the two. By default a
   state is loaded only into the optimizer of the same name.
+- `matrices_only=True`: the optimizer takes 2-D weights only, as Muon does, and `aux` updates the rest.

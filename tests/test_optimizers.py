@@ -2,7 +2,7 @@
 mapping, the default adam as the algorithms built it, the param group layout, unknown names and settings, YAML
 numbers), the marks that keep a tensor from decaying, set_weight_decay and load_state (the config's settings,
 other layouts, other rules), a step after one the gradient scaler skipped, and docs/OPTIMIZERS.md against the
-registry."""
+registry. Muon and the combined optimizer are in tests/test_muon.py."""
 import copy
 import os
 import re
@@ -619,7 +619,7 @@ def optimizers_md():
 def config_settings(name):
     """The settings the config may give the optimizer ``name``."""
     entry = optimizers.OPTIMIZER_REGISTRY[name]
-    return entry.settings
+    return entry.settings + (('exclude', 'aux') if entry.matrices_only else ())
 
 
 def test_docs_list_every_builtin_with_its_settings():
@@ -637,7 +637,7 @@ def test_docs_examples_build():
     for block in re.findall(r'```python\n(.*?)```', text, re.S):  # the registration examples
         exec(block, {})
     blocks = re.findall(r'```yaml\n(.*?)```', text, re.S)
-    assert len(blocks) >= 3
+    assert len(blocks) >= 4
     for block in blocks:
         config = yaml.safe_load(block)['config']
         spec = config['optimizer']

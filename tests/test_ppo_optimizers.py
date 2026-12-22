@@ -4,7 +4,7 @@ The default is the Adam they built before (one param group, weight_decay on ever
 `central_value_config: optimizer`) picks another: weight tensors decay, biases and gains sit in a group marked
 no_decay that a restore, set_param and an in-process PBT transfer keep at 0. A restore keeps every parameter's
 state across the layouts and reports the weight decay it replaces. Every torch optimizer of the registry trains,
-on CUDA also with fp16 mixed precision."""
+on CUDA also with fp16 mixed precision. Muon is in tests/test_muon.py."""
 import copy
 import os
 

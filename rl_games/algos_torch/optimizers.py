@@ -1,7 +1,14 @@
 """Optimizers by name: a registry of factories and the one builder every algorithm calls. The config forms, the
-settings, which tensors decay and what a restore keeps are in docs/OPTIMIZERS.md."""
+settings, which tensors decay and what a restore keeps are in docs/OPTIMIZERS.md.
+
+Muon is written for this package after Keller Jordan, Yuchen Jin, Vlado Boza, Jiacheng You, Franz Cesista, Laker
+Newhouse and Jeremy Bernstein, "Muon: An optimizer for hidden layers in neural networks",
+https://kellerjordan.github.io/posts/muon/, the reference code https://github.com/KellerJordan/Muon (MIT licence,
+Copyright (c) 2024 Keller Jordan) and ``torch.optim.Muon``, which torch has from 2.9 (rl_games supports 2.7).
+"""
 import copy
 import importlib
+import math
 import re
 import warnings
 from collections.abc import Mapping
@@ -10,17 +17,20 @@ import torch
 
 
 class _Entry:
-    def __init__(self, factory, settings, rule):
-        self.factory, self.settings, self.rule = factory, settings, rule
+    def __init__(self, factory, settings, rule, matrices_only):
+        self.factory, self.settings, self.rule, self.matrices_only = factory, settings, rule, matrices_only
 
 
 # for scripts outside this package; the other functions serve the algorithms
-__all__ = ['register_optimizer', 'build_optimizer', 'load_state', 'set_weight_decay']
+__all__ = ['register_optimizer', 'build_optimizer', 'load_state', 'set_weight_decay', 'Muon']
 
 OPTIMIZER_REGISTRY = {}
 
+# settings of an optimizer for matrices only, read by the builder
+_MATRIX_SETTINGS = ('exclude', 'aux')
 
-def register_optimizer(name, factory, settings=None, rule=None):
+
+def register_optimizer(name, factory, settings=None, rule=None, matrices_only=False):
     """Register ``factory(params, lr, **settings) -> torch.optim.Optimizer`` under ``name``.
 
     ``params`` is what torch optimizers take: a list of tensors, or of param groups whose ``params`` are
@@ -29,11 +39,12 @@ def register_optimizer(name, factory, settings=None, rule=None):
     the algorithm (eps, betas, fused, where listed); None passes every config setting on unchecked and nothing
     else. ``rule``: the name of the update rule whose per-parameter state the optimizer keeps, when that is
     another registered optimizer's (``adamw`` keeps ``adam``'s): a checkpoint's state is loaded only into the
-    same rule.
+    same rule. ``matrices_only``: the optimizer takes 2-D tensors only, as Muon does; the builder gives it those
+    and builds the auxiliary optimizer of the ``aux`` setting for the rest.
     """
     # the config's name is lowercased (_parse), so the registered name and the rule are too
     OPTIMIZER_REGISTRY[name.lower()] = _Entry(factory, None if settings is None else tuple(settings),
-                                              (rule or name).lower())
+                                              (rule or name).lower(), matrices_only)
 
 
 # PyYAML reads a float as a string when its mantissa has no dot or its exponent no sign: 1e-6, 2e1, 1.0e6
@@ -62,7 +73,9 @@ def _parse(spec):
         return spec if _is_path(spec) else spec.lower(), {}
     if not isinstance(spec, Mapping) or 'name' not in spec:
         raise ValueError(f"optimizer must be a name or a mapping with 'name', got {spec!r}")
-    settings = {key: number(value) for key, value in spec.items() if key != 'name'}
+    # exclude holds patterns and aux a spec of its own, parsed where it is used
+    settings = {key: value if key in _MATRIX_SETTINGS else number(value) for key, value in spec.items()
+                if key != 'name'}
     return _parse(str(spec['name']))[0], settings
 
 
@@ -80,7 +93,7 @@ def _imported(path):
         factory = getattr(importlib.import_module(module), name)
     except (ImportError, AttributeError, ValueError) as error:  # ValueError: no module before the class
         raise ValueError(f'optimizer {path!r} cannot be imported: {error}') from error
-    return _Entry(factory, None, f'{module}.{name}'.lower())
+    return _Entry(factory, None, f'{module}.{name}'.lower(), False)
 
 
 def _entry(name, settings):
@@ -91,10 +104,11 @@ def _entry(name, settings):
         raise ValueError(f"unknown optimizer {name!r}; registered: {', '.join(sorted(OPTIMIZER_REGISTRY))}. Any other "
                          f"class goes by its import path, for example torch.optim.RMSprop")
     if entry.settings is not None:
-        unknown = sorted(set(settings) - set(entry.settings))
+        allowed = entry.settings + (_MATRIX_SETTINGS if entry.matrices_only else ())
+        unknown = sorted(set(settings) - set(allowed))
         if unknown:
             raise ValueError(f"optimizer {name!r} has no setting {', '.join(unknown)}; it takes: "
-                             f"{', '.join(entry.settings)}. Learning rate and weight decay have their own config keys")
+                             f"{', '.join(allowed)}. Learning rate and weight decay have their own config keys")
     elif {'lr', 'weight_decay'} & set(settings):  # the param groups carry both: a value given here would do nothing
         raise ValueError(f"optimizer {name!r} takes no lr or weight_decay here. Learning rate and weight decay have "
                          f"their own config keys")
@@ -170,10 +184,10 @@ def build_optimizer(spec, module, lr, weight_decay=0.0, decay_all=False, **hints
     ``decay_all``: under the default ``adam`` every parameter decays in one group, as PPO has always built it.
 
     A parameter that a submodule names in ``fixed_norm`` (its norm is set again by a projection after every
-    step) does not decay under any optimizer.
+    step) does not decay under any optimizer, and stays on the optimizer it would have had.
     """
     name, settings = _parse(spec)
-    _entry(name, settings)
+    entry = _entry(name, settings)
     if not isinstance(weight_decay, (int, float)) or not weight_decay >= 0:  # not >=: nan too
         raise ValueError(f'weight decay must be a number >= 0, got {weight_decay!r}')
     named = list(module.named_parameters())
@@ -183,11 +197,37 @@ def build_optimizer(spec, module, lr, weight_decay=0.0, decay_all=False, **hints
     else:
         decay, _ = split_decay(module)
         decaying = {n for n, _ in decay} - _marked(module, 'fixed_norm')
-        optimizer = _construct(name, settings, _groups(named, decaying, weight_decay), lr, hints)
-        if weight_decay > 0 and 'weight_decay' not in optimizer.defaults:
-            # a torch optimizer keeps the group key and never reads it (Rprop)
-            warnings.warn(f'{type(optimizer).__name__} has no weight_decay setting: the weight decay '
-                          f'{weight_decay:g} is written to its param groups and not applied')
+        members, own = [], named
+        if entry.matrices_only:
+            settings = dict(settings)
+            exclude = settings.pop('exclude', None) or ()
+            try:
+                patterns = [re.compile(pattern) for pattern in ([exclude] if isinstance(exclude, str) else exclude)]
+            except (re.error, TypeError) as error:
+                raise ValueError(f'optimizer {name!r}: exclude {exclude!r} must be regular expressions: {error}')
+            aux = settings.pop('aux', None)  # a key that is present without a value is the default too
+            try:
+                aux_name, aux_settings = _parse('adamw' if aux is None else aux)
+                aux_entry = _entry(aux_name, aux_settings)
+            except ValueError as error:  # the messages of the optimizer itself: say they are about aux
+                raise ValueError(f'optimizer {name!r}: aux: {error}') from None
+            if aux_entry.matrices_only:
+                raise ValueError(f"optimizer {name!r}: aux must be an optimizer for every tensor, got {aux_name!r}")
+            matrices = [(n, p) for n, p in decay if p.ndim == 2 and not any(r.search(n) for r in patterns)]
+            if not matrices:
+                raise ValueError(f"optimizer {name!r}: the network has no 2-D parameter left for it (exclude: "
+                                 f"{[r.pattern for r in patterns]})")
+            taken = {n for n, _ in matrices}
+            members.append(_construct(name, settings, _groups(matrices, decaying, weight_decay), lr, hints))
+            own = [pair for pair in named if pair[0] not in taken]
+            name, settings = aux_name, aux_settings
+        if own:
+            members.append(_construct(name, settings, _groups(own, decaying, weight_decay), lr, hints))
+        optimizer = members[0] if len(members) == 1 else Combined(members)
+        for member in members:  # a torch optimizer keeps the group key and never reads it (Rprop)
+            if weight_decay > 0 and 'weight_decay' not in member.defaults:
+                warnings.warn(f'{type(member).__name__} has no weight_decay setting: the weight decay '
+                              f'{weight_decay:g} is written to its param groups and not applied')
     optimizer._named_parameters = named
     # the state the constructor made (torch's Adagrad makes one): load_state puts it back where it drops a saved
     # state by rule, in place of what training has made of it since
@@ -209,13 +249,27 @@ def set_weight_decay(optimizer, weight_decay):
     return replaced
 
 
+def _members(optimizer):
+    return getattr(optimizer, 'optimizers', None) or [optimizer]
+
+
 def describe(optimizer, weight_decay):
-    """'AdamW, weight decay 0.01 on 4 of 10 tensors (9,216 of 9,638 values)' for the start-up line.
-    ``weight_decay`` is the config's: on a network where no tensor takes it the line says '0.01 on 0 of 12 tensors'."""
+    """'AdamW, weight decay 0.01 on 4 of 10 tensors (9,216 of 9,638 values)' for the start-up line; a combined
+    optimizer names each member with its tensors first. ``weight_decay`` is the config's: on a network where no
+    tensor takes it the line says '0.01 on 0 of 12 tensors'."""
+    def count(params):
+        return f"{len(params)} tensor{'' if len(params) == 1 else 's'} ({sum(p.numel() for p in params):,} values)"
+
     groups = optimizer.param_groups
+    members = _members(optimizer)
+    if len(members) > 1:
+        kind = ', '.join(f"{type(m).__name__} on {count([p for g in m.param_groups for p in g['params']])}"
+                         for m in members) + ';'
+    else:
+        kind = f'{type(optimizer).__name__},'
     decayed = [p for group in groups if group.get('weight_decay', 0) > 0 for p in group['params']]
     every = [p for group in groups for p in group['params']]
-    return (f'{type(optimizer).__name__}, weight decay {weight_decay:g} on {len(decayed)} of {len(every)} tensors '
+    return (f'{kind} weight decay {weight_decay:g} on {len(decayed)} of {len(every)} tensors '
             f'({sum(p.numel() for p in decayed):,} of {sum(p.numel() for p in every):,} values)')
 
 
@@ -229,9 +283,10 @@ def check_captured_update(optimizer, key='optimizer'):
     """
     adam = type(optimizer) in (torch.optim.Adam, torch.optim.AdamW)
     if not adam or not all(group.get('fused') for group in optimizer.param_groups):
+        got = ' + '.join(type(member).__name__ for member in _members(optimizer))
         raise ValueError(
             f"update_cuda_graph needs {key}: adam or adamw (torch's fused implementation), got "
-            f"{type(optimizer).__name__}{' with fused off' if adam else ''}: a captured update is replayed "
+            f"{got}{' with fused off' if adam else ''}: a captured update is replayed "
             f"without its host code, and only the fused Adam and AdamW read the learning rate and the gradient "
             f"scaler's skip decision on the device. Turn update_cuda_graph off for this optimizer")
 
@@ -240,7 +295,7 @@ def check_captured_update(optimizer, key='optimizer'):
 _NOT_SETTINGS = ('params', 'param_names', 'lr', 'weight_decay', 'no_decay', 'rule', 'capturable')
 
 # rules whose per-parameter state tensors have the parameter's shape: a restore checks it
-_SHAPED_RULES = ('adam', 'nadam', 'radam', 'sgd')
+_SHAPED_RULES = ('adam', 'nadam', 'radam', 'sgd', 'muon')
 
 
 def load_state(optimizer, saved):
@@ -252,7 +307,7 @@ def load_state(optimizer, saved):
     replace. A setting that differs from the checkpoint's gets a note. The per-parameter state is matched by
     parameter name, or by position for a state without names (one group in module order, as the default layout
     saves it, or the optimizer's own layout), so a state saved under another layout loads. State saved by
-    another rule (Adam's moments for SGD) is not loaded: that parameter starts with what the optimizer's
+    another rule (Adam's moments for a Muon matrix) is not loaded: that parameter starts with what the optimizer's
     constructor made for it, if anything, and a note says so.
     """
     named = getattr(optimizer, '_named_parameters', None)
@@ -281,6 +336,7 @@ def load_state(optimizer, saved):
                          f"this network has {len(named)} parameter tensors, in groups of "
                          f"{[len(group['params']) for group in groups]}")
 
+    owner = {id(group): type(member).__name__ for member in _members(optimizer) for group in member.param_groups}
     state, new_groups, dropped, changed, index = {}, [], {}, [], 0
     for group in groups:
         rule = group.get('rule', 'adam')
@@ -298,7 +354,7 @@ def load_state(optimizer, saved):
             entry = saved['state'].get(i)
             saved_rule = group_of[i].get('rule', 'adam')
             if entry is not None and saved_rule != rule:
-                key = (saved_rule, type(optimizer).__name__)
+                key = (saved_rule, owner[id(group)])
                 dropped[key] = dropped.get(key, 0) + 1
                 # what the optimizer's constructor made, if anything: not the state of an optimizer that has stepped
                 entry = copy.deepcopy(optimizer._built_state.get(id(param))) or None
@@ -341,6 +397,146 @@ def _plain(value):
     return tuple(value) if isinstance(value, list) else value
 
 
+class Combined(torch.optim.Optimizer):
+    """Several optimizers over disjoint parameters as one optimizer object.
+
+    ``param_groups`` lists the members' groups in order, as the same dicts, so a learning rate written to a group
+    reaches its member; the per-parameter state is one dict shared with the members. state_dict, load_state_dict,
+    zero_grad and GradScaler.step then work as for any optimizer. step() steps every member.
+    """
+
+    def __init__(self, optimizers):
+        self.optimizers = list(optimizers)
+        self._sizes = [len(optimizer.param_groups) for optimizer in self.optimizers]
+        super().__init__([group for optimizer in self.optimizers for group in optimizer.param_groups], {})
+        for optimizer in self.optimizers:
+            self.state.update(optimizer.state)  # some optimizers create their state in the constructor (Adagrad)
+            optimizer.state = self.state
+
+    def __getstate__(self):
+        return {**super().__getstate__(), 'optimizers': self.optimizers, '_sizes': self._sizes}
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        start = 0
+        for optimizer, size in zip(self.optimizers, self._sizes):
+            # load_state_dict installs new group dicts and a new state dict: hand each member its own groups and
+            # its own entries (Adagrad's __setstate__ reads the first entry it is given), then share the dict again
+            groups = self.param_groups[start:start + size]
+            own = {p: self.state[p] for group in groups for p in group['params'] if p in self.state}
+            optimizer.__setstate__({'state': own, 'param_groups': groups})
+            optimizer.state = self.state
+            start += size
+
+    def add_param_group(self, param_group):
+        if len(self.param_groups) == sum(self._sizes):
+            raise NotImplementedError('add the param group to the member optimizer that should update it')
+        super().add_param_group(param_group)
+
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for optimizer in self.optimizers:
+            optimizer.step()
+        return loss
+
+
+_NS_COEFFICIENTS = (3.4445, -4.7750, 2.0315)
+
+
+def orthogonalize(matrix, steps=5, eps=1e-7):
+    """An approximation of the nearest semi-orthogonal matrix, U V^T for the SVD U S V^T of ``matrix``.
+
+    Newton-Schulz iteration in the matrix's own dtype: after the division by the Frobenius norm the singular
+    values are in [0, 1], and each step maps a singular value x to a x + b x^3 + c x^5. The write-up chose the
+    coefficients for the largest slope at zero whose iterates stay near 1 (it names [0.7, 1.3]) instead of
+    converging to it. Five steps send every singular value above 0.002 of the Frobenius norm into [0.68, 1.21];
+    smaller ones get part of the way (0.001 to 0.47).
+    """
+    a, b, c = _NS_COEFFICIENTS
+    tall = matrix.shape[0] > matrix.shape[1]
+    x = matrix.T if tall else matrix  # the Gram matrix below is the smaller of the two
+    # the central value network steps inside the autocast region of its forward pass: these products stay out of it
+    with torch.autocast(matrix.device.type, enabled=False):
+        x = x / (x.norm() + eps)
+        for _ in range(steps):
+            gram = x @ x.T
+            x = a * x + (b * gram + c * (gram @ gram)) @ x
+    return x.T if tall else x
+
+
+def _muon_scale(adjust_lr_fn, shape):
+    rows, cols = shape
+    if adjust_lr_fn == 'original':  # the reference code: unit spectral norm, more for tall matrices
+        return math.sqrt(max(1.0, rows / cols))
+    return 0.2 * math.sqrt(max(rows, cols))  # match_rms_adamw: an exactly semi-orthogonal update has RMS 0.2 lr
+
+
+class Muon(torch.optim.Optimizer):
+    """Muon for 2-D parameters: momentum whose update is orthogonalized before it is applied.
+
+    For a matrix W with gradient G: M <- momentum M + (1 - momentum) G; the update is
+    (1 - momentum) G + momentum M with ``nesterov``, else M; O = orthogonalize(update, ns_steps);
+    W <- W (1 - lr weight_decay) - lr scale O, with lr = the group's ``lr`` times ``lr_scale``.
+
+    ``adjust_lr_fn`` sets ``scale`` from the shape (rows, cols). ``match_rms_adamw`` (default here):
+    0.2 sqrt(max(rows, cols)), the rule of "Muon is Scalable for LLM Training" (arXiv 2502.16982) under the
+    name torch.optim.Muon gives it. It makes the update about the size of an AdamW step (RMS 0.2 lr for an
+    exactly semi-orthogonal update), so one learning rate and one schedule serve the matrices and the auxiliary
+    optimizer. ``original``: sqrt(max(1, rows / cols)), the reference code's, with the learning rate in units of
+    the update's spectral norm (the reference uses 0.02 there; raise ``lr_scale`` to get it from an Adam rate).
+    """
+
+    def __init__(self, params, lr, momentum=0.95, nesterov=True, ns_steps=5, weight_decay=0.0,
+                 adjust_lr_fn='match_rms_adamw', lr_scale=1.0):
+        if adjust_lr_fn not in ('match_rms_adamw', 'original'):
+            raise ValueError(f"muon adjust_lr_fn must be 'match_rms_adamw' or 'original', got {adjust_lr_fn!r}")
+        if isinstance(momentum, (str, bool)) or not 0.0 <= momentum < 1.0:
+            raise ValueError(f'muon momentum must be a number in [0, 1), got {momentum!r}')
+        if not isinstance(nesterov, bool):
+            raise ValueError(f'muon nesterov must be true or false, got {nesterov!r}')
+        if (isinstance(ns_steps, (str, bool)) or not math.isfinite(ns_steps) or int(ns_steps) != ns_steps
+                or ns_steps < 1):
+            raise ValueError(f'muon ns_steps must be an integer >= 1, got {ns_steps!r}')
+        if isinstance(lr_scale, (str, bool)) or not 0 < lr_scale < math.inf:
+            raise ValueError(f'muon lr_scale must be a number > 0, got {lr_scale!r}')
+        defaults = {'lr': lr, 'momentum': float(momentum), 'nesterov': nesterov, 'ns_steps': int(ns_steps),
+                    'weight_decay': weight_decay, 'adjust_lr_fn': adjust_lr_fn, 'lr_scale': float(lr_scale)}
+        super().__init__(params, defaults)
+
+    def add_param_group(self, param_group):
+        super().add_param_group(param_group)
+        for p in self.param_groups[-1]['params']:
+            if p.ndim != 2:
+                del self.param_groups[-1]  # a refused group must not stay: step() would run over it
+                raise ValueError(f'Muon takes 2-D parameters, got one of shape {tuple(p.shape)}')
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = float(group['lr']) * group['lr_scale']
+            momentum = group['momentum']
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                state = self.state[p]
+                if 'momentum_buffer' not in state:
+                    state['momentum_buffer'] = torch.zeros_like(p)
+                buffer = state['momentum_buffer']
+                buffer.lerp_(p.grad, 1 - momentum)
+                update = p.grad.lerp(buffer, momentum) if group['nesterov'] else buffer
+                update = orthogonalize(update, group['ns_steps'])
+                p.mul_(1 - lr * group['weight_decay'])
+                p.add_(update, alpha=-lr * _muon_scale(group['adjust_lr_fn'], p.shape))
+        return loss
+
+
 # every optimizer but the default adam is built over param groups that carry their own weight_decay, so
 # torch's defaults for it (0.01 in AdamW) never apply
 register_optimizer('adam', torch.optim.Adam, settings=('betas', 'eps', 'fused'))
@@ -350,3 +546,5 @@ register_optimizer('radam', torch.optim.RAdam, settings=('betas', 'eps', 'decoup
 # never fused: when the gradient scaler skips the first step, torch's fused SGD keeps momentum buffers it allocated
 # and never wrote, and the next step reads them (https://github.com/pytorch/pytorch/issues/201615)
 register_optimizer('sgd', torch.optim.SGD, settings=('momentum', 'dampening', 'nesterov'))
+register_optimizer('muon', Muon, settings=('momentum', 'nesterov', 'ns_steps', 'adjust_lr_fn', 'lr_scale'),
+                   matrices_only=True)

@@ -5,7 +5,7 @@ the biases, the normalization gains and the flash_sac weights that are re-projec
 name, on the default and the flash_sac networks). A restore keeps the config's decay and optimizer settings, says
 what it changed, and keeps every parameter's step and moments across the param group layouts. Every torch optimizer
 of the registry trains; a captured update takes the fused Adam and AdamW only. Two ranks (gloo, CPU) stay identical
-with decay; fp16 training and a captured update are tested on CUDA."""
+with decay; fp16 training and a captured update are tested on CUDA. Muon is in tests/test_muon.py."""
 import copy
 import os
 import sys
