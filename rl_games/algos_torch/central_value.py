@@ -362,7 +362,8 @@ class CentralValueTrain(nn.Module):
             'obs': obs_batch,
             'actions': actions_batch,
             'seq_length': self.seq_length,
-            'dones': dones_batch
+            'dones': dones_batch,
+            'is_train': True
         }
         if self.is_rnn:
             batch_dict['rnn_states'] = batch['rnn_states']
