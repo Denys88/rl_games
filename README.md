@@ -180,7 +180,7 @@ Explore RL Games quick and easily in colab notebooks:
 
 ## Installation
 
-For maximum training performance, PyTorch >= 2.2 with CUDA is recommended.
+PyTorch 2.11 or newer is required, with CUDA for maximum training performance.
 
 ```bash
 pip install rl-games
@@ -443,7 +443,7 @@ Additional environment supported properties and functions
 
 * Requirements and packaging:
   * Gymnasium only: `gym`, the cule and diambra integrations and `OldGymWrapper` are removed (#335, #376). `GymnasiumVecEnv` runs Gymnasium vector envs and custom env creators, including dict observations, seeds, terminal observations and time limits (#386, #408, #409, #416). With `next_step` autoreset, the reset-only step is left out of PPO batches, the SAC replay and the player's statistics (#356, #362, #424).
-  * Python 3.11 to 3.14, torch 2.7 or newer, numpy 1.26 or 2.x. torch 2.16, which removed `torch.jit.script`, is supported (#462).
+  * Python 3.11 to 3.14, torch 2.11 or newer, numpy 1.26 or 2.x. torch 2.16, which removed `torch.jit.script`, is supported (#462).
   * Poetry and `setup.py` are replaced by `pyproject.toml` with uv, and `uv.lock` is committed (#343, #355).
   * EnvPool 1.2.6 on Python 3.12 and newer, 1.2.5 on Python 3.11 (#351, #375).
 * Changed defaults and behaviour. Check these before comparing runs with 1.6.x:
