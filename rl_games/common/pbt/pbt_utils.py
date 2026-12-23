@@ -424,7 +424,7 @@ def remove_iterations_above(policy_dir, iteration) -> list[int]:
 
 
 # the networks of a learner checkpoint: the actor-critic with its normalizers, the central value net
-_NETWORK_KEYS = ("model", "assymetric_vf_nets")
+_NETWORK_KEYS = ("model", "assymetric_vf_nets", "actor", "critic", "critic_target")
 
 
 def _check_finite_weights(state, what) -> None:
