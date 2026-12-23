@@ -321,9 +321,7 @@ class CentralValueTrain(nn.Module):
             if self.config.get('freeze_critic', False):
                 break
             for i in range(len(self.dataset)):
-                # Use mixed precision for training
-                with torch_ext.autocast(self.amp_dtype):
-                    loss += self.train_critic(self.dataset[i])
+                loss += self.train_critic(self.dataset[i])
 
         avg_loss = loss / (self.mini_epoch * self.num_minibatches)
 
@@ -371,12 +369,13 @@ class CentralValueTrain(nn.Module):
         if self.is_rnn:
             batch_dict['rnn_states'] = batch['rnn_states']
 
-        res_dict = self.train_model()(batch_dict)
-
-        values = res_dict['values']
-        loss = self.calc_loss(
-            value_preds_batch, values, returns_batch, rnn_masks_batch
-        )
+        # mixed precision for the forward pass and the loss only: the optimizer steps outside it, as the learner's
+        with torch_ext.autocast(self.amp_dtype):
+            res_dict = self.train_model()(batch_dict)
+            values = res_dict['values']
+            loss = self.calc_loss(
+                value_preds_batch, values, returns_batch, rnn_masks_batch
+            )
 
         # Efficiently clear gradients
         self.optimizer.zero_grad(set_to_none=True)

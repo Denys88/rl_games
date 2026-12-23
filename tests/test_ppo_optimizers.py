@@ -12,6 +12,7 @@ import pytest
 import torch
 import yaml
 
+from rl_games.algos_torch import torch_ext
 from rl_games.torch_runner import Runner
 from tests.test_central_value_bootstrap import HORIZON, NUM_ENVS
 from tests.test_central_value_restore import _CheckpointEnv
@@ -59,6 +60,23 @@ def train(agent, epochs=3):
     for _ in range(epochs):
         agent.train_epoch()
     return agent
+
+
+def test_the_central_value_network_steps_its_optimizer_outside_autocast(tmp_path, monkeypatch):
+    """As the learner does: inside it, matrix products of an optimizer's step come back in half precision. The forward
+    pass runs under the critic's own precision."""
+    monkeypatch.setattr(torch_ext, 'autocast',
+                        lambda dtype: torch.autocast('cpu', enabled=dtype is not None, dtype=dtype))
+    agent = make_agent(tmp_path, central_value={})
+    critic, seen = agent.central_value_net, []
+    assert critic.amp_dtype is None and agent.amp_dtype is None
+    critic.amp_dtype = torch.bfloat16
+    critic.model.register_forward_pre_hook(lambda *_: seen.append(('forward', torch.is_autocast_enabled('cpu'))))
+    critic.optimizer.register_step_pre_hook(lambda *_: seen.append(('step', torch.is_autocast_enabled('cpu'))))
+    agent.prepare_dataset(agent.play_steps())
+    seen.clear()
+    critic.train_net()
+    assert set(seen) == {('forward', True), ('step', False)}
 
 
 def decays(optimizer):

@@ -13,6 +13,9 @@ config:
   weight_decay: 0.01        # PPO. SAC: actor_weight_decay, critic_weight_decay
 ```
 
+Every weight decay is 0 by default: `adamw` without one trains exactly as `adam` (torch's own default of 0.01 is not
+used).
+
 ```yaml
 config:
   optimizer: {name: adam, eps: 1.0e-5}   # the epsilon of OpenAI's PPO code (baselines); the default is 1e-8
@@ -103,7 +106,7 @@ The networks say which layers are hidden:
 | `flash_sac` actor | `w1` and `w2` of the residual blocks |
 | `flash_sac` critic | nothing, its weights are 3-D stacks: set `critic_optimizer: adamw` |
 
-- A network that leaves Muon nothing, such as MLPs with one hidden layer, stops the run at start.
+- A network that leaves Muon nothing, such as MLPs with one hidden layer or none, stops the run at start.
 - In a network of your own, a module names its hidden layers in `hidden_weights`, for example
   `hidden_weights = ('layer1.weight', 'layer2.weight')`. What no module names goes to `aux`, also when only a part of
   the network is an MLP of this package. If no module has `hidden_weights`, Muon takes every 2-D weight.
@@ -176,7 +179,8 @@ config:
 ```
 
 - Register before the agent is created: next to `env_configurations.register` in the script that starts the runner,
-  or in a module of your own that the config names, `import_modules: [my_optimizers]` under `config:`. A name that is
+  or in a module of your own that the config names, `import_modules: [my_optimizers]` under `config:` (Python must find
+  it: next to `runner.py`, installed, or on `PYTHONPATH`; the current folder is not searched). A name that is
   already registered is replaced; names are not case sensitive.
 - The factory is called as `factory(params, lr, **settings)`. `params` are param groups whose `params` are
   `(name, tensor)` pairs. A torch optimizer class is a factory as it is. One registered as `adam` replaces the default

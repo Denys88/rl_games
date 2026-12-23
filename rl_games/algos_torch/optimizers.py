@@ -11,6 +11,7 @@ import copy
 import importlib
 import inspect
 import math
+import numbers
 import re
 import warnings
 from collections import namedtuple
@@ -175,8 +176,9 @@ def build_optimizer(spec, module, lr, weight_decay=0.0, adam_decays_all=False, *
     """
     name, settings = _parse(spec)
     entry = _entry(name, settings)
-    if not isinstance(weight_decay, (int, float)) or not weight_decay >= 0:  # not >=: nan too
+    if not isinstance(weight_decay, numbers.Real) or not weight_decay >= 0:  # not >=: nan too
         raise ValueError(f'weight decay must be a number >= 0, got {weight_decay!r}')
+    module = getattr(module, '_orig_mod', module)  # of torch.compile: a checkpoint holds the model's own names
     named = list(module.named_parameters() if isinstance(module, torch.nn.Module) else module)
     if name == 'adam' and (adam_decays_all or weight_decay == 0):
         extra = {'weight_decay': weight_decay} if adam_decays_all else {}
@@ -207,7 +209,8 @@ def build_optimizer(spec, module, lr, weight_decay=0.0, adam_decays_all=False, *
             if not matrices:
                 raise ValueError(f'optimizer {name!r} has no weight to update here (exclude: {exclude}). Without '
                                  f'exclude it takes the 2-D weights of hidden layers (in an MLP the layers after the '
-                                 f'first), with exclude: [] every 2-D weight')
+                                 f'first), with exclude: [] every 2-D weight. A network without any needs '
+                                 f'another optimizer (SAC: critic_optimizer: adamw)')
             taken = {n for n, _ in matrices}
             rest = [pair for pair in named if pair[0] not in taken]
             members = [member(name, settings, matrices)]
@@ -405,7 +408,7 @@ def orthogonalize(matrix, steps=5, eps=1e-7):
     a, b, c = 3.4445, -4.7750, 2.0315
     tall = matrix.shape[0] > matrix.shape[1]
     x = matrix.T if tall else matrix  # the Gram matrix below is the smaller of the two
-    # the central value network steps inside the autocast region of its forward pass: these products stay out of it
+    # a caller may step inside an autocast region: these products stay out of it
     with torch.autocast(matrix.device.type, enabled=False):
         x = x / (x.norm() + eps)
         if x.device.type == 'cuda' and torch.cuda.is_bf16_supported(including_emulation=False):

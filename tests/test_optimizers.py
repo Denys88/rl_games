@@ -8,6 +8,7 @@ import os
 import re
 import types
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -197,6 +198,11 @@ def test_a_construction_error_names_the_optimizer_and_its_settings(spec, message
             build_optimizer(spec, network(), 1e-3, weight_decay)
 
 
+@pytest.mark.parametrize('weight_decay', [np.float32(0.01), np.int64(0)])
+def test_weight_decay_may_be_a_numpy_number(weight_decay):
+    build_optimizer(None, network(), 1e-3, weight_decay, adam_decays_all=True)
+
+
 @pytest.mark.parametrize('weight_decay', [-0.01, float('nan'), 'much', [0.01], None])
 def test_weight_decay_must_be_a_number_from_zero(weight_decay):
     for spec in ('adamw', None):
@@ -384,7 +390,7 @@ def test_set_in_groups_returns_what_it_replaced_and_keeps_the_marked_groups_at_z
     assert optimizers.set_in_groups(default, 'weight_decay', 0.01) == [0]
     # the learning rate goes to every group; one that comes back from a 32-bit tensor is not a change
     assert optimizers.set_in_groups(optimizer, 'lr', 3e-4) == [1e-3]
-    optimizer.param_groups[1]['lr'] = torch.tensor(3e-4)
+    optimizer.param_groups[0]['lr'], optimizer.param_groups[1]['lr'] = torch.tensor(3e-4), float(torch.tensor(3e-4))
     assert optimizers.set_in_groups(optimizer, 'lr', 3e-4) == []
     assert [g['lr'] for g in optimizer.param_groups] == [3e-4, 3e-4]
 
@@ -472,12 +478,18 @@ def test_a_learning_rate_saved_as_a_tensor_is_loaded_as_a_number():
     _, saved_optimizer = stepped('adamw')
     saved = copy.deepcopy(saved_optimizer.state_dict())
     for group in saved['param_groups']:
-        group['lr'] = torch.tensor(3e-4)
+        group.update(lr=torch.tensor(3e-4), capturable=True)
     for spec in ('adamw', 'radam', 'sgd'):
         optimizer = build_optimizer(spec, network(), 1e-2, 0.01)
-        load_state(optimizer, saved)
+        assert not [note for note in load_state(optimizer, saved) if 'capturable' in note]
         assert all(type(group['lr']) is float for group in optimizer.param_groups)
         assert optimizer.param_groups[0]['lr'] == pytest.approx(3e-4)
+
+
+def test_an_optimizer_built_after_torch_compile_saves_the_names_of_the_model():
+    module = network()
+    saved = copy.deepcopy(build_optimizer('adamw', torch.compile(module), 1e-3, 0.01).state_dict())
+    load_state(build_optimizer('adamw', module, 1e-3, 0.01), saved)
 
 
 def test_load_state_does_not_load_the_state_of_another_rule():

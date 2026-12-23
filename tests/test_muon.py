@@ -108,8 +108,8 @@ def test_rows_that_have_decayed_to_nothing_stay_out_of_the_products():
 @pytest.mark.parametrize('device, region', [('cpu', torch.bfloat16), pytest.param(
     'cuda', torch.float16, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA'))])
 def test_an_autocast_region_does_not_change_the_iteration(device, region):
-    """PPO's central value network steps its optimizer inside the autocast region of mixed_precision. The iteration is
-    32-bit on the CPU and bfloat16 on CUDA, which moves the result by about 1 %."""
+    """The agents step outside autocast, a user's script may step inside it. The iteration is 32-bit on the CPU and
+    bfloat16 on CUDA, which moves the result by about 1 %."""
     matrix = torch.randn(24, 64, generator=torch.Generator().manual_seed(0))
     expected = orthogonalize(matrix.to(device))
     with torch.autocast(device, dtype=region):
@@ -591,10 +591,20 @@ def test_the_mlp_builders_name_the_layers_after_the_first(options, hidden):
         longer = torch.nn.Sequential(*mlp.children(), torch.nn.Linear(8, 2))
         assert group_names(build_optimizer('muon', longer, 1e-3), longer)[0] == hidden
     compiled = torch.compile(mlp)
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')  # the wrapper shows the names of the module in it as its own
-        optimizer = build_optimizer('muon', compiled, 1e-3)
-    assert group_names(optimizer, compiled)[0] == [f'_orig_mod.{name}' for name in hidden]
+    for module, prefix in ((compiled, '_orig_mod.'), (torch.nn.Sequential(compiled), '0._orig_mod.')):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')  # the wrapper shows the names of the module in it as its own
+            optimizer = build_optimizer('muon', module, 1e-3)
+        assert group_names(optimizer, module)[0] == [prefix + name for name in hidden]
+
+
+@pytest.mark.parametrize('d2rl', [False, True])
+def test_an_mlp_without_layers_leaves_muon_nothing(d2rl):
+    """units: [], as the minigrid configs have it: the heads after it are not hidden layers."""
+    network = torch.nn.Sequential(NetworkBuilder.BaseNetwork()._build_mlp(6, [], 'elu', torch.nn.Linear, d2rl=d2rl),
+                                  torch.nn.Linear(6, 2))
+    with pytest.raises(ValueError, match='has no weight to update here'):
+        build_optimizer('muon', network, 1e-3)
 
 
 @pytest.mark.parametrize('spec', [EVERY_MATRIX, {'name': 'muon', 'exclude': [r'\.(mu|value)\.'],
