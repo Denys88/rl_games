@@ -287,8 +287,10 @@ def get_mean_var_with_masks(values, masks):
     sum_mask = masks.sum().clamp(min=1.0)
     values_mask = values * masks
     values_mean = values_mask.sum() / sum_mask
-    min_sqr = ((((values_mask)**2)/sum_mask).sum() - ((values_mask/sum_mask).sum())**2)
-    values_var = min_sqr * sum_mask / (sum_mask - 1).clamp(min=1.0)
+    # squared distances from the mean: E[x^2] - E[x]^2 cancels in float32 when the
+    # values are nearly equal, and a negative variance turns the advantages into NaN
+    centered = (values_mask - values_mean) * masks
+    values_var = (centered * centered).sum() / (sum_mask - 1).clamp(min=1.0)
     return values_mean, values_var
 
 def get_mean_std_with_masks(values, masks):
