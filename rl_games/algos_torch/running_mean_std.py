@@ -1,15 +1,13 @@
-from rl_games.algos_torch import torch_ext
 import torch
 import torch.nn as nn
-import numpy as np
-from typing import Dict, Optional, Tuple
+from typing import Dict
 
 
 def _running_stats_dtype():
     # MPS doesn't support float64. On a CUDA-less Mac the only accelerator
-    # is MPS, so default the running-stat buffers to float32 there. JIT
-    # scripting freezes buffer dtypes at script time, so this has to be
-    # decided in __init__ rather than inside _apply.
+    # is MPS, so default the running-stat buffers to float32 there. This is
+    # decided in __init__ rather than inside _apply: a scripted copy of the
+    # module (torch below 2.16) freezes buffer dtypes at script time.
     if not torch.cuda.is_available() and getattr(torch.backends, 'mps', None) is not None \
             and torch.backends.mps.is_available():
         return torch.float32
@@ -26,21 +24,16 @@ class RunningMeanStd(nn.Module):
 
         self.norm_only = norm_only
         self.per_channel = per_channel
+        # axis: what the batch moments reduce over. stats_view: the shape in which the statistics
+        # broadcast over a batch.
         if per_channel:
-            if len(self.insize) == 3:
-                self.axis = [0, 2, 3]
-            elif len(self.insize) == 2:
-                self.axis = [0, 2]
-            elif len(self.insize) == 1:
-                self.axis = [0]
-            else:
-                # Fallback or error?
-                # e.g. raise ValueError(f"Unexpected insize length: {len(self.insize)}")
-                self.axis = [0]
-            in_size = self.insize[0]
+            in_size = insize[0]
+            self.axis = [0] + list(range(2, len(insize) + 1))
+            self.stats_view = [in_size] + [1] * (len(insize) - 1)
         else:
-            self.axis = [0]
             in_size = insize
+            self.axis = [0]
+            self.stats_view = list(insize)
 
         dtype = _running_stats_dtype()
         self.register_buffer("running_mean", torch.zeros(in_size, dtype=dtype))
@@ -58,65 +51,54 @@ class RunningMeanStd(nn.Module):
         # larger init_count turns that jump into a damped update.
         self.register_buffer("count", torch.full((), int(init_count), dtype=torch.int64))
 
-    def _update_mean_var_count_from_moments(self, mean, var, count, batch_mean, batch_var, batch_count:int):
-        # count is int64; cast to the float dtype for arithmetic only.
-        count_f = count.to(mean.dtype)
-        tot_count_f = count_f + batch_count
+    def update_stats(self, input: torch.Tensor):
+        """Update the running moments without producing a normalized batch.
 
-        delta = batch_mean - mean
-        new_mean = mean + delta * batch_count / tot_count_f
-        m_a = var * count_f
-        m_b = batch_var * batch_count
-        M2 = m_a + m_b + delta**2 * count_f * batch_count / tot_count_f
-        new_var = M2 / tot_count_f
-        new_count = count + batch_count
-        return new_mean, new_var, new_count
+        The buffers are written in place: a CUDA graph (torch_compile: 'reduce-overhead') reads them
+        at a fixed address, and a buffer replaced by the graph's own output would be overwritten by
+        the next run."""
+        n = input.size(0)
+        if n == 0:
+            return
+        input = input.detach()
+        # one pass over the batch for both moments, along the channel axis
+        var, mean = torch.var_mean(input, dim=self.axis, correction=0)
 
-    def forward(self, input, denorm:bool=False, mask:Optional[torch.Tensor]=None):
-        if self.training and input.size(0) > 0:
-            if mask is not None:
-                mean, var = torch_ext.get_mean_var_with_masks(input, mask)
-            else:
-                mean = input.mean(self.axis) # along channel axis
-                var = input.var(self.axis, unbiased=False)
+        # Welford's merge of two sample sets, with w = n / (count + n):
+        #   new_mean = mean + w * delta,  new_var = var + w * (batch_var - var + delta * (batch_mean - new_mean))
+        self.count += n
+        total = self.count.to(self.running_mean.dtype)
+        delta = mean - self.running_mean
+        self.running_mean.addcdiv_(delta, total, value=n)
+        shift = (var - self.running_var).addcmul_(delta, mean - self.running_mean)
+        self.running_var.addcdiv_(shift, total, value=n)
 
-            self.running_mean, self.running_var, self.count = self._update_mean_var_count_from_moments(
-                self.running_mean,
-                self.running_var,
-                self.count,
-                mean,
-                var,
-                input.size(0)
-            )
+    def forward(self, input, denorm: bool = False):
+        if self.training:
+            self.update_stats(input)
 
-        # change shape
-        if self.per_channel:
-            if len(self.insize) == 3:
-                current_mean = self.running_mean.view([1, self.insize[0], 1, 1]).expand_as(input)
-                current_var = self.running_var.view([1, self.insize[0], 1, 1]).expand_as(input)
-            elif len(self.insize) == 2:
-                current_mean = self.running_mean.view([1, self.insize[0], 1]).expand_as(input)
-                current_var = self.running_var.view([1, self.insize[0], 1]).expand_as(input)
-            elif len(self.insize) == 1:
-                current_mean = self.running_mean.view([1, self.insize[0]]).expand_as(input)
-                current_var = self.running_var.view([1, self.insize[0]]).expand_as(input)
-            else:
-                current_mean = self.running_mean
-                current_var = self.running_var
-        else:
-            current_mean = self.running_mean
-            current_var = self.running_var
+        # The stats keep their own size through the casts and sqrt; the output operations
+        # broadcast them over the batch and spatial axes.
+        current_mean = self.running_mean.view(self.stats_view)
+        current_var = self.running_var.view(self.stats_view)
 
-        # get output
+        # get output. The first operation of each branch makes a new tensor; the ones after it work
+        # in place on that tensor, never on `input`. Same numbers and gradients as the out-of-place
+        # expression, with one allocation of the batch's size where there were three.
+        std = torch.sqrt(current_var.float() + self.epsilon)
         if denorm:
-            y = torch.clamp(input, min=-5.0, max=5.0)
-            y = torch.sqrt(current_var.float() + self.epsilon)*y + current_mean.float()
+            # Under autocast the value head can return half precision. Match
+            # the original fp32 promotion before scaling, using a fresh tensor.
+            if input.dtype == torch.float16 or input.dtype == torch.bfloat16:
+                y = input.float().clamp_(min=-5.0, max=5.0)
+            else:
+                y = torch.clamp(input, min=-5.0, max=5.0)
+            y.mul_(std).add_(current_mean.float())
         else:
             if self.norm_only:
-                y = input / torch.sqrt(current_var.float() + self.epsilon)
+                y = input / std
             else:
-                y = (input - current_mean.float()) / torch.sqrt(current_var.float() + self.epsilon)
-                y = torch.clamp(y, min=-5.0, max=5.0)
+                y = torch.sub(input, current_mean.float()).div_(std).clamp_(min=-5.0, max=5.0)
         return y
 
 
