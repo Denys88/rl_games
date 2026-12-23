@@ -3,7 +3,6 @@ the owner record each member's rank 0 renews at every iteration boundary and che
 the exit record of a normal end, and a population that ends with its first member to
 finish (`stop_with_first`). CPU only; os.execv is captured."""
 
-import datetime
 import errno
 import os
 import socket
@@ -23,7 +22,7 @@ from rl_games.common.pbt import PbtAlgoObserver, PbtCfg, pbt_utils
 from rl_games.common.pbt.pbt_cfg import settings_hash
 from tests.test_critical_fixes import make_cartpole_runner
 from tests.test_pbt_decisions import decisions, load_yaml, member
-from tests.test_pbt import free_port, leave_rank
+from tests.test_pbt import enter_cpu_rank, leave_rank, spawn_cpu_ranks
 from tests.test_pbt_learner_api import _CpuConfig
 from tests.test_pbt_records import (INTERVAL, LR, Algo, decide, execs, member_dir, report,  # noqa: F401
                                     restore_environ)
@@ -646,12 +645,8 @@ def test_only_a_fresh_launch_over_a_reused_workspace_removes_an_earlier_runs_mar
 def _stop_rank(rank, world_size, port, workdir):
     """One rank of a 2-rank CartPole member (gloo, DDP on CPU) of a population that has finished:
     rank 0's stop_fn ends training on both ranks after epoch 1. Results: <workdir>/rank<r>.pt."""
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
+    enter_cpu_rank(rank, world_size, port)
     import torch.distributed as dist
-    dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
-                            timeout=datetime.timedelta(seconds=60))
-    dist.init_process_group = lambda *args, **kwargs: None   # the learner asks for NCCL: the group is up
-    torch.cuda.set_device = lambda *args: None                # setup_multi_gpu pins the rank's GPU
     observer, agent = cartpole(workdir, 1, max_epochs=10, distributed=True, multi_gpu=True)
     reasons = []
     after_train = observer.after_train
@@ -663,10 +658,9 @@ def _stop_rank(rank, world_size, port, workdir):
 
 
 def test_two_ranks_stop_together_when_rank_0_sees_the_marker(tmp_path):
-    import torch.multiprocessing as mp
     observer, agent = cartpole(tmp_path / "probe", 1, max_epochs=10, multi_gpu=False)
     finished(tmp_path, observer.cfg, max_epochs=10, max_frames=agent.max_frames)
-    mp.spawn(_stop_rank, args=(2, free_port(), str(tmp_path)), nprocs=2, join=True)
+    spawn_cpu_ranks(_stop_rank, str(tmp_path))
     r0, r1 = (torch.load(tmp_path / f"rank{rank}.pt", weights_only=False) for rank in (0, 1))
     assert r0 == r1 == {"epoch": 1, "reasons": ["stop_fn"]}
     assert exit_reason(tmp_path, 1) == "stop_fn"
