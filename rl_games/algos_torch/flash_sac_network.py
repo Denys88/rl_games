@@ -84,8 +84,9 @@ class UnitBatchNorm(nn.Module):
             with torch.no_grad():
                 n = x.shape[1]
                 # running var gets the unbiased batch variance, as torch batch norm does
-                self.running_mean.lerp_(mean.squeeze(1).float(), self.momentum)
-                self.running_var.lerp_(var.squeeze(1).float() * (n / max(n - 1, 1)), self.momentum)
+                self.running_mean.lerp_(mean.squeeze(1).to(self.running_mean.dtype), self.momentum)
+                self.running_var.lerp_(var.squeeze(1).to(self.running_var.dtype) * (n / max(n - 1, 1)),
+                                       self.momentum)
         else:
             mean, var = self.running_mean.unsqueeze(1), self.running_var.unsqueeze(1)
         return (x - mean) * torch.rsqrt(var + self.eps) * self.weight.unsqueeze(-2) + self.bias.unsqueeze(-2)
