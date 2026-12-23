@@ -6,7 +6,7 @@ import torch.nn as nn
 
 from rl_games.algos_torch.d2rl import D2RLNet
 from rl_games.algos_torch.sac_helper import SquashedNormal
-from rl_games.common.layers.recurrent import GRUWithDones, LSTMWithDones
+from rl_games.common.layers.recurrent import GRUWithDones, LSTMWithDones, RnnWithDones
 from rl_games.common.layers.value import TwoHotEncodedValue, DefaultValue
 from rl_games.algos_torch.spatial_softmax import SpatialSoftArgmax
 
@@ -103,6 +103,13 @@ class NetworkBuilder:
 
         def _noisy_dense(self, inputs, units):
             return layers.NoisyFactorizedLinear(inputs, units)
+
+        def _run_rnn(self, rnn, input, states, dones, obs_dict):
+            bptt_len = obs_dict.get('bptt_len', 0)
+            # not for a subclass with a forward of its own, which need not know final_states
+            if obs_dict.get('is_train', False) and type(rnn).forward is RnnWithDones.forward:
+                return rnn(input, states, dones, bptt_len, final_states=False)
+            return rnn(input, states, dones, bptt_len)
 
         def _build_rnn(self, name, input, units, layers):
             if name == 'identity':
@@ -360,7 +367,6 @@ class A2CBuilder(NetworkBuilder):
             obs = obs_dict['obs']
             states = obs_dict.get('rnn_states', None)
             dones = obs_dict.get('dones', None)
-            bptt_len = obs_dict.get('bptt_len', 0)
 
             if self.has_cnn:
                 # for obs shape 4
@@ -407,8 +413,8 @@ class A2CBuilder(NetworkBuilder):
                     else:
                         a_states = states[:2]
                         c_states = states[2:]
-                    a_out, a_states = self.a_rnn(a_out, a_states, dones, bptt_len)
-                    c_out, c_states = self.c_rnn(c_out, c_states, dones, bptt_len)
+                    a_out, a_states = self._run_rnn(self.a_rnn, a_out, a_states, dones, obs_dict)
+                    c_out, c_states = self._run_rnn(self.c_rnn, c_out, c_states, dones, obs_dict)
 
                     a_out = a_out.transpose(0, 1)
                     c_out = c_out.transpose(0, 1)
@@ -487,7 +493,7 @@ class A2CBuilder(NetworkBuilder):
                     if dones is not None:
                         dones = dones.reshape(num_seqs, seq_length, -1)
                         dones = dones.transpose(0, 1)
-                    out, states = self.rnn(out, states, dones, bptt_len)
+                    out, states = self._run_rnn(self.rnn, out, states, dones, obs_dict)
                     out = out.transpose(0, 1)
                     out = out.contiguous().reshape(out.size()[0] * out.size()[1], -1)
 
@@ -816,7 +822,6 @@ class A2CResnetBuilder(NetworkBuilder):
                 obs = obs.permute((0, 3, 1, 2))
 
             dones = obs_dict.get('dones', None)
-            bptt_len = obs_dict.get('bptt_len', 0)
             states = obs_dict.get('rnn_states', None)
 
             out = obs
@@ -849,7 +854,7 @@ class A2CResnetBuilder(NetworkBuilder):
                 if dones is not None:
                     dones = dones.reshape(num_seqs, seq_length, -1)
                     dones = dones.transpose(0, 1)
-                out, states = self.rnn(out, states, dones, bptt_len)
+                out, states = self._run_rnn(self.rnn, out, states, dones, obs_dict)
                 out = out.transpose(0, 1)
                 out = out.contiguous().reshape(out.size()[0] * out.size()[1], -1)
 

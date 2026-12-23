@@ -382,11 +382,7 @@ class SACAgent(BaseAlgorithm):
             return
         lr = base_lr * schedulers.cosine_lr_factor(step, self.lr_warmup_steps, self.lr_decay_steps,
                                                    self.lr_end_factor)
-        for group in optimizer.param_groups:
-            if torch.is_tensor(group['lr']):
-                group['lr'].fill_(lr)  # device LR read by a captured step
-            else:
-                group['lr'] = lr
+        sac_helper.set_lr(optimizer, lr)
 
     def _build_replay_buffer(self, config):
         """VectorizedReplayBuffer (default), or with replay_memory_efficient the ring that reads next obs
