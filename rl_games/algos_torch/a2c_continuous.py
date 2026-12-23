@@ -1,5 +1,5 @@
 from rl_games.common import a2c_common
-from rl_games.algos_torch import torch_ext
+from rl_games.algos_torch import sac_helper, torch_ext
 
 from rl_games.algos_torch import central_value
 from rl_games.common import common_losses
@@ -83,7 +83,54 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
 
         self.has_value_loss = self.use_experimental_cv or not self.has_central_value
         self.symmetry_loss_coef, self._symmetry_maps = self._init_symmetry_loss(self.config.get('symmetry_loss'))
+        if self.config.get('update_cuda_graph', False):
+            self._init_cuda_graph()
         self.algo_observer.after_init(self)
+
+    def _init_cuda_graph(self):
+        """update_cuda_graph: capture the gradient step of a minibatch once in a CUDA graph and replay it."""
+        compile_cfg = self.config.get('torch_compile', False)
+        mode = compile_cfg.get('mode') if isinstance(compile_cfg, dict) else compile_cfg
+        refused = [reason for reason, applies in (
+            ('without a CUDA device', torch.device(self.ppo_device).type != 'cuda'),
+            ('with multi_gpu', self.multi_gpu),
+            ('with a recurrent network', self.is_rnn),
+            ('with dict observations', isinstance(self.obs_shape, dict)),
+            ('with mixed_precision fp16 (bf16 works)', self.scaler.is_enabled()),
+            ('with schedule_entropy, which changes a captured number at every step', self._linear_entropy),
+            (f'with torch_compile {mode}, which captures graphs of its own', mode in ('reduce-overhead', 'max-autotune')),
+            (f'with {type(self).__name__}, which has its own calc_gradients',
+             type(self).calc_gradients is not A2CAgent.calc_gradients),
+        ) if applies]
+        if refused:
+            raise ValueError(f"update_cuda_graph does not work {', '.join(refused)}")
+        self.graph_step = sac_helper.CudaGraphStep(self._captured_step, int(self.config.get('update_cuda_graph_warmup', 3)))
+
+    def _captured_step(self, batch, branch):
+        out = self._gradient_step(batch)
+        out.update({f'aux/{name}': loss[0] for name, loss in self.aux_loss_dict.items()})
+        return out
+
+    def _captured_values(self, batch):
+        """What a graph keeps as it was at the capture: Python numbers, the inputs, the weights it trains."""
+        return (self.optimizer, self.e_clip, self.critic_coef, self.entropy_coef, self.bounds_loss_coef, self.grad_norm,
+                self.symmetry_loss_coef, self.clip_value, *batch,
+                *(v for group in self.optimizer.param_groups for k, v in group.items() if k not in ('params', 'lr')),
+                *((p.requires_grad, p.data_ptr()) for p in self.model.parameters()))
+
+    def _replayed_gradient_step(self, input_dict):
+        batch = {k: v for k, v in input_dict.items() if k != 'dones' and v is not None}
+        if self._captured_values(batch) != self._graph_values:   # set_param, PBT, a restore, an observer
+            sac_helper.make_capturable(self.optimizer, self.ppo_device)
+            self._graph_lrs = [group['lr'] for group in self.optimizer.param_groups]
+            self._graph_values = self._captured_values(batch)
+            self.graph_step.reset()
+        for group, lr in zip(self.optimizer.param_groups, self._graph_lrs):
+            if group['lr'] is not lr:   # somebody wrote a number: the graph reads the tensor
+                group['lr'] = lr.fill_(float(group['lr']))
+        out = self.graph_step(batch, None)
+        self.aux_loss_dict = {k[len('aux/'):]: [v] for k, v in out.items() if k.startswith('aux/')}
+        return out
 
     def update_epoch(self):
         self.epoch_num += 1
@@ -149,15 +196,9 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         loss = a_loss + 0.5 * c_loss * self.critic_coef - entropy * self.entropy_coef + b_loss * bounds_coef
         return loss, a_loss, c_loss, entropy, b_loss, sum_mask
 
-    def calc_gradients(self, input_dict):
-        """Compute gradients needed to step the networks of the algorithm.
-
-        Core algo logic is defined here
-
-        Args:
-            input_dict (:obj:`dict`): Algo inputs as a dict.
-
-        """
+    def _gradient_step(self, input_dict):
+        """Forward, losses, backward and the optimizer step on one minibatch; returns tensors for the schedule and the
+        logs. With update_cuda_graph it is captured: device work only, nothing may read a value back to the host."""
         value_preds_batch = input_dict['old_values']
         old_action_log_probs_batch = input_dict['old_logp_actions']
         advantage = input_dict['advantages']
@@ -166,9 +207,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         return_batch = input_dict['returns']
         actions_batch = input_dict['actions']
         obs_batch = input_dict['obs']
-        obs_batch = self._preproc_obs(obs_batch)
 
-        lr_mul = 1.0
         curr_e_clip = self.e_clip
 
         batch_dict = {
@@ -241,17 +280,41 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                 # mean over VALID rows only: dividing by numel() understates
                 # KL by the invalid fraction and biases adaptive LR upward
                 kl_dist = (kl_dist * rnn_masks).sum() / rnn_masks.sum().clamp(min=1.0)
+
+        out = {'a_loss': a_loss, 'c_loss': c_loss, 'entropy': entropy, 'b_loss': b_loss, 'kl': kl_dist,
+               'mu': mu, 'sigma': sigma, 'neglogp': action_log_probs}
+        # a subclass may have no bounds loss (None or 0)
+        return {k: v.detach() for k, v in out.items() if torch.is_tensor(v)}
+
+    def calc_gradients(self, input_dict):
+        """Compute gradients needed to step the networks of the algorithm.
+
+        The step itself is `_gradient_step`; what is measured after it (the KL of the step, the diagnostics) follows.
+
+        Args:
+            input_dict (:obj:`dict`): Algo inputs as a dict.
+
+        """
+        input_dict = {**input_dict, 'obs': self._preproc_obs(input_dict['obs'])}
+        step = self._gradient_step if self.graph_step is None else self._replayed_gradient_step
+        out = step(input_dict)
+        mu, sigma, kl_dist = out['mu'], out['sigma'], out['kl']
         self.kl_schedule_value = kl_dist
 
+        lr_mul = 1.0
+        curr_e_clip = self.e_clip
+        old_mu_batch, old_sigma_batch = input_dict['mu'], input_dict['sigma']
+        actions_batch = input_dict['actions']
+        rnn_masks = input_dict.get('rnn_masks', None)
         diag_batch = {
-            'values': value_preds_batch,
-            'returns': return_batch,
-            'new_neglogp': action_log_probs,
-            'old_neglogp': old_action_log_probs_batch,
+            'values': input_dict['old_values'],
+            'returns': input_dict['returns'],
+            'new_neglogp': out['neglogp'],
+            'old_neglogp': input_dict['old_logp_actions'],
             'masks': rnn_masks,
             'mu': mu,
             'sigma': sigma,
-            'advantages': advantage,
+            'advantages': input_dict['advantages'],
             'actions': actions_batch,
         }
         measure_step = getattr(self, 'kl_schedule_source', 'reference') == 'optimizer_step'
@@ -275,7 +338,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                 for buffer in module.buffers(recurse=False)
             ]
             # the model normalises obs in place in its input dict: rebuild it
-            post_dict = {'is_train': True, 'prev_actions': actions_batch, 'obs': obs_batch}
+            post_dict = {'is_train': True, 'prev_actions': actions_batch, 'obs': input_dict['obs']}
             try:
                 with torch.no_grad(), torch_ext.autocast(self.amp_dtype):
                     post = self.model(post_dict)
@@ -290,7 +353,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                 # Same observations and normalizer state on both sides:
                 # unlike reference KL, this responds to the step just taken.
                 # Direction matches policy_kl(new_policy, old_policy).
-                step_kl = torch_ext.policy_kl(post_mu, post_sigma, mu.detach().float(), sigma.detach().float(), False)
+                step_kl = torch_ext.policy_kl(post_mu, post_sigma, mu.float(), sigma.float(), False)
                 if rnn_masks is None:
                     self.kl_schedule_value = step_kl.mean()
                 else:
@@ -298,13 +361,13 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                     self.kl_schedule_value = (step_kl * masks).sum() / masks.sum().clamp(min=1.0)
             if log_post_step:
                 # Preserve the historical diagnostic's pre||post direction.
-                diag_batch['kl_step'] = torch_ext.policy_kl(mu.detach().float(), sigma.detach().float(), post_mu, post_sigma, False)
+                diag_batch['kl_step'] = torch_ext.policy_kl(mu.float(), sigma.float(), post_mu, post_sigma, False)
                 diag_batch['kl_post_ref'] = torch_ext.policy_kl(post_mu, post_sigma, old_mu_batch.float(), old_sigma_batch.float(), False)
         self.diagnostics.mini_batch(self, diag_batch, curr_e_clip, 0)
 
-        self.train_result = (a_loss, c_loss, entropy,
+        self.train_result = (out['a_loss'], out['c_loss'], out['entropy'],
             kl_dist, self.last_lr, lr_mul,
-            mu.detach(), sigma.detach(), b_loss)
+            mu, sigma, out.get('b_loss'))
 
     def _init_symmetry_loss(self, cfg):
         """Opt-in mirror-consistency loss on the policy mean (rsl-rl's mirror loss).

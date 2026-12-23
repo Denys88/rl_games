@@ -25,7 +25,7 @@ HORIZON = 3 * EP_LEN  # several episode boundaries per env per rollout
 NUM_ENVS = 4
 
 
-def _ppo_params(num_envs=NUM_ENVS, env_info=None, rnn=False, **config_overrides):
+def _ppo_params(num_envs=NUM_ENVS, env_info=None, rnn=False, model='continuous_a2c_logstd', **config_overrides):
     network = {
         'name': 'actor_critic', 'separate': False,
         'space': {'continuous': {
@@ -60,7 +60,7 @@ def _ppo_params(num_envs=NUM_ENVS, env_info=None, rnn=False, **config_overrides)
         else:
             config[k] = v
     return {'algo': {'name': 'a2c_continuous'},
-            'model': {'name': 'continuous_a2c_logstd'},
+            'model': {'name': model},
             'network': network,
             'config': config}
 
@@ -86,6 +86,9 @@ class _TorchEnvAdapter:
         return None
 
     def set_env_state(self, state):
+        pass
+
+    def set_train_info(self, *args, **kwargs):
         pass
 
 

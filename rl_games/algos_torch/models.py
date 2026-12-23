@@ -488,7 +488,7 @@ class NormalTanhDistribution:
 
     def create_dist(self, loc, scale):
         scale = (F.softplus(scale) + self._min_std) * self._var_scale
-        return torch.distributions.Normal(loc=loc, scale=scale)
+        return torch.distributions.Normal(loc=loc, scale=scale, validate_args=False)
 
     def sample_no_postprocessing(self, loc, scale):
         dist = self.create_dist(loc, scale)

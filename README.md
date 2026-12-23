@@ -469,6 +469,8 @@ Additional environment supported properties and functions
   * Triton kernel for GAE, used when Triton is installed; `RLG_NO_TRITON=1` turns it off (#346, #358).
   * SAC: multi-GPU data-parallel training (`multi_gpu: True`), FlashSAC options, CUDA-graph updates (`update_cuda_graph`) and the replay buffer in checkpoints (`save_replay_buffer`) (#340, #395, #396). MuJoCo results are in [docs/SAC_BENCHMARKS.md](docs/SAC_BENCHMARKS.md).
   * PPO options: `mixed_precision: fp16` and `bf16`, `sigma_parametrization` (`exp`, `softplus`, `linear`), `min_sigma`, `max_sigma`, `logstd_bounds`, `kl_reference`, `kl_schedule_source` and `lr_multiplier`; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md) (#360, #362, #381, #383, #422).
+  * `update_cuda_graph` for continuous PPO: the gradient step is captured in a CUDA graph and replayed, with the same result. On an env that takes no time, an epoch with 8,192 to 16,384 envs is 1.1 to 1.5 times as fast, and 1.1 to 1.6 times with `torch_compile` in both runs; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md).
+  * Recurrent policies and critics: episodes that start inside a training sequence usually no longer cost one LSTM or GRU call per step. The peak GPU memory of an RNN pass grows: 1.3 to 1.8 times with 256 or 512 units, about 3 times with 64 or 128, and more when the input is wider than the RNN. If the GPU runs out of memory, use a smaller `minibatch_size`. A training forward returns no RNN states.
   * `stop_fn`: a custom stop callback for training (#350).
   * `capability_manifest`: a config block stored in checkpoints and restored on load (#366).
   * `DiscretizeActions` wrapper: a Box action space as a tuple of Discrete spaces (#361).

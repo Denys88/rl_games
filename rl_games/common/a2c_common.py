@@ -8,7 +8,7 @@ from rl_games.common import vecenv
 
 from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
-from rl_games.algos_torch import torch_ext
+from rl_games.algos_torch import sac_helper, torch_ext
 from rl_games.common import schedulers
 from rl_games.common.config_counts import config_count
 from rl_games.common.experience import ExperienceBuffer
@@ -585,6 +585,8 @@ class A2CBase(BaseAlgorithm):
 
         self.soft_aug = config['features'].get('soft_augmentation', None)
         self.aux_loss_dict = {}
+        self.graph_step = None   # update_cuda_graph (continuous PPO)
+        self._graph_values = None
 
     def trancate_gradients_and_step(self):
         if self.multi_gpu:
@@ -731,8 +733,7 @@ class A2CBase(BaseAlgorithm):
             self.entropy_coef = sync_tensor[1].item()
 
         self.last_lr = lr
-        for param_group in self.optimizer.param_groups:
-            param_group['lr'] = lr
+        sac_helper.set_lr(self.optimizer, lr)
 
         # if self.has_central_value:
         #    self.central_value_net.update_lr(lr)
@@ -1010,7 +1011,8 @@ class A2CBase(BaseAlgorithm):
         state = self.get_weights()
         state['epoch'] = self.epoch_num
         state['frame'] = self.frame
-        state['optimizer'] = self.optimizer.state_dict()
+        captured = self.graph_step is not None
+        state['optimizer'] = sac_helper.plain_state_dict(self.optimizer) if captured else self.optimizer.state_dict()
         if self.scaler.is_enabled():
             state['scaler'] = self.scaler.state_dict()
 
@@ -1075,7 +1077,10 @@ class A2CBase(BaseAlgorithm):
             if set_epoch:
                 self.central_value_net.restore_epoch(int(weights['epoch']))
 
-        self.optimizer.load_state_dict(weights['optimizer'])
+        # whether Adam is fused is this run's choice, not the checkpoint's (up to 1.6.1 it was not)
+        own = {k: v for k, v in self.optimizer.param_groups[0].items() if k == 'fused'}
+        groups = [{**group, **own} for group in weights['optimizer']['param_groups']]
+        self.optimizer.load_state_dict({**weights['optimizer'], 'param_groups': groups})
         if 'scaler' in weights and self.scaler.is_enabled():
             self.scaler.load_state_dict(weights['scaler'])
             self._last_scale = self.scaler.get_scale()
@@ -1097,6 +1102,7 @@ class A2CBase(BaseAlgorithm):
                 self.config['capability_manifest'] = weights['capability_manifest']
 
         self._restore_hyperparameters(weights)
+        self._graph_values = None   # the optimizer state is new: capture again
         self.pbt_history = list(weights.get('pbt_history', []))
         self.pbt_state = copy.deepcopy(weights.get('pbt'))
 
@@ -1296,8 +1302,7 @@ class A2CBase(BaseAlgorithm):
                     self.scheduler.start_lr = new
             self.config['learning_rate'] = new
             self.last_lr = lr
-            for param_group in self.optimizer.param_groups:
-                param_group['lr'] = lr
+            sac_helper.set_lr(self.optimizer, lr)
         elif key == 'entropy_coef':
             new, old = float(param_value), float(self.config['entropy_coef'])
             self.entropy_coef = _rescaled(self.entropy_coef, old, new) if self._linear_entropy else new
@@ -1556,6 +1561,8 @@ class DiscreteA2CBase(A2CBase):
 
     def __init__(self, base_name, params):
         A2CBase.__init__(self, base_name, params)
+        if self.config.get('update_cuda_graph', False):
+            raise ValueError('update_cuda_graph: PPO captures its step for continuous actions only')
         if self.config.get('kl_schedule_source', 'reference') != 'reference':
             raise ValueError("kl_schedule_source='optimizer_step' currently requires a continuous policy")
 
