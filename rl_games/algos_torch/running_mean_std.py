@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from typing import Dict
+from typing import Dict, Optional
 
 
 def _running_stats_dtype():
@@ -73,9 +73,12 @@ class RunningMeanStd(nn.Module):
         shift = (var - self.running_var).addcmul_(delta, mean - self.running_mean)
         self.running_var.addcdiv_(shift, total, value=n)
 
-    def forward(self, input, denorm: bool = False):
+    def forward(self, input, denorm: bool = False, mask: Optional[torch.Tensor] = None):
         if self.training:
-            self.update_stats(input)
+            stats_input = input
+            if mask is not None:
+                stats_input = input[mask.reshape(-1).to(dtype=torch.bool)]
+            self.update_stats(stats_input)
 
         # The stats keep their own size through the casts and sqrt; the output operations
         # broadcast them over the batch and spatial axes.
