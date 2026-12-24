@@ -15,7 +15,17 @@ def _running_stats_dtype():
 
 
 class RunningMeanStd(nn.Module):
-    """Tracks the running mean and variance of input data."""
+    """Track running mean and variance and apply online z-score standardization.
+
+    Standardizes inputs as ``(x - mean) / sqrt(var + epsilon)`` clamped to
+    ``[-5.0, 5.0]``, or only scales by ``1 / sqrt(var + epsilon)``, without
+    clamping, when ``norm_only=True``. With ``denorm=True`` it instead returns
+    ``clamp(x, -5.0, 5.0) * sqrt(var + epsilon) + mean``, also when
+    ``norm_only=True``.
+    The ``normalize_input`` and ``normalize_value`` config keys retain their
+    historical names for YAML compatibility and compute z-score standardization
+    (distinct from ``[0, 1]`` min-max rescaling).
+    """
     def __init__(self, insize, epsilon=1e-05, per_channel=False, norm_only=False, init_count=1):
         super(RunningMeanStd, self).__init__()
         print('RunningMeanStd: ', insize)
