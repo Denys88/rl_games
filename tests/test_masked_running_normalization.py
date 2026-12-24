@@ -9,9 +9,14 @@ from rl_games.algos_torch.running_mean_std import RunningMeanStd
 SHAPES = [((4,), False), ((2, 3), False), ((3, 4), True), ((2, 3, 4), True)]
 
 
-def normalizer(shape, per_channel, scripted):
+def normalizer(shape, per_channel, compiled):
     module = RunningMeanStd(shape, per_channel=per_channel, init_count=7)
-    return torch.jit.script(module) if scripted else module
+    if not compiled:
+        return module
+    script = getattr(torch.jit, "script", None)
+    if script is not None:
+        return script(module)
+    return torch.compile(module, backend="eager")
 
 
 def assert_statistics_equal(actual, reference):
@@ -20,14 +25,14 @@ def assert_statistics_equal(actual, reference):
 
 
 @pytest.mark.parametrize("shape,per_channel", SHAPES)
-@pytest.mark.parametrize("scripted", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("column_mask", [False, True])
 @pytest.mark.parametrize("float_mask", [False, True])
 def test_masked_statistics_match_valid_rows_per_feature(
-        shape, per_channel, scripted, column_mask, float_mask):
+        shape, per_channel, compiled, column_mask, float_mask):
     torch.manual_seed(29)
-    masked = normalizer(shape, per_channel, scripted)
-    reference = normalizer(shape, per_channel, scripted)
+    masked = normalizer(shape, per_channel, compiled)
+    reference = normalizer(shape, per_channel, compiled)
     valid_counts = 0
     for valid in [torch.tensor([True, False, True, True, False, False, True, False]),
                   torch.tensor([False, True, True, False, True, True, False, True])]:
@@ -50,18 +55,18 @@ def test_masked_statistics_match_valid_rows_per_feature(
     query = torch.randn(3, *shape)
     torch.testing.assert_close(masked(query), reference(query))
     torch.testing.assert_close(masked(query, denorm=True), reference(query, denorm=True))
-    restored = normalizer(shape, per_channel, scripted)
+    restored = normalizer(shape, per_channel, compiled)
     restored.load_state_dict(masked.state_dict())
     restored.eval()
     torch.testing.assert_close(restored(query), masked(query))
 
 
 @pytest.mark.parametrize("shape,per_channel", [SHAPES[0], SHAPES[-1]])
-@pytest.mark.parametrize("scripted", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("valid_count", [0, 1])
-def test_degenerate_row_masks_preserve_valid_statistics(shape, per_channel, scripted, valid_count):
-    masked = normalizer(shape, per_channel, scripted)
-    reference = normalizer(shape, per_channel, scripted)
+def test_degenerate_row_masks_preserve_valid_statistics(shape, per_channel, compiled, valid_count):
+    masked = normalizer(shape, per_channel, compiled)
+    reference = normalizer(shape, per_channel, compiled)
     values = torch.full((6, *shape), float("nan"))
     mask = torch.arange(6) < valid_count
     values[mask] = 2
