@@ -189,6 +189,30 @@ used for minibatch updates; `info/lr_at_min_fraction` and
 bounds. These distinguish applied rates from the final rate scheduled for
 the next update.
 
+### Hyperparameters when a checkpoint is restored
+
+On a PPO restore (`--checkpoint`, a PBT restart) the config's
+`learning_rate`, `entropy_coef` and `weight_decay` are used. A value that a
+schedule has moved (`lr_schedule: adaptive` or `linear`, `schedule_entropy`)
+continues from the checkpoint, and is scaled by config/stored when the
+config value differs from the one the checkpoint was trained with.
+`weight_decay` is written to every param group of the optimizer.
+
+Changed in 2.0.0: in 1.6.5 a resume started the adaptive learning rate over
+from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
+
+When a restore leaves the learner a value other than the checkpoint's, rank
+0 prints one line, for example `restore: the config changes the
+checkpoint's learning_rate 0.0002 -> 0.0003`. The line names the learner's
+values only: with `central_value_config`, an edited `learning_rate` or
+`weight_decay` of the central value network is applied without a line.
+
+One case keeps the checkpoint's value: a checkpoint that stores a scheduled
+value but not the config it was trained with (written by a development
+version between 1.6.5 and 2.0.0) keeps that value under `adaptive` and
+`linear`, also when the config's `learning_rate` was edited. The full rule
+is in [PBT.md](PBT.md#hyperparameters-on-restore).
+
 ### Central critic and `use_experimental_cv`
 
 With `central_value_config`, continuous PPO obtains rollout values from the
@@ -198,6 +222,13 @@ auxiliary loss changes the policy outside PPO's surrogate clipping.
 `use_experimental_cv: false` disables that auxiliary loss while retaining
 the central critic. It does not disable value training when no central
 critic is configured.
+
+A checkpoint trained without `central_value_config` can be restored into
+a run that has one: the actor, its optimizer and the counters come from
+the checkpoint, the central critic keeps its initialization, and a
+warning says so. The untrained critic supplies the advantages from the
+first update, so a trained policy can lose performance until the critic
+has caught up.
 
 ### Policy diagnostics
 
@@ -484,6 +515,7 @@ combines them (FlashSAC recipe) on a GPU-vectorized test task with two action gr
 | `replay_obs_dtype` | `float32` | Obs storage dtype (`float16`, `bfloat16`); sampled back as float32. The first stored batch prints its round-trip error, with the columns that lose more than 1e-3. |
 | `replay_storage` | `device` | `host`: page-locked host memory read and written by the GPU through a mapped view. |
 | `replay_obs_compactor` | unset | Object or `'module:factory'` (called with `env_info`) with `compact_dim`, `aux_dim`, `compact(obs)` and `expand(compact, aux)`: drops reconstructible obs columns before storage and rebuilds them at sample time. Falls back to `env_info['replay_obs_compactor']`. The aux ints come from the obs dict key `obs_aux` and `infos['final_obs_aux']`. Memory-efficient replay only. |
+| `resume_refill_frames` | the warm-up length | Frames (per rank) the restored policy collects before the first update after a restore of a checkpoint without a replay buffer (the default, see `save_replay_buffer`). No update runs meanwhile and the policy acts, not random actions. `0`: update from the first stored step, as before 2.0.0. A checkpoint that holds its buffer is not refilled. May be written with an exponent (`1e5`), like `num_warmup_frames`, `replay_buffer_size`, `max_frames` and `max_epochs`. |
 | `update_cuda_graph` | `False` | Capture each update (critic step, actor and temperature step, target EMA) once per branch in a CUDA graph and replay it; sampling and the LR schedule stay on the host. `flash_sac` network on CUDA; use with `torch_compile: default` (compile modes with their own CUDA graphs are refused). The first `update_cuda_graph_warmup` (3) updates of each branch run eagerly. With `multi_gpu` the captured update contains the gradient all-reduce, which is only checked between GPUs of one machine: ranks on different machines are refused (`RL_GAMES_ALLOW_MULTI_NODE_CUDA_GRAPH=1` overrides). |
 | `multi_gpu` | `False` | Data-parallel SAC under torchrun: each rank steps its own envs into its own replay and samples its own batch; gradients, batch-norm statistics and reward-scale moments are averaged over the ranks every update, so all ranks hold the same networks. `batch_size`, the UTD ratio, `replay_buffer_size` and `num_warmup_frames` are per rank; frames and `max_frames` count all ranks. To keep a one-GPU recipe's batch and updates per frame on N GPUs, divide `batch_size` and multiply `num_updates_per_step` by N; batch norm then normalizes over each rank's `2 * batch_size / N` rows, not the whole batch. What it buys, measured at tracking size (77.8M-parameter critic, batch 4096): splitting the batch this way gives 1.34x updates/s on 2 GPUs and 1.63x on 4 with `bfloat16` gradient traffic (1.14x / 1.27x with float32); the full one-GPU batch on every rank of 4 GPUs gave no wall-clock gain (6.0 vs 9.0 updates/s, and a 4x batch was worth about 1.5 one-GPU updates at the same learning rate). |
 | `multi_gpu_overlap` | `True`, `False` with `torch_compile` | All-reduce each gradient from a backward hook, overlapping the traffic with the rest of backward; `False`: one flat all-reduce after backward. Under `torch_compile` all gradients arrive at once and the hooks hide nothing. |
