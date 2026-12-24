@@ -192,6 +192,7 @@ def test_dict_obs_normalizer_flattens_to_children():
     assert _stats_sync_flatten(plain) == [plain]
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, 'script'), reason='torch 2.16 removed torch.jit.script')
 def test_dict_obs_flatten_works_on_scripted_container():
     # reachable end-to-end since #364: models.py jit-scripts the dict-obs
     # container, so the sync must flatten a RecursiveScriptModule too
