@@ -5,7 +5,6 @@ from rl_games.algos_torch import central_value
 from rl_games.common import common_losses
 from rl_games.common import datasets
 
-from torch import optim
 import importlib
 import torch
 
@@ -45,11 +44,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             raise ValueError("kl_schedule_source='optimizer_step' does not support recurrent (RNN) policies")
         self.last_lr = float(self.last_lr)
         self.bound_loss_type = self.config.get('bound_loss_type', 'bound') # 'regularisation' or 'bound'
-        self.optimizer = optim.Adam(self.model.parameters(),
-                                    float(self.last_lr),
-                                    eps=1e-08,
-                                    weight_decay=self.weight_decay,
-                                    fused=True)
+        self.optimizer = self.build_optimizer()
 
         if self.has_central_value:
             cv_config = {

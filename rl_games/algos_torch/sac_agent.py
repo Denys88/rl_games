@@ -6,10 +6,9 @@ from datetime import datetime
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch import optim
 from torch.utils.tensorboard import SummaryWriter
 
-from rl_games.algos_torch import model_builder, sac_helper, torch_ext
+from rl_games.algos_torch import model_builder, optimizers, sac_helper, torch_ext
 from rl_games.common import vecenv, schedulers, experience
 from rl_games.common.a2c_common import merge_rank_stats, print_statistics, seed_stats_sync_snapshot
 from rl_games.common.config_counts import config_count
@@ -158,20 +157,18 @@ class SACAgent(BaseAlgorithm):
         self.actor_lr = float(self.config['actor_lr'])
         self.critic_lr = float(self.config['critic_lr'])
         self.alpha_lr = float(self.config['alpha_lr'])
-        self.actor_optimizer = optim.Adam(self.model.sac_network.actor.parameters(),
-                                        lr=self.actor_lr,
-                                        betas=self.config.get("actor_betas", [0.9, 0.999]),
-                                        fused=True)
+        # optimizer (actor_optimizer, critic_optimizer override it): a registered name or {name: ..., settings},
+        # see optimizers.py. A weight decay acts on weight tensors only; the temperature stays on Adam without decay.
+        self.actor_weight_decay = float(self.config.get('actor_weight_decay') or 0.0)
+        self.critic_weight_decay = float(self.config.get('critic_weight_decay') or 0.0)
+        self.actor_optimizer = self._build_optimizer('actor', sac_network.actor, self.actor_lr,
+                                                     self.actor_weight_decay)
+        self.critic_optimizer = self._build_optimizer('critic', sac_network.critic, self.critic_lr,
+                                                      self.critic_weight_decay)
 
-        self.critic_optimizer = optim.Adam(self.model.sac_network.critic.parameters(),
-                                        lr=self.critic_lr,
-                                        betas=self.config.get("critic_betas", [0.9, 0.999]),
-                                        fused=True)
-
-        self.log_alpha_optimizer = torch.optim.Adam([self.log_alpha],
-                                        lr=self.alpha_lr,
-                                        betas=self.config.get("alphas_betas", [0.9, 0.999]),
-                                        fused=True)
+        self.log_alpha_optimizer = optimizers.build_optimizer(
+            None, [('log_alpha', self.log_alpha)], self.alpha_lr,
+            betas=self.config.get('alphas_betas', [0.9, 0.999]), fused=True)
 
         self._init_lr_schedule(config)
         self.replay_buffer = self._build_replay_buffer(config)
@@ -181,6 +178,8 @@ class SACAgent(BaseAlgorithm):
         # once per branch in a CUDA graph and replayed; sampling and the LR schedule stay on the host
         self.graph_step = None
         if config.get('update_cuda_graph', False):
+            optimizers.check_captured_update(self.actor_optimizer, 'actor_optimizer')
+            optimizers.check_captured_update(self.critic_optimizer, 'critic_optimizer')
             if not self.ensemble_critic or torch.device(self._device).type != 'cuda':
                 raise ValueError('update_cuda_graph needs the flash_sac network on a CUDA device')
             compile_cfg = config.get('torch_compile', False)
@@ -240,6 +239,19 @@ class SACAgent(BaseAlgorithm):
                 def add_scalar(self, *_, **__): pass
                 def close(self): pass
             self.writer = _DummyWriter()
+
+    def _build_optimizer(self, name, module, lr, weight_decay):
+        spec = self.config.get(f'{name}_optimizer')
+        if spec is None:  # also a key that is present without a value
+            spec = self.config.get('optimizer')
+        try:
+            optimizer = optimizers.build_optimizer(spec, module, lr, weight_decay,
+                                                   betas=self.config.get(f'{name}_betas', [0.9, 0.999]), fused=True)
+        except ValueError as error:
+            raise ValueError(f'SAC {name}: {error}') from None
+        if self.global_rank == 0 and not (optimizers.is_default(spec) and weight_decay == 0):
+            print(f'SAC {name} optimizer: {optimizers.describe(optimizer, weight_decay)}')
+        return optimizer
 
     def _init_multi_gpu(self, config):
         """multi_gpu (torchrun): one rank per GPU, each with its own envs and replay. Every update samples
@@ -445,7 +457,11 @@ class SACAgent(BaseAlgorithm):
 
         self.rewards_shaper = config['reward_shaper']
         self.observation_space = self.env_info['observation_space']
+        # PPO's key, not read by SAC (kept for external code): actor_weight_decay and critic_weight_decay
+        # set SAC's decay
         self.weight_decay = config.get('weight_decay', 0.0)
+        if self.weight_decay and self.global_rank == 0:
+            print('WARNING: SAC does not read weight_decay; set actor_weight_decay and critic_weight_decay')
         # self.use_action_masks = config.get('use_action_masks', False)
         self.is_train = config.get('is_train', True)
 
@@ -604,10 +620,7 @@ class SACAgent(BaseAlgorithm):
             self.epoch_num = weights['epoch']
             self.frame = weights['frame']
 
-        self.actor_optimizer.load_state_dict(weights['actor_optimizer'])
-        self.critic_optimizer.load_state_dict(weights['critic_optimizer'])
-        self.log_alpha_optimizer.load_state_dict(weights['log_alpha_optimizer'])
-
+        self._load_optimizers(weights)
         if 'log_alpha' in weights:
             self.log_alpha.data.copy_(weights['log_alpha'].to(self._device))
         self.update_counter = weights.get('update_counter', self.update_counter)
@@ -649,6 +662,25 @@ class SACAgent(BaseAlgorithm):
                       'checkpoint one; keeping the config value')
             else:
                 self.config['capability_manifest'] = weights['capability_manifest']
+
+    def _load_optimizers(self, weights):
+        """The states of the three optimizers. Their settings, learning rates and weight decay are the config's;
+        rank 0 names in one line what that changes."""
+        notes = []
+        for name, key, lr, decay in (('actor', 'actor', self.actor_lr, self.actor_weight_decay),
+                                     ('critic', 'critic', self.critic_lr, self.critic_weight_decay),
+                                     ('alpha', 'log_alpha', self.alpha_lr, 0.0)):
+            optimizer = getattr(self, f'{key}_optimizer')
+            notes += [f'{name}: {note}' for note in optimizers.load_state(optimizer, weights[f'{key}_optimizer'])]
+            for setting, value in (('lr', lr), ('weight_decay', decay)):
+                if setting == 'lr' and self.lr_schedule == 'cosine':
+                    continue  # the schedule sets the rate from the config's before every step
+                old = optimizers.set_in_groups(optimizer, setting, value, built_only=True)
+                if old:
+                    notes.append(f"the config changes the checkpoint's {name}_{setting} "
+                                 f"{'/'.join(f'{v:g}' for v in old)} -> {value:g}")
+        if notes and self.global_rank == 0:
+            print('restore: ' + '; '.join(notes))
 
     def restore(self, fn, set_epoch=True):
         if not os.path.exists(fn):
