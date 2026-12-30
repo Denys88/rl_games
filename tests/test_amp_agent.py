@@ -665,3 +665,62 @@ def test_grad_agreement_reads_the_team_network_as_a_part_of_its_own(tmp_path):
     assert set(other.grad_agreement) == {'actor', 'head', 'team'}
     for a in (agent, other):
         a.writer.close()
+
+
+def test_noise_hold_keeps_each_actors_random_try_for_that_many_steps():
+    """`amp.noise_hold`: a try lasts, so that something can come of it before the next one takes it back."""
+    def noise(amp):
+        agent, _ = make_amp_agent(amp=amp)
+        _rollout(agent)
+        store = agent.experience_buffer.tensor_dict
+        expected = -torch.distributions.Normal(store['mus'], store['sigmas']).log_prob(store['actions']).sum(dim=-1)
+        assert torch.allclose(store['neglogpacs'].reshape(expected.shape), expected, atol=1e-4)
+        return (store['actions'] - store['mus']) / store['sigmas']
+
+    held = noise({'noise_hold': 4})                                         # (steps, actors, actions)
+    fresh = ((held[1:] - held[:-1]).abs() > 1e-4).any(dim=-1)
+    for actor in range(held.shape[1]):
+        at = fresh[:, actor].nonzero().squeeze(-1).tolist()
+        assert at and at[0] < 4 and all(later - before == 4 for before, later in zip(at, at[1:]))
+    every = noise({})
+    assert ((every[1:] - every[:-1]).abs() > 1e-4).any(dim=-1).all(), 'by default every step draws anew'
+    with pytest.raises(ValueError, match='noise_hold'):
+        make_amp_agent(amp={'noise_hold': 0})
+
+
+class ActionsKeptEnv(FakeAMPVecEnv):
+    """Keeps the actions it was given."""
+
+    def step(self, actions):
+        self.given = [*getattr(self, 'given', []), torch.as_tensor(np.asarray(actions)).clone()]
+        return super().step(actions)
+
+
+def test_noise_keep_lets_noise_last_and_scores_only_what_each_step_adds():
+    """`amp.noise_keep`: the env plays noise that fades slowly, PPO sees only the new part of every step. A policy that
+    is scored for noise it can read off the robot's pose is pushed along that noise whatever the game pays."""
+    envs, keep = 512, 0.9
+    agent, fake = make_amp_agent(env_cls=ActionsKeptEnv, num_envs=envs, minibatch_size=envs * HORIZON,
+                                 clip_actions=False, amp={'noise_keep': keep})
+    for _ in range(4):                                                      # the noise goes on from rollout to rollout
+        _rollout(agent)
+    store = agent.experience_buffer.tensor_dict
+    mus, sigmas, actions = (store[k].reshape(HORIZON, envs, ACT_DIM).cpu() for k in ('mus', 'sigmas', 'actions'))
+    new = (actions - mus) / sigmas
+    played = (torch.stack(fake.given[-HORIZON:]).reshape(mus.shape) - mus) / sigmas
+    expected = -torch.distributions.Normal(mus, sigmas).log_prob(actions).sum(dim=-1)
+    assert torch.allclose(store['neglogpacs'].cpu().reshape(expected.shape), expected, atol=1e-4)
+    torch.testing.assert_close(played[1:], keep * played[:-1] + new[1:], rtol=1e-3, atol=1e-3)
+    assert abs((new[1:] * played[:-1]).mean()) < 0.05, 'what a step adds knows nothing of the noise before it'
+    assert abs(new.std() - 1.0) < 0.05
+    assert abs(played.std() * (1.0 - keep ** 2) ** 0.5 - 1.0) < 0.08        # so sigma / sqrt(1 - keep^2) is played
+
+
+def test_noise_keep_is_a_share_and_goes_without_noise_hold():
+    for amp in ({'noise_keep': 1.0}, {'noise_keep': -0.1}, {'noise_keep': 0.9, 'noise_hold': 5}):
+        with pytest.raises(ValueError, match='noise_keep'):
+            make_amp_agent(amp=amp)
+    agent, fake = make_amp_agent(env_cls=ActionsKeptEnv, clip_actions=False)             # by default the env plays what PPO is told
+    _rollout(agent)
+    given = torch.stack(fake.given).reshape(HORIZON, NUM_ENVS, ACT_DIM)
+    torch.testing.assert_close(given, agent.experience_buffer.tensor_dict['actions'].cpu().reshape(given.shape))

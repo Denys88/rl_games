@@ -32,6 +32,7 @@ import torch
 from rl_games.algos_torch import a2c_continuous
 from rl_games.algos_torch.amp import Discriminator, DiscReplayBuffer, disc_loss, disc_reward
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
+from rl_games.common.held_noise import hold_noise, lasting_noise
 
 # MimicKit's data/agents/amp_task_humanoid_agent.yaml
 AMP_DEFAULTS = {
@@ -57,6 +58,15 @@ AMP_DEFAULTS = {
     # MimicKit's `norm_adv_clip` (4.0 there): normalised advantages are clamped to +- this. Without it one rare
     # huge reward (a goal) can own an update and wreck the policy. None: no clamp, as rl_games' PPO.
     'norm_adv_clip': None,
+    # The steps an actor keeps its random numbers for, each actor at its own time (`common.held_noise`): a try that
+    # lasts long enough for something to come of it. An action still comes with its own probability, as if its noise
+    # were new, which pushes the policy along noise its observation gives away: `noise_keep` does not. 1: every step
+    # draws anew.
+    'noise_hold': 1,
+    # Noise that fades instead: the share of its noise an actor keeps from step to step (`common.held_noise`,
+    # `lasting_noise`). PPO sees only what each step adds (the policy's sigma); the std in play is
+    # sigma / sqrt(1 - noise_keep^2). 0: off.
+    'noise_keep': 0.0,
     # Epochs after a restore in which the policy does not train (its learning rate is 0) while rollouts go on
     # and the discriminator and its replay train. A restored run starts with every env freshly reset and an
     # empty replay, a state distribution the run never trains on otherwise, and the first policy updates on it
@@ -167,6 +177,12 @@ class AMPAgent(a2c_continuous.A2CAgent):
         self.grad_agreement, self._grad_samples = {}, None      # see `grad_agreement` in the defaults
         self._holding_policy = False
         self._rollout_step = 0
+        if int(cfg['noise_hold']) != 1:
+            hold_noise(self, cfg['noise_hold'])
+        if float(cfg['noise_keep']) != 0.0:
+            if int(cfg['noise_hold']) != 1:
+                raise ValueError('noise_keep and noise_hold are two ways to let noise last: set one of them')
+            lasting_noise(self, cfg['noise_keep'])
 
     # ------------------------------------------------------------------ rollout
 
