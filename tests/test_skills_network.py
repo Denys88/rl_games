@@ -11,12 +11,12 @@ PROPRIO, LATENT, GAME, ACTIONS = 6, 4, 5, 3
 OBS = PROPRIO + GAME
 
 
-def network_params(**skills):
+def network_params(activation='relu', **skills):
     return {'name': 'skills_actor', 'separate': True,
             'space': {'continuous': {'mu_activation': 'None', 'sigma_activation': 'None',
                                      'mu_init': {'name': 'default'}, 'sigma_init': {'name': 'const_initializer', 'val': -1.0},
                                      'fixed_sigma': True}},
-            'mlp': {'units': [16, 8], 'activation': 'relu', 'initializer': {'name': 'default'}},
+            'mlp': {'units': [16, 8], 'activation': activation, 'initializer': {'name': 'default'}},
             'skills': {'proprio_dim': PROPRIO, 'latent_dim': LATENT, 'high_units': [12], **skills}}
 
 
@@ -117,6 +117,24 @@ def test_the_heads_normaliser_learns_in_training_only_and_the_skills_never_moves
     assert net.high_norm.count == 65 and (net.high_norm.running_mean - 4.0).abs().max() < 1.0
     assert torch.equal(net.low_mean, model['running_mean_std.running_mean'].float())
     assert torch.equal(net.low_var, model['running_mean_std.running_var'].float())
+
+
+def test_hold_norm_keeps_the_heads_normaliser_as_it_was_loaded(tmp_path):
+    """A saved head goes on in another game: with `hold_norm` its inputs keep the scale its weights were trained with."""
+    skills_checkpoint(tmp_path / 'skills.pth')
+    path, obs = str(tmp_path / 'skills.pth'), torch.randn(64, OBS) + 5.0
+    first = build(checkpoint=path).train()
+    first({'obs': torch.randn(64, OBS)})
+    net = build(checkpoint=path, hold_norm=True)
+    net.load_state_dict(first.state_dict())
+    before = {key: value.clone() for key, value in net.high_norm.state_dict().items()}
+    net.train()
+    net({'obs': obs})
+    net.eval().train()
+    net({'obs': obs})
+    assert net.training and all(torch.equal(value, before[key]) for key, value in net.high_norm.state_dict().items())
+    first({'obs': obs})
+    assert not torch.equal(first.high_norm.running_mean, before['running_mean'])        # without it they move
 
 
 def test_a_saved_network_plays_the_same_without_the_skills_checkpoint(tmp_path):
@@ -333,3 +351,45 @@ def test_add_team_puts_the_team_network_into_a_saved_run(tmp_path):
     torch.save({'model': {'a2c_network.actor_mlp.0.weight': torch.zeros(3, 3)}}, tmp_path / 'flat.pth')
     with pytest.raises(ValueError, match='not a checkpoint of the network skills_actor'):
         sn.add_team(str(tmp_path / 'flat.pth'), str(tmp_path / 'no.pth'), [10])
+
+
+@pytest.mark.parametrize('activation', ['relu', 'elu'])
+def test_one_activation_for_the_skills_the_head_and_the_team_network(tmp_path, activation):
+    from rl_games.envs.mjlab_soccer.league import FrozenActor
+    torch.manual_seed(5)
+    net = build(activation=activation, team_units=[10, 7], team_norm='rms').eval()
+    for weight in net.parameters():
+        torch.nn.init.normal_(weight, std=0.4)
+    kinds = {type(m).__name__.lower() for name, m in net.named_modules() if name.startswith(('actor_mlp', 'high_mlp', 'team_mlp'))}
+    assert kinds & {'relu', 'elu'} == {activation}
+    obs, f, w = torch.randn(9, OBS) * 2, getattr(torch.nn.functional, activation), net.state_dict()
+
+    def through(name, x):
+        for i in (0, 2) if name != 'high_mlp' else (0,):
+            x = f(x @ w[f'{name}.{i}.weight'].T + w[f'{name}.{i}.bias'])
+        return x
+
+    seen = (obs / (1 + 1e-5) ** 0.5).clamp(-5, 5)
+    team = through('team_mlp', seen)
+    team = team / (team.pow(2).mean(dim=-1, keepdim=True) + 1e-6).sqrt() * w['team_norm.weight']
+    z = through('high_mlp', seen) @ w['high_out.weight'].T + w['high_out.bias'] + team @ w['team_out.weight'].T + w['team_out.bias']
+    z = torch.nn.functional.normalize(z, dim=-1)
+    low = (torch.cat([obs[:, :PROPRIO], z], dim=-1) / (1 + 1e-5) ** 0.5).clamp(-5, 5)
+    action = (through('actor_mlp', low) + team @ w['team_last.weight'].T + w['team_last.bias']) @ w['mu.weight'].T + w['mu.bias']
+    assert torch.allclose(net({'obs': obs, 'is_train': False})[0], action, atol=1e-5)
+    # a frozen opponent is told nothing: the checkpoint says it
+    torch.save({'model': {f'a2c_network.{key}': value for key, value in w.items()}}, tmp_path / 'run.pth')
+    assert torch.allclose(FrozenActor(str(tmp_path / 'run.pth'), 'cpu').act(obs), action.clamp(-1, 1), atol=1e-5)
+
+
+def test_a_run_of_one_activation_does_not_load_into_a_network_of_the_other():
+    relu, elu = build(), build(activation='elu')
+    with pytest.raises(RuntimeError, match='elu'):
+        elu.load_state_dict(relu.state_dict())
+    with pytest.raises(RuntimeError, match='elu'):
+        relu.load_state_dict(elu.state_dict())
+
+
+def test_it_refuses_an_activation_a_frozen_opponent_could_not_play():
+    with pytest.raises(ValueError, match='relu or elu'):
+        build(activation='tanh')

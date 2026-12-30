@@ -14,10 +14,14 @@ start, not a frozen layer. `actor_mlp`, `mu` and `sigma` are the skills' and car
 agent's `controller_lr_scale` (a smaller step for the pretrained actor) and `controller_hold_epochs` (none at
 first) apply to them and not to the head.
 
+`network.mlp.activation` (relu or elu) is the activation of all of it: the skills, the head and the team network. A
+network with elu says so in its checkpoints (the empty buffer `elu`), so that a frozen opponent plays it as it was
+trained and a run of one does not load into a network of the other.
+
 Settings, `network.skills`:
   proprio_dim   the first numbers of the observation are the robot's own sensors: what the skills read
   latent_dim    the size of the skill vector
-  high_units    the head's hidden layers (relu)
+  high_units    the head's hidden layers
   checkpoint    a checkpoint of the skills run; `network.mlp` must describe its actor. None: nothing is loaded,
                 for a network that a saved run of this network is then loaded into
   act           joints (default): the action is the joints' targets, as above. skill: the action is the unit skill
@@ -26,7 +30,7 @@ Settings, `network.skills`:
                 reaches it only through the skills' slope, which in a 2v2 match was a random walk. The weights
                 and their names are the same in both, so a run of one loads into the other; with `skill` the
                 skills' own weights get no gradient here.
-  team_units    hidden layers (relu) of a second network on top of the skills, beside the head, with two outputs. It
+  team_units    hidden layers of a second network on top of the skills, beside the head, with two outputs. It
                 reads the same normalised observation as the head. One output (`team_out`) is added to the head's
                 before the skill is made a unit vector; the other (`team_last`, as wide as the skills' last hidden
                 layer) is added to what that layer gives, and the skills' output layer makes the joint targets
@@ -43,6 +47,9 @@ Settings, `network.skills`:
   joints        with `act: skill`: how many joint targets the skills give (the env's action is the skill then)
   skill_sigma   with `act: skill`: the noise on the skill vector (a unit vector of `latent_dim` numbers, so the
                 noise turns it by about skill_sigma * sqrt(latent_dim) radians)
+  hold_norm     true: the head's normaliser stays as it was loaded. For a saved run that goes on in another game: the
+                statistics otherwise follow the new game whatever the learning rate, and the weights then read
+                every changed input at another scale than they were trained with
 
 It normalises its two inputs itself (the head's with running statistics of its own, the skills' with the
 statistics of the skills run, which do not move), so the config needs `normalize_input: False`. The value head
@@ -59,27 +66,33 @@ from rl_games.algos_torch.network_builder import A2CBuilder
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
 from rl_games.algos_torch.torch_ext import _strip_compile_prefix
 
-SETTINGS = ('proprio_dim', 'latent_dim', 'high_units', 'checkpoint', 'act', 'joints', 'skill_sigma', 'team_units', 'team_norm')
+SETTINGS = ('proprio_dim', 'latent_dim', 'high_units', 'checkpoint', 'act', 'joints', 'skill_sigma', 'team_units', 'team_norm', 'hold_norm')
 ACTS = ('joints', 'skill')
 TEAM_NORMS = ('rms',)
+ACTIVATIONS = {'relu': nn.ReLU, 'elu': nn.ELU}
 EPSILON = 1e-5          # RunningMeanStd's
 
 
-def _team_layers(obs_dim, units, latent, features, norm=None):
+def _hidden(before, units, activation):
+    layers = []
+    for width in units:
+        layers += [nn.Linear(before, int(width)), ACTIVATIONS[activation]()]
+        before = int(width)
+    return nn.Sequential(*layers), before
+
+
+def _team_layers(obs_dim, units, latent, features, norm=None, activation='relu'):
     """The team network: its hidden layers, its output for the skill vector, its output for the skills' last
     hidden layer (`features` wide), and the norm of its last hidden features that both outputs read (None without
     `norm`); both outputs start at zero."""
     if norm is not None and norm not in TEAM_NORMS:
         raise ValueError(f'skills_actor team_norm is one of {list(TEAM_NORMS)}; got {norm!r}')
-    layers, before = [], obs_dim
-    for width in units:
-        layers += [nn.Linear(before, int(width)), nn.ReLU()]
-        before = int(width)
+    layers, before = _hidden(obs_dim, units, activation)
     out, last = nn.Linear(before, latent), nn.Linear(before, features)
     for layer in (out, last):
         nn.init.zeros_(layer.weight)
         nn.init.zeros_(layer.bias)
-    return nn.Sequential(*layers), out, last, (nn.RMSNorm(before, eps=1e-6) if norm else None)
+    return layers, out, last, (nn.RMSNorm(before, eps=1e-6) if norm else None)
 
 
 def add_team(checkpoint, out, units, seed=0, norm=None):
@@ -136,6 +149,9 @@ class SkillsBuilder(A2CBuilder):
 
         def __init__(self, params, **kwargs):
             skills = params['skills']
+            activation = params['mlp']['activation']
+            if activation not in ACTIVATIONS:
+                raise ValueError(f'skills_actor: mlp.activation is relu or elu; got {activation}')
             proprio, latent = int(skills['proprio_dim']), int(skills['latent_dim'])
             obs_dim = int(kwargs['input_shape'][0])
             if kwargs.pop('normalize_input', False):
@@ -164,23 +180,28 @@ class SkillsBuilder(A2CBuilder):
             super().__init__(params, input_shape=(proprio + latent,), **kwargs)          # the skills: actor_mlp, mu, sigma
             self.proprio_dim, self.latent_dim = proprio, latent
             self.high_norm = RunningMeanStd((obs_dim,))
-            layers, before = [], obs_dim
-            for units in skills['high_units']:
-                layers += [nn.Linear(before, int(units)), nn.ReLU()]
-                before = int(units)
-            self.high_mlp = nn.Sequential(*layers)
+            self.hold_norm = bool(skills.get('hold_norm'))
+            self.high_mlp, before = _hidden(obs_dim, skills['high_units'], activation)
             self.high_out = nn.Linear(before, latent)
             if skills.get('team_units'):            # registered last: `add_team` appends its tensors to a saved run's
                 self.team_mlp, self.team_out, self.team_last, norm = _team_layers(
-                    obs_dim, skills['team_units'], latent, self.mu.in_features, skills.get('team_norm'))
+                    obs_dim, skills['team_units'], latent, self.mu.in_features, skills.get('team_norm'), activation)
                 if norm is not None:
                     self.team_norm = norm
             elif skills.get('team_norm'):
                 raise ValueError('skills_actor team_norm norms the team network\'s features: it needs team_units')
+            if activation == 'elu':
+                self.register_buffer('elu', torch.empty(0))         # says to `FrozenActor` what this network is
             self.register_buffer('low_mean', torch.zeros(proprio + latent))
             self.register_buffer('low_var', torch.ones(proprio + latent))
             if skills.get('checkpoint'):
                 self._load_skills(skills['checkpoint'])
+
+        def train(self, mode=True):
+            super().train(mode)
+            if self.hold_norm:
+                self.high_norm.eval()
+            return self
 
         def _load_skills(self, path):
             model = _strip_compile_prefix(torch.load(path, map_location='cpu', weights_only=False)['model'])
