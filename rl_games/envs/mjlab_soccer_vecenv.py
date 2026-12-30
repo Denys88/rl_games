@@ -21,8 +21,8 @@ from gymnasium import spaces
 from rl_games.common.ivecenv import IVecEnv
 
 SETTINGS = ('team_size', 'episode_seconds', 'disc_obs_steps', 'reward', 'reward_schedule', 'spawn', 'assist', 'motion', 'randomize', 'noise',
-            'latent', 'game_obs', 'wall_margin', 'foot_friction', 'impratio', 'skills',
-            'pushes', 'seed', 'device', 'report', 'demo_share', 'opponent', 'league')
+            'latent', 'game_obs', 'wall_margin', 'foot_friction', 'impratio', 'ball_bounce', 'ball_rolling_friction', 'pitch', 'skills',
+            'pushes', 'seed', 'device', 'report', 'demo_share', 'demo_jump', 'opponent', 'league', 'broadcast', 'compiled', 'hold_controls', 'fast_physics', 'ball_info', 'pass_info', 'role_info', 'near_first', 'past', 'two_footed', 'see_others')
 OPPONENTS = ('self', 'league')      # self: every player is an actor of the training policy
 
 
@@ -45,7 +45,8 @@ class MjlabSoccerVecEnv(IVecEnv):
         wp.init()
         from rl_games.envs.mjlab_soccer import game as gm
         from rl_games.envs.mjlab_soccer import motion as mo
-        from rl_games.envs.mjlab_soccer.env_cfg import PROPRIO_DIM
+        from rl_games.envs.mjlab_soccer.env_cfg import PROPRIO_DIM, proprio
+        self._proprio = proprio
         from rl_games.envs.mjlab_soccer.scene import player_names
 
         self.team_size = int(kwargs.get('team_size', 0))
@@ -63,7 +64,9 @@ class MjlabSoccerVecEnv(IVecEnv):
         self.num_actors, self.num_envs = int(num_actors), int(num_actors) // self.controlled
         self.device = kwargs.get('device', 'cuda:0')
         self.window = int(kwargs.get('disc_obs_steps', 10))
-        self.demo_share = float(kwargs.get('demo_share', 0.3))
+        self.demo_share, self.demo_jump = float(kwargs.get('demo_share', 0.3)), float(kwargs.get('demo_jump', 0.0))
+        if self.demo_jump and (not 0.0 < self.demo_jump <= 1.0 - self.demo_share or 'jump' not in dict(kwargs.get('motion') or {}).get('sets', {})):
+            raise ValueError(f'demo_jump is a share of the reference windows that leaves room for demo_share, and needs a set `jump` in motion.sets; got {self.demo_jump!r}')
         self.report = int(kwargs.get('report', 2000))
         assist = dict(kwargs.get('assist') or {})
         if set(assist) - {'start', 'steps'}:
@@ -78,13 +81,51 @@ class MjlabSoccerVecEnv(IVecEnv):
                                        spawn=kwargs.get('spawn'), seed=seed, episode_seconds=float(kwargs.get('episode_seconds', 30.0)),
                                        randomize=bool(kwargs.get('randomize', True)), noise=bool(kwargs.get('noise', True)),
                                        pushes=bool(kwargs.get('pushes', True)), wall_margin=kwargs.get('wall_margin'),
-                                       foot_friction=kwargs.get('foot_friction'), impratio=kwargs.get('impratio'))
+                                       foot_friction=kwargs.get('foot_friction'), impratio=kwargs.get('impratio'), ball_bounce=kwargs.get('ball_bounce'), pitch=kwargs.get('pitch'),
+                                       ball_rolling_friction=kwargs.get('ball_rolling_friction'),
+                                       broadcast=bool(kwargs.get('broadcast', False)), ball_info=bool(kwargs.get('ball_info', False)),
+                                       pass_info=bool(kwargs.get('pass_info', False)), role_info=bool(kwargs.get('role_info', False)),
+                                       near_first=bool(kwargs.get('near_first', False)), past=kwargs.get('past') or ())
         self.game.spawn_history = self.window
+        self.solver = None
+        fast = {True: 'solver', False: None, None: None}.get(kwargs.get('fast_physics', False), kwargs.get('fast_physics'))
+        if fast not in (None, 'solver', 'refresh'):
+            raise ValueError(f'fast_physics is False, True (or solver: our constraint solver and the light refresh) or refresh '
+                             f'(the light refresh on MuJoCo Warp\'s solver); got {fast!r}')
+        if fast:
+            try:
+                from triphys import install
+            except ImportError as error:
+                raise ImportError('fast_physics needs the package `triphys` on the path (PYTHONPATH=~/triton_physics)') from error
+            install.no_sensors(self.env.sim)                    # the game reads no sensor
+            if fast == 'solver':                                # our per-robot constraint solver in place of MuJoCo Warp's
+                self.solver, _ = install.install(self.env.sim)
+            install.light_forward(self.env.sim, contacts=False)  # nor contacts, forces or accelerations
+        if kwargs.get('hold_controls', False):  # the motors' controls written once an env step, not before each physics step
+            self.game.hold_controls()
+        if kwargs.get('compiled', False):       # the game's small-op code fused by torch.compile; not a reward whose weights move
+            self.game.compile(after_step=not self._schedule)
+            self._count = torch.compile(self._count)
         self._base_weights = dict(self.game.reward_w)
         self.step_dt = float(self.env.step_dt)
         self.frame_dim, self.joints = mo.AMP_FRAME_DIM, mo.JOINTS
-        self.obs_dim = PROPRIO_DIM + (gm.game_dim(self.players) if self.game_obs else 0) + self.latent_dim
-        self.state_dim = self.obs_dim + gm.PRIVILEGED_DIM
+        self.see_others = bool(kwargs.get('see_others', True))       # False: every player reads what one alone would
+        if not self.see_others and (self.latent_dim or not self.game_obs):
+            raise ValueError('see_others: false needs the game in the observation and no latent')
+        self._reads = PROPRIO_DIM + gm.game_dim(1) if not self.see_others else None
+        told = (self.players, self.game.ball_info, self.game.pass_info, self.game.role_info)
+        past = len(self.game.past)
+        if past and (self._reads or self.latent_dim or not self.game_obs):
+            raise ValueError('past needs the game and the others in the observation and no latent')
+        self.obs_dim = self._reads or PROPRIO_DIM + (gm.game_dim(*told, past=past) if self.game_obs else 0) + self.latent_dim
+        self._now = self.obs_dim - (gm.game_dim(*told, past=past) - gm.game_dim(*told))      # the critic's state has no `past`: it knows the true speeds
+        self.state_dim = self._now + gm.PRIVILEGED_DIM
+        self.both_feet = None
+        if kwargs.get('two_footed', False):
+            from rl_games.envs.mjlab_soccer.symmetry import BothFeet
+            if self.latent_dim or not self.game_obs:
+                raise ValueError('two_footed needs the game in the observation: no latent, game_obs on')
+            self.both_feet = BothFeet(self.num_envs, self.players, self.team_size if self.see_others else 0, self.game.ball_info, self.device, self.game.pass_info, self.game.role_info, past=past)
         self.league, self._away_obs = None, None
         if self.opponent == 'league':
             from rl_games.envs.mjlab_soccer.league import League
@@ -123,6 +164,11 @@ class MjlabSoccerVecEnv(IVecEnv):
     def get_number_of_agents(self):
         return 1                    # independent actors sharing one policy
 
+    @property
+    def keepers(self):
+        """The goalkeepers' seats (`spawn.goalie: both`): a `Population` gives them learners of their own."""
+        return self.game.goalie if len(self.game.goalie) == 2 else ()
+
     def get_env_info(self):
         return {'observation_space': self.observation_space, 'action_space': self.action_space, 'state_space': self.state_space,
                 'agents': 1, 'value_size': 1, 'disc_obs_space': self.disc_obs_space, 'autoreset_mode': 'same_step',
@@ -147,6 +193,8 @@ class MjlabSoccerVecEnv(IVecEnv):
         down = self.game.down()
         self._prev_down, self._was_down = down, down.clone()
         self._new_latents(torch.ones_like(self._latent_left, dtype=torch.bool))
+        if self.both_feet is not None:
+            self.both_feet.decide_anew(torch.ones_like(self.both_feet.flip))
         return self._observations(groups)
 
     @torch.no_grad()
@@ -158,6 +206,10 @@ class MjlabSoccerVecEnv(IVecEnv):
         actions = actions.reshape(n, c, self.joints)
         if self.league is not None:
             actions = torch.cat([actions, self.league.actions(self._away_obs)], dim=1)
+        if self.both_feet is not None:
+            actions = self.both_feet.moved(actions)
+        if self.game.defenders is not None:
+            actions = actions * ~self.game.idle[..., None]
         actions = actions.reshape(n, p * self.joints)
         acted_under = self.latents[:, :c].reshape(self.num_actors, self.latent_dim).clone()
         strength = self.assist_strength()
@@ -165,20 +217,27 @@ class MjlabSoccerVecEnv(IVecEnv):
         if self._schedule:
             self.game.reward_w = self.reward_weights()
         groups, out = self.game.step(actions.clamp(-1.0, 1.0))
-        restarted = out['restarted']
-        dones = restarted.repeat_interleave(c)
+        dones = out['restarted'].repeat_interleave(c)
+        restarted = out['restarted'] | out['respawned']         # a goal may place everybody anew without an end of the match
         frames = self.game.amp_frames()
         last = self._windows() if restarted.any() else None
         self.history = torch.roll(self.history, -1, dims=2)
         self.history[:, :, -1] = frames
         disc_obs = self._windows()
         if last is not None:                    # the ended match's last full window; the new match starts its own
-            disc_obs[dones] = last[dones]
+            anew = restarted.repeat_interleave(c)
+            disc_obs[anew] = last[anew]
             self._start_history(restarted, frames)
+        if self.both_feet is not None:
+            self.both_feet.decide_anew(restarted[:, None])
         self._count(out)
+        if self.league is not None:
+            self.league.count(out['goals'][:, :2])
         self._steps += 1
         if self.report > 0 and self._steps % self.report == 0:
             print(self.report_line(self.pop_stats()), flush=True)
+            if self.league is not None:
+                print(self.league.score_line(), flush=True)
         # `goals` is a scene's (by the home team, by the away team), not an actor's: a population counts its learners' with it
         infos = {'time_outs': dones.to(torch.uint8), 'disc_obs': torch.nan_to_num(disc_obs), 'goals': out['goals']}
         if self.latent_dim:
@@ -188,11 +247,13 @@ class MjlabSoccerVecEnv(IVecEnv):
         return self._observations(groups), out['reward'][:, :c].reshape(self.num_actors), dones, infos
 
     def fetch_disc_obs_demo(self, n):
-        """(n, window * 86) reference windows: `demo_share` of them from the get-up clips."""
-        get_up = int(round(n * self.demo_share))
-        index = [self.motion.sample_states(n - get_up, self.rng, 'locomotion', history=self.window)]
+        """(n, window * 86) reference windows: `demo_share` of them from the get-up clips, `demo_jump` from the set `jump`."""
+        get_up, jump = int(round(n * self.demo_share)), int(round(n * self.demo_jump))
+        index = [self.motion.sample_states(n - get_up - jump, self.rng, 'locomotion', history=self.window)]
         if get_up:
             index.append(self.motion.sample_states(get_up, self.rng, 'get_up', history=self.window))
+        if jump:
+            index.append(self.motion.sample_states(jump, self.rng, 'jump', history=self.window))
         return self.motion.windows_ending(torch.cat(index), self.window)         # one gather: a rollout of windows is large
 
     # --- inside ------------------------------------------------------------------------------------------------
@@ -260,10 +321,15 @@ class MjlabSoccerVecEnv(IVecEnv):
 
     def _observations(self, groups):
         c = self.controlled
-        proprio = torch.stack([groups[name] for name in self.names], dim=1)                      # (N, P, 465)
+        self.game.remember()
+        proprio = self._proprio(groups, self.players)                                            # (N, P, 465)
         parts = [proprio] + ([self.game.observe()] if self.game_obs else []) + ([self.latents] if self.latent_dim else [])
-        obs = torch.nan_to_num(torch.cat(parts, dim=-1))
+        obs = torch.nan_to_num(torch.cat(parts, dim=-1))[..., :self._reads]
         states = torch.cat([obs, torch.nan_to_num(self.game.privileged())], dim=-1)
+        if self.both_feet is not None:
+            self.both_feet.choose(obs)
+            obs, states = self.both_feet.shown(obs), self.both_feet.shown(states)
+        states = torch.cat([states[..., :self._now], states[..., self.obs_dim:]], dim=-1) if self._now < self.obs_dim else states
         if self.league is not None:
             self._away_obs = obs[:, c:]             # what the league's actors see at the next step
         if self.skills is not None:
@@ -284,7 +350,7 @@ class MjlabSoccerVecEnv(IVecEnv):
 
     def _count(self, out):
         c = self.controlled                     # the statistics are of the players the policy plays
-        live = ~out['restarted'][:, None]
+        live = ~(out['restarted'] | out['respawned'])[:, None]
         down = out['down']
         pos = self.game.root_position()
         fell, got_up, self._prev_down, self._was_down = fall_events(pos[..., 2], self._prev_down, self._was_down,

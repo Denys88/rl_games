@@ -433,6 +433,9 @@ def _create_mjlab(config_name, num_actors, **kwargs):
 register('MJLAB', _create_mjlab)
 
 def _create_mjlab_soccer(config_name, num_actors, **kwargs):
+    if kwargs.get('orders'):
+        from rl_games.envs.mjlab_soccer.orders import make
+        return make(config_name, num_actors, **kwargs)
     from rl_games.envs.mjlab_soccer_vecenv import MjlabSoccerVecEnv
     return MjlabSoccerVecEnv(config_name, num_actors, **kwargs)
 register('MJLAB_SOCCER', _create_mjlab_soccer)

@@ -1,4 +1,5 @@
 """Measures, videos and the speed test of G1 soccer."""
+import math
 import os
 
 import pytest
@@ -77,7 +78,7 @@ def test_reach_puts_the_ball_five_metres_away(params, env):
                                  on_placed=lambda: placed.update(gap=(env.game.ball_position()[:, None, :2] - env.game.root_position()[..., :2]).norm(dim=-1),
                                                                  ball=env.game.ball_position().clone()))
     assert torch.allclose(placed['gap'], torch.full_like(placed['gap'], 5.0), atol=1e-3)
-    assert (placed['ball'][:, 0].abs() <= gm.SPAWN_HALF[0] + 1e-3).all() and (placed['ball'][:, 1].abs() <= gm.SPAWN_HALF[1] + 1e-3).all()
+    assert (placed['ball'][:, 0].abs() <= env.game.spawn_half[0] + 1e-3).all() and (placed['ball'][:, 1].abs() <= env.game.spawn_half[1] + 1e-3).all()
     assert result['reached'] == 0.0 and 0.0 <= result['speed'] < 1.0
 
 
@@ -105,6 +106,84 @@ def test_film_renders_without_shadows(params, tmp_path, monkeypatch):
         tools.film(tools.make_env(params, 1, seed=2), still, str(tmp_path / f'{camera}.mp4'), seconds=0.1, width=160, height=90, camera=camera)
     assert seen[2].entity_name == 'ball', 'the third camera follows the ball'
     assert len(seen) == 3 and not any(cfg.enable_shadows for cfg in seen) and all(cfg.enable_reflections for cfg in seen)
+
+
+def test_a_match_is_filmed_whole_with_its_goals_on_the_board(params, tmp_path):
+    """The broadcast film (Denys, 17 Dec): better looks, and after a goal the play runs on before the new ball."""
+    from rl_games.envs.mjlab_soccer import scene as sc
+    env = tools.make_env(params, 4, seed=2, team_size=2, broadcast=True, episode_seconds=5.0)
+    env.game.goal_pause = 0.2
+    steps = []
+
+    def policy(obs, deterministic=True):        # nobody moves; at the tenth step the ball is put into the away team's goal
+        steps.append(1)
+        if len(steps) == 10:
+            n = env.game.num_envs
+            env.game.set_ball(None, torch.tensor([sc.PITCH[0] / 2 + 0.3, 0.0, sc.BALL_RADIUS], device=env.device).expand(n, 3),
+                              torch.zeros(n, 3, device=env.device))
+        return still(obs)
+
+    out = str(tmp_path / 'match.mp4')
+    told = tools.film_match(env, policy, out, seconds=1.0, names=('HOME', 'AWAY'), caption='a test', width=640, height=360)
+    assert told['score'] == [1, 0] and len(told['goals']) == 1
+    when, by_home = told['goals'][0]
+    assert by_home and when == pytest.approx(0.2, abs=0.021), 'the goal of the tenth step, by the home team'
+    assert told['goals_conceded'] == 0 and told['player_steps'] == 4 * 50, 'and the measure of what was played'
+    data = open(out, 'rb').read()
+    assert len(data) > 20000 and b'avc1' in data
+    import imageio_ffmpeg
+    reader = imageio_ffmpeg.read_frames(out)
+    meta = next(reader)
+    reader.close()
+    assert tuple(meta['size']) == (640, 360) and meta['fps'] == pytest.approx(50.0) and meta['duration'] == pytest.approx(1.0, abs=0.05)
+
+
+def test_a_film_drawn_by_several_processes_has_every_frame_in_order(params, tmp_path):
+    """MuJoCo draws on the CPU here, a quarter of a second a frame: a film is cut into parts that are drawn at once."""
+    import imageio_ffmpeg
+    import numpy as np
+    env = tools.make_env(params, 4, seed=2, team_size=2, broadcast=True, episode_seconds=5.0)
+    out = str(tmp_path / 'match.mp4')
+    tools.film_match(env, still, out, seconds=2.0, width=320, height=180, workers=2)
+    assert not [name for name in os.listdir(tmp_path) if name != 'match.mp4'], 'the parts are cleared away'
+    reader = imageio_ffmpeg.read_frames(out)
+    meta = next(reader)
+    frames = [np.frombuffer(frame, dtype=np.uint8).reshape(180, 320, 3) for frame in reader]
+    assert len(frames) == 100 and meta['duration'] == pytest.approx(2.0, abs=0.05)
+    playhead = [int(np.argmax(frame[172:175].astype(int).sum(axis=(0, 2)))) for frame in frames]      # the brightest column of the time line
+    assert all(abs(x - (10 + 300 * (k + 1) / 100)) <= 3 for k, x in enumerate(playhead)), 'frame k shows the clock of step k: in order through the join'
+
+
+def test_a_match_is_kept_without_being_drawn_and_drawn_later(params, tmp_path):
+    """Playing a match takes a minute and drawing it many: several are played, one is chosen and drawn, and the
+    same match can be drawn again by another renderer."""
+    import imageio_ffmpeg
+    import mujoco
+    import numpy as np
+    env = tools.make_env(params, 4, seed=2, team_size=2, broadcast=True, episode_seconds=5.0)
+    kept = str(tmp_path / 'kept')
+    told = tools.film_match(env, still, None, seconds=0.5, names=('HOME', 'AWAY'), caption='kept', keep=kept)
+    assert told['score'] == [0, 0] and sorted(os.listdir(tmp_path)) == ['kept.mjb', 'kept.npz'], 'played and kept, not drawn'
+    model = mujoco.MjModel.from_binary_path(kept + '.mjb')
+    match = np.load(kept + '.npz')
+    assert match['qpos'].shape == (25, model.nq) and match['aim'].shape == (25, 3) and match['score'].shape == (25, 2)
+    assert match['clock'].tolist() == pytest.approx([0.02 * (k + 1) for k in range(25)]) and match['goals'].shape == (0, 2)
+    assert match['names'].tolist() == ['HOME', 'AWAY'] and float(match['seconds']) == 0.5 and int(match['fps']) == 50
+    assert not np.allclose(match['qpos'][0], match['qpos'][-1]), 'the positions of every step'
+    out = str(tmp_path / 'later.mp4')
+    assert tools.draw_match(kept, out, width=320, height=180) == 25
+    reader = imageio_ffmpeg.read_frames(out)
+    meta = next(reader)
+    reader.close()
+    assert tuple(meta['size']) == (320, 180) and meta['duration'] == pytest.approx(0.5, abs=0.05)
+
+
+def test_sides_gives_the_home_players_to_one_network_and_the_away_players_to_the_other():
+    home = lambda obs, deterministic: obs[:, :1] * 0 + 1.0
+    away = lambda obs, deterministic: obs[:, :1] * 0 - 1.0
+    both = tools.sides(home, away, 2)
+    obs = torch.zeros(8, 3)                     # two scenes of four players: home, home, away, away
+    assert both(obs, True).flatten().tolist() == [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]
 
 
 def test_speed_counts_robot_steps():
@@ -297,3 +376,74 @@ def test_a_team_of_two_networks_gives_every_scene_s_second_player_to_the_mate():
     assert torch.equal(actions[0::2], torch.ones(3, 2)), "the first player of a scene is the policy's"
     assert torch.equal(actions[1::2], 5.0 + torch.tensor([1.0, 3.0, 5.0])[:, None].expand(3, 2)), 'the second sees its own rows'
 
+
+
+def test_sides_reads_which_way_round_the_ball_a_player_goes():
+    """`tools.sides_of`: three signed readings of a player's left-right habit, each positive to its left
+    (counter-clockwise from above): how fast it goes round the ball when near it, on which side of it the ball is
+    when it is at its feet, and which way it turns when the ball is behind it. A policy that is its own mirror image
+    reads as often positive as negative."""
+    from rl_games.envs import mjlab_soccer_tools as tools
+    ball = torch.zeros(6, 3)
+    #                    round the ball     ball at its feet       ball behind it        far away       straight at it     lying
+    pos = torch.tensor([[0.9, 0.0, 0.75], [0.6, 0.0, 0.75], [2.0, 0.0, 0.75], [8.0, 0.0, 0.75], [1.5, 0.0, 0.75], [2.0, 0.0, 0.2]])
+    vel = torch.tensor([[0.0, 1.2, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 3.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    heading = torch.tensor([math.pi / 2, math.pi / 2, 0.0, math.pi, math.pi, 0.0])
+    yaw_rate = torch.tensor([0.0, 0.0, -1.0, 2.0, 0.0, 1.0])
+    got = tools.sides_of(pos, vel, heading, yaw_rate, ball)
+    assert set(got) == {'round', 'feet', 'turn'}
+    assert got['round'].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 'counter-clockwise at 1.2 m/s, 0.9 m from the ball'
+    assert got['feet'].tolist() == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0], 'the ball is to the left of players 0 and 1, within a metre'
+    assert got['turn'].tolist() == [0.0, 0.0, -1.0, 0.0, 0.0, 0.0], 'the ball is behind player 2, who turns right; player 5 is down'
+    mirrored = tools.sides_of(pos * torch.tensor([1.0, -1.0, 1.0]), vel * torch.tensor([1.0, -1.0, 1.0]), -heading, -yaw_rate, ball)
+    assert all(torch.equal(mirrored[key], -got[key]) for key in got)
+    told = tools.side_shares({'round': torch.tensor([3.0, 1.0]), 'feet': torch.tensor([0.0, 0.0]), 'turn': torch.tensor([5.0, 5.0])})
+    assert told == {'round_left': 0.75, 'feet_left': None, 'turn_left': 0.5, 'round_steps': 4, 'feet_steps': 0, 'turn_steps': 10}
+
+
+def test_with_roles_shows_only_the_nearest_of_a_team_the_ball():
+    """`tools.with_roles(policy, env)`: a rule on top of a policy that goes for the ball. Of every team the player
+    nearest the ball sees what it sees; the second sees, in the ball's place, a spot 3.5 m goal-side of the ball and
+    2.5 m towards the middle of the pitch (at rest), and the third a spot halfway between the ball and the goal the
+    team defends. A player within 1.5 m of the real ball sees the real ball, whatever its turn."""
+    from rl_games.envs import mjlab_soccer_vecenv as ve
+    from rl_games.envs.dmc_soccer_motion import yaw_quat
+    from rl_games.envs.mjlab_soccer import env_cfg as ec
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 12, team_size=3, pitch=[20.0, 14.0], ball_info=True, randomize=False, noise=False,
+                               pushes=False, report=0, seed=3)
+    game, device = env.game, env.device
+    env.reset()
+    env.env.episode_length_buf[:] = 0
+    game.side[:, :3], game.side[:, 3:] = 1.0, -1.0                    # home defends the goal at x = -10
+    #         home: nearest, second, third        away: third, within 1.5 m (second by distance), nearest
+    where = [(1.0, 2.0), (-2.0, 2.0), (-5.0, -3.0), (8.0, 2.0), (3.0, 2.8), (2.6, 2.0)]
+    yaws = [0.0, 0.5, -1.0, 3.0, 2.0, 3.14]
+    for player, entity in enumerate(game.players):
+        pos = torch.tensor([*where[player], gm.STAND_HEIGHT], device=device).expand(2, 3)
+        game.set_player(player, None, pos, yaw_quat(torch.full((2,), yaws[player], device=device)), entity.data.default_joint_pos,
+                        torch.zeros(2, 6, device=device), torch.zeros(2, mo.JOINTS, device=device))
+    game.set_ball(None, torch.tensor([2.0, 2.0, 0.11], device=device).expand(2, 3), torch.zeros(2, 3, device=device))
+    obs = env.step(torch.zeros(12, mo.JOINTS, device=device))[0]['obs']
+    seen = []
+
+    def policy(shown, deterministic):
+        seen.append((shown.clone(), deterministic))
+        return torch.zeros(len(shown), mo.JOINTS, device=device)
+
+    assert tools.with_roles(policy, env)(obs, True).shape == (12, mo.JOINTS) and seen[0][1] is True
+    shown, was = seen[0][0].reshape(2, 6, -1), obs.reshape(2, 6, -1)
+    at = ec.PROPRIO_DIM                                                # the ball: x, y in the player's frame, height, velocity
+    for player in (0, 4, 5):
+        assert torch.equal(shown[:, player], was[:, player]), f'player {player} sees the ball'
+    pos, heading, ball = game.root_position()[..., :2], game.heading, game.ball_position()[:, :2]   # player 4 is 1.28 m from the ball
+    spots = {1: ball + torch.tensor([-3.5, -2.5], device=device),       # goal-side (-x for home), and from y = 2 towards the middle
+             2: (ball + torch.tensor([-10.0, 0.0], device=device)) / 2,
+             3: (ball + torch.tensor([10.0, 0.0], device=device)) / 2}
+    for player, spot in spots.items():
+        line = spot - pos[:, player]
+        c, s = heading[:, player].cos(), heading[:, player].sin()
+        want = torch.stack([c * line[:, 0] + s * line[:, 1], -s * line[:, 0] + c * line[:, 1]], dim=-1)
+        assert torch.allclose(shown[:, player, at:at + 2], want, atol=1e-4), (player, shown[0, player, at:at + 2], want[0])
+        assert torch.equal(shown[:, player, at + 2], was[:, player, at + 2]) and (shown[:, player, at + 3:at + 6] == 0).all()
+        rest = torch.cat([shown[:, player, :at], shown[:, player, at + 6:]], dim=-1)
+        assert torch.equal(rest, torch.cat([was[:, player, :at], was[:, player, at + 6:]], dim=-1)), 'nothing else is touched'

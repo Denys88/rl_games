@@ -82,6 +82,105 @@ def test_league_refresh_takes_the_newest_checkpoint_for_latest_and_another_for_o
         assert torch.allclose(actions[i], want[i], atol=1e-6), i
 
 
+def test_every_old_entry_of_the_league_meets_an_opponent_of_its_own(tmp_path):
+    """`types: [old, old, old]` is a league of three earlier versions at a time, not one that all these scenes share."""
+    checkpoint(tmp_path / 'start.pth', 20, seed=1)
+    nn = tmp_path / 'nn'
+    os.makedirs(nn)
+    past = [checkpoint(nn / f'ep_{i}.pth', 20, seed=2 + i) for i in range(6)]
+    for i in range(6):
+        os.utime(nn / f'ep_{i}.pth', (time.time() - 60 + i, time.time() - 60 + i))
+    league = lg.League(6, 'cpu', str(tmp_path / 'start.pth'), types=('old', 'old', 'old'), ckpt_dir=str(nn), refresh=1, obs_dim=20)
+    assert league.kinds() == ['old'] * 6
+    obs, met = torch.randn(1, 2, 20).expand(6, 2, 20), set()
+    for _ in range(12):
+        actions = league.actions(obs)
+        who = [next(k for k, m in enumerate(past) if torch.allclose(actions[i], by_hand(m, obs[i]), atol=1e-4)) for i in range(6)]
+        assert who[:3] == who[3:] and 5 not in who                  # scenes of one entry share; the newest is `latest`, not `old`
+        assert len(set(who[:3])) == 3                               # enough versions: three different ones
+        met |= set(who)
+    assert met == {0, 1, 2, 3, 4}
+
+
+def pool(tmp_path, versions, **more):
+    """A league with `versions` saved checkpoints, the oldest ep_0."""
+    checkpoint(tmp_path / 'start.pth', 20, seed=1)
+    nn = tmp_path / 'nn'
+    os.makedirs(nn)
+    for i in range(versions):
+        checkpoint(nn / f'ep_{i}.pth', 20, seed=2 + i)
+        os.utime(nn / f'ep_{i}.pth', (time.time() - 60 + i, time.time() - 60 + i))
+    return lg.League(ckpt_dir=str(nn), start=str(tmp_path / 'start.pth'), device='cpu', obs_dim=20, **more)
+
+
+def test_league_scores_the_goals_against_every_opponent_apart(tmp_path):
+    """Goals are booked to the version that played the scene at that moment, whatever its place in `types`."""
+    league = pool(tmp_path, 3, scenes=8, types=('latest', 'old', 'old', 'start'), refresh=1)
+    league.actions(torch.randn(8, 2, 20))
+    who = [os.path.basename(league.playing(kind).path) for kind in league.rows for _ in league.rows[kind]]
+    assert sorted(who) == ['ep_0.pth', 'ep_0.pth', 'ep_1.pth', 'ep_1.pth', 'ep_2.pth', 'ep_2.pth', 'start.pth', 'start.pth']
+    goals = torch.zeros(8, 2, dtype=torch.bool)
+    goals[[0, 4], 0] = True                                         # latest = ep_2: we score in both its scenes
+    goals[[3], 1] = True                                            # the start scores once
+    league.count(goals)
+    league.count(goals)
+    scores = {os.path.basename(path): score for path, score in league.scores().items()}
+    assert scores['ep_2.pth'] == (4, 0) and scores['start.pth'] == (0, 2)
+    assert scores.get('ep_0.pth', (0, 0)) == (0, 0) == scores.get('ep_1.pth', (0, 0))
+
+
+def test_league_with_priority_meets_the_versions_it_loses_to_more_often(tmp_path):
+    """`priority` p: an older version is drawn with the chance (share of the goals it takes) ** p. The one that takes most of
+    the goals comes most, the one that takes few still comes, and one never met counts as an even opponent."""
+    league = pool(tmp_path, 5, scenes=1, types=('old',), refresh=1, priority=2.0)
+    path = lambda i: str(tmp_path / 'nn' / f'ep_{i}.pth')
+    league.book(path(0), 400, 1600)                                 # takes 80% of the goals
+    league.book(path(1), 1600, 400)                                 # 20%
+    league.book(path(2), 1000, 1000)
+    league.keep = 1.0                                               # the scores stay as they are here
+    met = [0] * 5
+    for _ in range(3000):
+        league.refresh_now()
+        met[int(os.path.basename(league.nets['old', 0].path)[3])] += 1
+    want = [w / (.64 + .04 + .25 + .25) for w in (.64, .04, .25, .25)]          # ep_4 is the newest: `latest`, not `old`
+    assert met[4] == 0
+    assert all(abs(m / 3000 - w) < 0.04 for m, w in zip(met, want)), (met, want)
+
+
+def test_league_without_priority_draws_all_versions_alike_whatever_the_scores(tmp_path):
+    league = pool(tmp_path, 4, scenes=1, types=('old',), refresh=1)
+    league.book(str(tmp_path / 'nn' / 'ep_0.pth'), 0, 5000)
+    met = [0] * 4
+    for _ in range(1500):
+        league.refresh_now()
+        met[int(os.path.basename(league.nets['old', 0].path)[3])] += 1
+    assert met[3] == 0 and all(abs(m / 1500 - 1 / 3) < 0.06 for m in met[:3]), met
+
+
+def test_league_with_priority_still_gives_every_old_entry_a_version_of_its_own(tmp_path):
+    league = pool(tmp_path, 5, scenes=3, types=('old', 'old', 'old'), refresh=1, priority=4.0)
+    league.book(str(tmp_path / 'nn' / 'ep_0.pth'), 0, 5000)
+    for _ in range(50):
+        league.refresh_now()
+        assert len({league.nets['old', k].path for k in range(3)}) == 3
+
+
+def test_league_forgets_old_goals_as_the_learner_changes(tmp_path):
+    """A score is of the learner as it was: every refresh keeps the part `keep` of it."""
+    league = pool(tmp_path, 3, scenes=1, types=('old',), refresh=1)
+    path = str(tmp_path / 'nn' / 'ep_0.pth')
+    league.book(path, 100, 300)
+    league.keep = 0.5
+    league.refresh_now()
+    league.refresh_now()
+    assert league.scores()[path] == (25, 75)
+
+
+def test_league_refuses_a_negative_priority(tmp_path):
+    with pytest.raises(ValueError, match='priority'):
+        pool(tmp_path, 1, scenes=1, priority=-1.0)
+
+
 def test_league_keeps_its_opponents_when_a_checkpoint_does_not_load(tmp_path, capsys):
     checkpoint(tmp_path / 'start.pth', 20, seed=1)
     nn = tmp_path / 'nn'

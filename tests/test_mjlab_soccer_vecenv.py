@@ -102,11 +102,95 @@ def test_a_new_match_never_sees_the_old_one(four):
     assert seen.count(True) == 1
 
 
+def test_a_restart_after_a_goal_is_a_fresh_start_but_no_end():
+    """`spawn.after_goal`: the actors are not done, the motion windows start anew (nothing of the play before the goal
+    is in them), and being placed is neither a fall nor a get-up."""
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 64, team_size=2, spawn={'own_half': 0.9, 'after_goal': True}, compiled=True, **QUIET)
+    act = torch.zeros(64, mo.JOINTS, device='cuda')
+    env.reset()
+    env.env.episode_length_buf[:] = 0
+    for _ in range(60):                          # long enough for some of them to fall
+        env.step(act)
+    down = env.game.down()
+    assert 5 < down.sum() < 60
+    env.pop_stats()
+    middle = torch.tensor([[env.game.pitch[0] / 2 + 0.3, 0.0, 0.12]], device='cuda').expand(16, 3)
+    env.game.set_ball(None, middle, torch.zeros(16, 3, device='cuda'))
+    env.game.refresh()
+    _, _, dones, infos = env.step(act)
+    assert infos['goals'][:, 0].sum() == 16 and not dones.any()
+    down = env.game.down()
+    env.pop_stats()
+    _, _, dones, infos = env.step(act)
+    assert not infos['goals'].any() and not dones.any()
+    assert (env.game.down() == down).all()
+    windows = env.history[down]
+    assert torch.allclose(windows, windows[:, -1:].expand_as(windows), atol=1e-5), 'placed on the floor: the start repeated'
+    jump = (env.history[:, :, 1:] - env.history[:, :, :-1]).abs()[..., 13:13 + mo.JOINTS].amax()
+    assert jump < 0.6, 'no window joins two places'
+    stats = env.pop_stats()
+    assert stats['falls'] == 0 and stats['get_ups'] == 0
+
+
 def test_demo_windows_come_from_both_sets(solo):
     demo = solo.fetch_disc_obs_demo(1000)
     assert demo.shape == (1000, 860) and torch.isfinite(demo).all()
     low = (demo[:, -mo.AMP_FRAME_DIM] < gm.DOWN_HEIGHT).float().mean()        # the root height of the last frame
     assert 0.05 < low < 0.3, '30% of the windows are from the get-up clips, which lie down 40% of the time'
+
+
+def test_demo_windows_of_jumps():
+    """`demo_jump`: that share of the reference windows comes from the motion set `jump` (Denys, 24 Dec: "encourage
+    jumping"; the walking and running clips never leave the ground by more than a stride)."""
+    sets = {'locomotion': ['walk1_subject1'], 'get_up': ['fallAndGetUp1_subject1'], 'jump': ['jumps1_subject1']}
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, motion={'sets': sets}, demo_share=0.2, demo_jump=0.5, **QUIET)
+    drawn = []
+    kept = env.motion.sample_states
+    env.motion.sample_states = lambda n, *args, **kwargs: drawn.append(kept(n, *args, **kwargs)) or drawn[-1]
+    demo = env.fetch_disc_obs_demo(1000)
+    assert demo.shape == (1000, 860) and torch.isfinite(demo).all()
+    sets_of = env.motion.set_of[torch.cat(drawn)]
+    assert [int((sets_of == k).sum()) for k in range(3)] == [300, 200, 500]
+    with pytest.raises(ValueError, match='demo_jump'):
+        ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, demo_jump=0.2, **QUIET)
+    with pytest.raises(ValueError, match='demo_jump'):
+        ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, motion={'sets': sets}, demo_share=0.6, demo_jump=0.5, **QUIET)
+
+
+def test_players_that_do_not_see_each_other():
+    """`see_others: false` (the goalkeeper's drill against an attacker, 24 Dec): what the policy, the critic and the league's
+    actors read is what a player alone reads, so that the keeper plays in any team size."""
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 16, team_size=1, see_others=False, two_footed=True, **QUIET)
+    width = ec.PROPRIO_DIM + gm.game_dim(1)
+    obs = env.reset()
+    assert obs['obs'].shape == (16, width) and obs['states'].shape == (16, width + gm.PRIVILEGED_DIM)
+    assert env.get_env_info()['observation_space'].shape == (width,) and env.get_env_info()['state_space'].shape == (width + gm.PRIVILEGED_DIM,)
+    env.both_feet.flip[:] = False
+    env.both_feet.choose = lambda seen: None
+    obs = env._observations(env.env.observation_manager.compute())
+    full, private = env.game.observe().reshape(16, -1), env.game.privileged().reshape(16, -1)
+    assert torch.allclose(obs['obs'][:, ec.PROPRIO_DIM:], full[:, :14], atol=1e-5)
+    assert torch.allclose(obs['states'][:, width:], private, atol=1e-5)
+    env.step(torch.zeros(16, mo.JOINTS, device='cuda'))
+
+
+def test_a_game_with_goalkeepers_names_their_seats_for_a_population():
+    """`spawn.goalie: both`: the first player of each team keeps goal, so a population deals those seats to learners of their own."""
+    from rl_games.envs.mjlab_soccer.population import Population
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 24, team_size=3, spawn={'goalie': 'both'}, **QUIET)
+    assert env.keepers == (0, 3)
+    dealt = Population(env, 6, seed=3).slot
+    assert (dealt[:, :2].sort(dim=1).values == torch.tensor([0, 3], device='cuda')).all()
+    env.game.goalie = (0,)                          # the drill for one goalkeeper: nobody else's seat is fixed
+    assert env.keepers == ()
+
+
+def test_idle_defenders_do_not_move():
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 32, team_size=2, spawn={'defenders': [1]}, **QUIET)
+    env.reset()
+    env.step(torch.full((32, mo.JOINTS), 0.3, device='cuda'))
+    moved = env.game.actions().abs().amax(dim=-1) > 0
+    assert torch.equal(moved, ~env.game.idle) and moved.sum(dim=1).eq(3).all()
 
 
 def test_assist_fades():
@@ -162,8 +246,8 @@ def test_stats_count_falls_and_report(solo, capsys):
         solo.step(torch.zeros(8, mo.JOINTS, device='cuda'))
     stats = solo.pop_stats()
     assert stats['player_steps'] == 8 * 150 and stats['falls'] >= 1 and 0.0 < stats['upright_fraction'] < 1.0
-    folded = {'concede', 'ball_to_own_goal'}        # a conceded goal is in the term `goal`, the ball's way home in `ball_to_goal`
-    assert set(stats['terms']) == set(gm.REWARD_DEFAULTS) - {'scale', 'face_ball', 'floor_grace', 'per_player'} - folded
+    folded = {'concede', 'pass_goal', 'ball_to_own_goal'}  # a conceded goal and the passes before one are in the term `goal`, the ball's way home in `ball_to_goal`
+    assert set(stats['terms']) == set(gm.REWARD_DEFAULTS) - {'scale', 'face_ball', 'floor_grace', 'per_player', 'all_chase', 'cover_min', 'shot_speed'} - folded
     assert -6.0 < stats['speed_forward'] < 6.0 and 'forward' in solo.report_line(stats)
     upright_seconds = stats['upright_fraction'] * stats['player_steps'] * solo.step_dt
     assert stats['upright_seconds_per_fall'] == pytest.approx(upright_seconds / stats['falls'])
@@ -268,6 +352,23 @@ def test_league_stats_count_the_home_team_and_the_goal_share(league_env):
     stats = env.pop_stats()
     assert stats['goal_share'] == 0.75 and stats['goals_per_minute'] == pytest.approx(3.0)
     assert 'goal share 75%' in env.report_line(stats)
+
+
+def test_league_env_books_the_goals_to_the_opponent_that_played(league_env, monkeypatch, capsys):
+    env = league_env
+    env.reset()
+    real = env.game.step
+
+    def with_goals(*args):
+        groups, out = real(*args)
+        out['goals'] = torch.tensor([[1, 0], [1, 0], [0, 1]], device='cuda', dtype=out['goals'].dtype)
+        return groups, out
+
+    monkeypatch.setattr(env.game, 'step', with_goals)
+    monkeypatch.setattr(env, 'report', 1)
+    env.step(torch.zeros(6, mo.JOINTS, device='cuda'))
+    assert list(env.league.scores().values()) == [(2, 1)]
+    assert 'league, our share of the goals against: start 67% of 3' in capsys.readouterr().out
 
 
 def test_league_settings_are_checked(tmp_path, solo):
@@ -483,7 +584,8 @@ def test_foot_friction_sets_the_range_the_feet_draw_their_grip_from():
 def test_impratio_hardens_the_feet_s_friction():
     """MuJoCo Warp has no noslip pass, so a planted foot creeps under a sideways load (Viktor's PR 458 on the dm_control
     humanoid). `impratio` makes friction stiffer than the normal force; MuJoCo means it for elliptic cones, so the
-    setting switches the cone too. Without it the model is mjlab's own: pyramidal cones, impratio 1."""
+    setting switches the cone too. Denys, 17 Dec: "Ok I think we can use then just 10" for all future runs. With
+    `impratio: 1` the model is mjlab's own, pyramidal cones at 1, as every run before that day."""
     import mujoco
 
     def options(**settings):
@@ -494,12 +596,49 @@ def test_impratio_hardens_the_feet_s_friction():
         assert torch.isfinite(obs).all()
         return env.env.sim.mj_model.opt
 
-    hard = options(impratio=20)
-    assert hard.impratio == 20.0 and hard.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    assert ec.IMPRATIO == 10.0
     usual = options()
-    assert usual.impratio == 1.0 and usual.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL
+    assert usual.impratio == 10.0 and usual.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    harder = options(impratio=20)
+    assert harder.impratio == 20.0 and harder.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    old = options(impratio=1)
+    assert old.impratio == 1.0 and old.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL
     with pytest.raises(ValueError, match='impratio'):
         options(impratio=0)
+
+
+def test_pitch_setting_reaches_the_game():
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=2, pitch=[16, 11], **QUIET)
+    assert env.game.pitch == (16.0, 11.0)
+    assert torch.isfinite(env.reset()['obs']).all()
+    with pytest.raises(ValueError, match='pitch'):
+        ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=2, pitch=[4, 4], **QUIET)
+
+
+def test_ball_bounce_reaches_the_simulator():
+    """The scene test drops the ball in MuJoCo on the CPU; the game runs on MuJoCo Warp. The same drop there: the
+    default ball comes back about half a metre from 2 m, `ball_bounce: 1.0` (every run before 17 Dec) not at all."""
+    from rl_games.envs.mjlab_soccer import scene as sc
+
+    def back(**settings):
+        env = ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, **{**QUIET, **settings})
+        obs = env.reset()['obs']
+        start = torch.tensor([[-4.0, 3.0, 2.0 + sc.BALL_RADIUS]], device=obs.device).expand(4, 3)
+        env.game.set_ball(None, start, torch.zeros(4, 3, device=obs.device))
+        low, high = torch.full((4,), 9.0, device=obs.device), torch.zeros(4, device=obs.device)
+        for _ in range(150):                                    # 3 s
+            env.step(torch.zeros(4, env.action_space.shape[0], device=obs.device))
+            under = env.game.ball.data.root_link_pos_w[:, 2] - sc.BALL_RADIUS
+            fresh = under < low
+            low = torch.where(fresh, under, low)
+            high = torch.where(fresh, under, torch.maximum(high, under))
+        return high
+
+    usual, dead = back(), back(ball_bounce=1.0)
+    assert (usual > 0.35).all() and (usual < 0.85).all(), usual
+    assert (dead < 0.06).all(), dead
+    with pytest.raises(ValueError, match='ball_bounce'):
+        back(ball_bounce=0.1)
 
 
 def test_skills_setting_makes_the_policy_act_in_the_skills_space(tmp_path):
@@ -523,6 +662,24 @@ def test_skills_setting_makes_the_policy_act_in_the_skills_space(tmp_path):
     checkpoint(tmp_path / 'plain.pth', width, seed=1)
     with pytest.raises(ValueError, match='skills'):
         ve.MjlabSoccerVecEnv('mjlab_soccer', 8, team_size=0, **{**QUIET, 'skills': str(tmp_path / 'plain.pth')})
+
+
+def test_a_two_footed_player_acts_in_the_skills_space(tmp_path):
+    """The policy and the skills under it see the same world, mirrored for the players that play as their mirror image, and
+    the joints they give are mirrored back: the skill vector itself needs no mirror. So a policy trained on the joints
+    with `two_footed` goes on in the skills' space as the same player."""
+    from rl_games.envs.mjlab_soccer import league as lg
+    from tests.test_mjlab_soccer_league import skills_checkpoint
+    more = {**QUIET, 'two_footed': True, 'skills': str(tmp_path / 's.pth')}
+    skills_checkpoint(tmp_path / 's.pth', ec.PROPRIO_DIM + gm.game_dim(2), ec.PROPRIO_DIM, 16, seed=3)
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 32, team_size=1, **more)
+    actor, obs = lg.FrozenActor(str(tmp_path / 's.pth'), env.device), env.reset()['obs']
+    for _ in range(2):
+        flip = env.both_feet.flip.clone()
+        assert flip.any() and not flip.all()
+        expected = env.both_feet.moved(actor.act(obs).reshape(16, 2, mo.JOINTS))
+        obs = env.step(actor.skill(obs))[0]['obs']
+        assert torch.allclose(env.game.prev_action.reshape(16, 2, mo.JOINTS), expected, atol=1e-5)
 
 
 # --- a population: several learners on one simulator -------------------------------------------------------------
@@ -559,6 +716,31 @@ def test_a_population_of_four_learners_trains_two_epochs_on_one_simulator(tmp_pa
                               if file.endswith('.pth')), map_location='cpu', weights_only=False)['model'] for name in 'ab']
     key = next(k for k in states[0] if k.endswith('mu.weight'))
     assert not torch.equal(states[0][key], states[1][key]), 'the learners are different networks'
+
+
+def test_two_learners_train_as_whole_teams_on_one_simulator(tmp_path):
+    """Two configs for a game of four players: each learner has a team (two actors a scene), at either end."""
+    from rl_games.envs import mjlab_soccer_tools as tools
+    with open(CONFIG) as handle:
+        config = yaml.safe_load(handle)
+    cfg = config['params']['config']
+    cfg['env_config'].update(team_size=2, report=8, episode_seconds=0.3)
+    cfg['central_value_config']['minibatch_size'] = 256
+    cfg.update(num_actors=32, minibatch_size=256, max_epochs=2, max_frames=10 ** 9, train_dir=str(tmp_path), games_to_track=16, save_frequency=1)
+    cfg['amp'].update(disc_minibatch_size=256, disc_buffer_size=4096, disc_replay_samples=64)
+    paths = []
+    for seed, name in enumerate('ab'):
+        cfg.update(name=f'team_{name}', full_experiment_name=f'team_{name}')
+        config['params']['seed'] = 20 + seed
+        paths.append(str(tmp_path / f'{name}.yaml'))
+        with open(paths[-1], 'w') as handle:
+            yaml.safe_dump(config, handle)
+    result = tools.population(paths)
+    assert result['learners'] == ['team_a', 'team_b'] and result['scenes'] == 16
+    assert result['simulator_steps'] == 2 * cfg['horizon_length']
+    for name in 'ab':
+        saved = [file for _, _, files in os.walk(tmp_path / f'team_{name}') for file in files if file.endswith('.pth')]
+        assert saved, f'learner {name} wrote a checkpoint'
 
 
 def test_a_population_stops_when_a_learner_fails(tmp_path):
@@ -602,3 +784,240 @@ def test_a_population_continues_every_learner_from_its_own_checkpoint(tmp_path, 
     started.clear()
     tools.population(paths, checkpoint='start.pth')
     assert set(started.values()) == {'start.pth'} and len(started) == 4, 'one checkpoint is the start of every learner'
+
+
+def test_the_compiled_setting_compiles_the_game_but_not_a_reward_whose_weights_move():
+    """`compiled: True` has the game's small-op code fused (see `SoccerGame.compile`). With a reward schedule the
+    weights change every step, and they are compiled in as constants, so the reward code stays plain then."""
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 8, team_size=2, compiled=True, **QUIET)
+    assert env.game.compiled == ('observe', 'privileged', 'amp_frames', 'after_step')
+    obs = env.reset()
+    for _ in range(3):
+        obs, reward, _, _ = env.step(torch.zeros(8, env.joints, device=env.device))
+    assert torch.isfinite(obs['obs']).all() and torch.isfinite(reward).all()
+    assert ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, **QUIET).game.compiled == (), 'off unless asked for'
+    scheduled = ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, compiled=True,
+                                     reward_schedule={'start': 10, 'steps': 4, 'to': {'goal': 600.0}}, **QUIET)
+    assert scheduled.game.compiled == ('observe', 'privileged', 'amp_frames')
+
+
+def test_the_compiled_statistics_count_what_the_plain_ones_count():
+    """With `compiled: True` the per-step statistics (falls, get-ups, speeds, the sums of the reward's terms) are
+    fused too. From the same counters and the same step they must add what the plain code adds."""
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 32, team_size=2, episode_seconds=0.3, compiled=True, **QUIET)
+    plain = type(env)._count.__get__(env)
+    assert env._count != plain
+    env.reset()
+    env.pop_stats()
+    counted = []
+    count = env._count
+    env._count = lambda out: counted.append(out)                 # the step's own count is taken here instead
+    generator = torch.Generator(device=env.device).manual_seed(11)
+    for step in range(20):
+        env.step(2.0 * torch.rand(32, env.joints, generator=generator, device=env.device) - 1.0)
+        out = counted.pop()
+        before = (env._prev_down.clone(), env._was_down.clone(), None if env._stats is None else env._stats.clone())
+        count(out)
+        got = (env._prev_down.clone(), env._was_down.clone(), env._stats.clone())
+        env._prev_down, env._was_down, env._stats = before[0].clone(), before[1].clone(), None if before[2] is None else before[2].clone()
+        plain(out)
+        assert torch.equal(got[0], env._prev_down) and torch.equal(got[1], env._was_down)
+        assert torch.allclose(got[2], env._stats, rtol=1e-6, atol=1e-6), (step, (got[2] - env._stats).abs().max())
+    stats = env.pop_stats()
+    assert stats['player_steps'] == 20 * 32 and stats['scenes_restarted'] > 0 and stats['falls'] > 0
+
+
+def test_the_solvers_iteration_limit_is_not_reported_but_dropped_rows_are():
+    """Ten Newton iterations are our setting, not a mistake; MuJoCo Warp 4 prints a line for every world that
+    reaches them. Rows or contacts that do not fit are still reported."""
+    from mujoco_warp._src import types
+    if not hasattr(types, 'OverflowType') or not hasattr(types.OverflowType, 'ITERATIONS'):
+        pytest.skip('this MuJoCo Warp does not report the limit')
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 8, team_size=2, **QUIET)
+    told, kind = int(env.env.sim.wp_model.opt.warn_overflow), types.OverflowType
+    assert not told & (kind.ITERATIONS | kind.LS_ITERATIONS)
+    assert told & kind.NEFC and told & kind.NARROWPHASE and told & kind.BADQACC
+
+
+def test_the_hold_controls_setting_writes_the_controls_once_an_env_step():
+    """`hold_controls: True`: see `SoccerGame.hold_controls`. Off unless asked for."""
+    counts = {}
+    for held in (False, True):
+        env = ve.MjlabSoccerVecEnv('mjlab_soccer', 8, team_size=2, hold_controls=held, **QUIET)
+        scene, written = env.env.scene, [0]
+        entity_write = type(env.game.players[0]).write_data_to_sim
+
+        def counted(self, *scenes, written=written, **named):  # mjlab from 1.6.2 on names the scenes that a reset writes
+            written[0] += 1
+            entity_write(self, *scenes, **named)
+
+        env.reset()
+        type(env.game.players[0]).write_data_to_sim = counted
+        try:
+            for _ in range(3):
+                obs, reward, _, _ = env.step(torch.zeros(8, env.joints, device=env.device))
+        finally:
+            type(env.game.players[0]).write_data_to_sim = entity_write
+        assert torch.isfinite(obs['obs']).all() and torch.isfinite(reward).all()
+        counts[held] = written[0]
+        entities = len(scene.entities)           # mjlab writes every entity of the scene: the players, the ball, the field
+    decimation = 4
+    assert counts[True] == 3 * entities and counts[False] == 3 * entities * decimation, counts
+
+
+def test_the_fast_physics_setting_steps_the_same_game_on_our_solver():
+    """`fast_physics: True` (needs the package `triphys` on the path): the constraint problem of every physics step
+    is solved by our per-robot solver in place of MuJoCo Warp's, the robots' unused sensors are off and the refresh
+    before the observations works out positions and velocities only. The game is the same: from the same start the
+    same actions lead to the same observations, to what two solvers' rounding leaves."""
+    pytest.importorskip('triphys')
+    import warp as wp
+    seen = {}
+    for name, fast in (('plain', False), ('again', False), ('ours', True)):
+        env = ve.MjlabSoccerVecEnv('mjlab_soccer', 32, team_size=2, fast_physics=fast, **QUIET)
+        assert (env.solver is not None) == fast
+        obs = env.reset()
+        generator = torch.Generator(device=env.device).manual_seed(21)
+        for _ in range(5):
+            obs, reward, _, _ = env.step(0.3 * (2.0 * torch.rand(32, env.joints, generator=generator, device=env.device) - 1.0))
+        seen[name] = torch.cat([obs['states'], reward[:, None]], dim=-1)
+        if fast:
+            assert int(wp.to_torch(env.solver.passes).sum()) > 0, 'our solve ran'
+
+    def apart(a, b):                             # the mean gap, and the share of the numbers more than 5% apart
+        gap = (a - b).abs() / (1.0 + a.abs())
+        return float(gap.mean()), float((gap > 5e-2).float().mean())
+
+    # MuJoCo Warp's own solve does not repeat to the bit, and a contact made a step earlier or later changes a
+    # joint's speed: so the measure is against what two plain runs differ by
+    (own_mean, own_far), (mean, far) = apart(seen['plain'], seen['again']), apart(seen['plain'], seen['ours'])
+    assert torch.isfinite(seen['ours']).all()
+    assert mean < max(3.0 * own_mean, 1e-3) and far < max(3.0 * own_far, 3e-3), (mean, far, own_mean, own_far)
+    print('APART plain-again', own_mean, own_far, 'plain-ours', mean, far)
+
+
+def test_fast_physics_refresh_keeps_mujoco_warps_solver_and_changes_no_number():
+    """`fast_physics: refresh` is the part that is not the solver: sensors off and the light refresh, on MuJoCo
+    Warp's own solve (for one robot a scene, where our solver is the slower one). The game's numbers are then the
+    plain env's to what MuJoCo Warp itself repeats to."""
+    pytest.importorskip('triphys')
+    seen = {}
+    for mode in (False, 'refresh'):
+        env = ve.MjlabSoccerVecEnv('mjlab_soccer', 32, team_size=0, fast_physics=mode, **QUIET)
+        assert env.solver is None
+        obs = env.reset()
+        generator = torch.Generator(device=env.device).manual_seed(22)
+        for _ in range(8):
+            obs, reward, _, _ = env.step(0.3 * (2.0 * torch.rand(32, env.joints, generator=generator, device=env.device) - 1.0))
+        seen[mode] = torch.cat([obs['states'], reward[:, None]], dim=-1)
+    gap = (seen[False] - seen['refresh']).abs() / (1.0 + seen[False].abs())
+    assert gap.mean() < 1e-4 and (gap > 5e-2).float().mean() < 1e-3, (float(gap.mean()), float(gap.max()))
+    with pytest.raises(ValueError, match='fast_physics'):
+        ve.MjlabSoccerVecEnv('mjlab_soccer', 4, team_size=0, fast_physics='quick', **QUIET)
+
+
+def test_three_against_three_builds_and_plays():
+    """`team_size: 3`: six G1s a scene. A player sees its two team mates first, then the three opponents."""
+    from rl_games.envs.mjlab_soccer import symmetry as sym
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 24, team_size=3, pitch=[20.0, 14.0], **QUIET)
+    game = env.game
+    assert env.players == 6 and env.num_envs == 4 and game.names == ('home_0', 'home_1', 'home_2', 'away_0', 'away_1', 'away_2')
+    assert env.obs_dim == 465 + 14 + 7 * 5
+    others = torch.stack(game._others(), dim=1).tolist()             # (P, 5): who each player's slots show
+    assert others[0] == [1, 2, 3, 4, 5] and others[2] == [0, 1, 3, 4, 5] and others[4] == [5, 3, 0, 1, 2]
+    obs = env.reset()
+    for _ in range(4):
+        obs, reward, _, infos = env.step(torch.zeros(24, env.joints, device=env.device))
+    assert obs['obs'].shape == (24, env.obs_dim) and torch.isfinite(obs['obs']).all() and torch.isfinite(reward).all()
+    place = game.root_position()
+    assert (place[..., 0].abs() < 10.0).all() and (place[..., 1].abs() < 7.0).all(), 'everybody starts on the pitch'
+    gap = (place[:, :, None, :2] - place[:, None, :, :2]).norm(dim=-1) + 10.0 * torch.eye(6, device=env.device)
+    assert gap.min() > 0.5, 'nobody starts inside another player'
+    maps = sym.three_v_three()
+    assert maps == sym.maps(3) and len(maps['obs_perm']) == env.obs_dim
+
+
+def test_ball_info_goes_through_the_env_the_widening_and_the_mirror(tmp_path):
+    """The setting `ball_info` (see `game.observe`): the env's observation, the widening of a solo checkpoint and the
+    mirror maps all count its numbers; the mirror leaves them as they are (distances, speeds along a line, a cosine,
+    a team: none has a left or a right)."""
+    from rl_games.envs import mjlab_soccer_tools as tools
+    from rl_games.envs.mjlab_soccer import symmetry as sym
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 12, team_size=3, pitch=[20.0, 14.0], ball_info=True, **QUIET)
+    width = ec.PROPRIO_DIM + gm.game_dim(6, ball_info=True)
+    assert env.obs_dim == width == 465 + 14 + 5 * 7 + 5 * 3 + 1 and env.game.ball_info
+    obs = env.reset()
+    assert obs['obs'].shape == (12, width) and obs['states'].shape == (12, width + gm.PRIVILEGED_DIM)
+    maps, plain = sym.maps(3, ball_info=True), sym.maps(3)
+    assert maps == sym.three_v_three_ball_info() and len(maps['obs_perm']) == width
+    assert maps['obs_perm'][:len(plain['obs_perm'])] == plain['obs_perm'] and maps['obs_perm'][-16:] == list(range(width - 16, width))
+    assert maps['obs_sign'][-16:] == [1.0] * 16 and maps['act_perm'] == plain['act_perm']
+    solo = constant_checkpoint(tmp_path / 'solo.pth', ec.PROPRIO_DIM + gm.game_dim(1), 0.25)
+    assert tools.widen(solo, str(tmp_path / 'wide.pth'), players=6, ball_info=True) == width
+
+
+def test_the_past_goes_through_the_env_the_mirror_and_the_seats(tmp_path):
+    """`past` adds its numbers behind everything else: what a body without it reads is where it was, the critic's state is as
+    without it, the mirror turns it as it turns what is seen now, and `Seats` plays bodies with and without it together."""
+    from rl_games.envs import mjlab_soccer_tools as tools
+    from rl_games.envs.mjlab_soccer import symmetry as sym
+    from rl_games.envs.mjlab_soccer.league import FrozenActor
+    from rl_games.envs.mjlab_soccer.seats import Seats
+    more = dict(team_size=3, pitch=[20.0, 14.0], ball_info=True, pass_info=True, role_info=True)
+    base = ec.PROPRIO_DIM + gm.game_dim(6, True, True, True)
+    plain, maps = sym.maps(3, ball_info=True, pass_info=True, role_info=True), sym.maps(3, ball_info=True, pass_info=True, role_info=True, past=2)
+    assert len(maps['obs_perm']) == base + 82 and maps['obs_perm'] == plain['obs_perm'] + list(range(base, base + 82))
+    now = plain['obs_sign'][465:471] + plain['obs_sign'][479:514]
+    assert maps['obs_sign'] == plain['obs_sign'] + now + now
+    solo, old = constant_checkpoint(tmp_path / 'solo.pth', ec.PROPRIO_DIM + gm.game_dim(1), 0.25), str(tmp_path / 'old.pth')
+    assert tools.widen(solo, old, players=6, ball_info=True, pass_info=True, role_info=True) == base
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 12, past=[10, 20], opponent='league', two_footed=True, league={'start': old}, **more, **QUIET)
+    assert env.obs_dim == base + 82 and env.state_dim == base + gm.PRIVILEGED_DIM
+    obs = env.reset()
+    for k in range(25):
+        assert torch.allclose(obs['obs'][:, :base], obs['states'][:, :base]) and torch.isfinite(obs['obs']).all()
+        seen = obs['obs'][:, 465:471]
+        if k == 0:
+            assert torch.allclose(obs['obs'][:, base:base + 6], seen, atol=1e-4), 'no past at the start'
+        obs = env.step(torch.zeros(12, 29, device=env.device))[0]
+    full = str(tmp_path / 'full.pth')
+    constant_checkpoint(full, base + 82, 0.5)
+    both = Seats(FrozenActor(full, env.device), 4, 3, base + 82, env.device, keeper=FrozenActor(solo, env.device), two_footed=True, past=2)
+    other = Seats(FrozenActor(old, env.device), 4, 3, base + 82, env.device, two_footed=True, past=2)
+    assert [len(feet.obs_perm) for feet in both.feet] == [479, base + 82] and len(other.feet[0].obs_perm) == base
+    assert both.act(torch.randn(24, base + 82, device=env.device)).shape == other.act(torch.randn(24, base + 82, device=env.device)).shape == (24, 29)
+
+
+def test_role_info_tells_every_player_its_seat(tmp_path):
+    """`role_info` (Denys, 25 Dec: "one conditioned net"): the last numbers of the observation say which seat of its team a
+    player has (the first is the goalkeeper with `spawn.goalie`), the same for both teams; the widening, the mirror, the
+    league and `Seats` count them, and a body without them reads what comes before."""
+    from rl_games.envs import mjlab_soccer_tools as tools
+    from rl_games.envs.mjlab_soccer import symmetry as sym
+    from rl_games.envs.mjlab_soccer.league import FrozenActor
+    from rl_games.envs.mjlab_soccer.seats import Seats
+    more = dict(team_size=3, pitch=[20.0, 14.0], ball_info=True, pass_info=True, two_footed=True)
+    plain = ec.PROPRIO_DIM + gm.game_dim(6, True, True)
+    assert gm.game_dim(1, True, True, True) == gm.game_dim(1) and gm.game_dim(6, True, True, True) == gm.game_dim(6, True, True) + 3
+    maps = sym.maps(3, ball_info=True, pass_info=True, role_info=True)
+    assert maps['obs_perm'][-3:] == [plain, plain + 1, plain + 2] and maps['obs_sign'][-3:] == [1.0] * 3
+    solo = constant_checkpoint(tmp_path / 'solo.pth', ec.PROPRIO_DIM + gm.game_dim(1), 0.25)
+    wide, old = str(tmp_path / 'wide.pth'), str(tmp_path / 'old.pth')
+    assert tools.widen(solo, wide, players=6, ball_info=True, pass_info=True, role_info=True) == plain + 3
+    assert tools.widen(solo, old, players=6, ball_info=True, pass_info=True) == plain
+    env = ve.MjlabSoccerVecEnv('mjlab_soccer', 12, role_info=True, opponent='league', league={'start': old}, **more, **QUIET)
+    seats = torch.eye(3, device=env.device)
+    assert env.obs_dim == plain + 3
+    obs = env.reset()
+    for _ in range(3):
+        assert torch.equal(obs['obs'].reshape(4, 3, -1)[..., -3:], seats.expand(4, 3, 3))
+        assert torch.equal(obs['states'].reshape(4, 3, -1)[..., plain:plain + 3], seats.expand(4, 3, 3))
+        assert torch.equal(env._away_obs[..., -3:], seats.expand(4, 3, 3))
+        obs = env.step(torch.zeros(12, 29, device=env.device))[0]
+    both = Seats(FrozenActor(wide, env.device), 4, 3, plain + 3, env.device, two_footed=True)
+    assert len(both.feet[0].obs_perm) == plain + 3
+    pair = Seats(FrozenActor(old, env.device), 4, 3, plain + 3, env.device, keeper=FrozenActor(old, env.device), two_footed=True)
+    seen = torch.randn(4, 6, plain + 3, device=env.device)
+    other = seen.clone()
+    other[..., -3:] = 9.0
+    assert pair.act(seen.reshape(24, -1)).shape == (24, 29) and torch.equal(pair.act(seen.reshape(24, -1)), pair.act(other.reshape(24, -1)))
