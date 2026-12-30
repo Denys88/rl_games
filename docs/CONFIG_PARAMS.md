@@ -189,6 +189,30 @@ used for minibatch updates; `info/lr_at_min_fraction` and
 bounds. These distinguish applied rates from the final rate scheduled for
 the next update.
 
+### Hyperparameters when a checkpoint is restored
+
+On a PPO restore (`--checkpoint`, a PBT restart) the config's
+`learning_rate`, `entropy_coef` and `weight_decay` are used. A value that a
+schedule has moved (`lr_schedule: adaptive` or `linear`, `schedule_entropy`)
+continues from the checkpoint, and is scaled by config/stored when the
+config value differs from the one the checkpoint was trained with.
+`weight_decay` is written to every param group of the optimizer.
+
+Changed in 2.0.0: in 1.6.5 a resume started the adaptive learning rate over
+from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
+
+When a restore leaves the learner a value other than the checkpoint's, rank
+0 prints one line, for example `restore: the config changes the
+checkpoint's learning_rate 0.0002 -> 0.0003`. The line names the learner's
+values only: with `central_value_config`, an edited `learning_rate` or
+`weight_decay` of the central value network is applied without a line.
+
+One case keeps the checkpoint's value: a checkpoint that stores a scheduled
+value but not the config it was trained with (written by a development
+version between 1.6.5 and 2.0.0) keeps that value under `adaptive` and
+`linear`, also when the config's `learning_rate` was edited. The full rule
+is in [PBT.md](PBT.md#hyperparameters-on-restore).
+
 ### Central critic and `use_experimental_cv`
 
 With `central_value_config`, continuous PPO obtains rollout values from the
@@ -198,6 +222,13 @@ auxiliary loss changes the policy outside PPO's surrogate clipping.
 `use_experimental_cv: false` disables that auxiliary loss while retaining
 the central critic. It does not disable value training when no central
 critic is configured.
+
+A checkpoint trained without `central_value_config` can be restored into
+a run that has one: the actor, its optimizer and the counters come from
+the checkpoint, the central critic keeps its initialization, and a
+warning says so. The untrained critic supplies the advantages from the
+first update, so a trained policy can lose performance until the critic
+has caught up.
 
 ### Policy diagnostics
 
