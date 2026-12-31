@@ -140,16 +140,23 @@ def test_repeated_bootstrap_reads_preserve_critic_state(make_agent, rnn_kind, ep
             torch.testing.assert_close(actual_state, expected_state)
 
 
+@pytest.mark.parametrize('discrete', [False, True])
 @pytest.mark.parametrize('rnn_kind', ['gru', 'lstm'])
-def test_the_critic_trains_without_asking_for_the_final_states(make_agent, rnn_kind):
+def test_policy_and_critic_train_without_asking_for_the_final_states(make_agent, rnn_kind, discrete):
     # what lets the RNN take one call for all the episodes of a minibatch
-    agent = make_agent(rnn_kind)
-    asked = []
-    agent.central_value_net.model.a2c_network.rnn.register_forward_pre_hook(
-        lambda module, args, kwargs: asked.append((torch.is_grad_enabled(), kwargs.get('final_states', True))),
-        with_kwargs=True)
+    agent = make_agent(rnn_kind, discrete=discrete)
+    asked = {'policy': set(), 'critic': set()}
+
+    def listen(name, model):
+        model.a2c_network.rnn.register_forward_pre_hook(
+            lambda module, args, kwargs: asked[name].add((torch.is_grad_enabled(), kwargs.get('final_states', True))),
+            with_kwargs=True)
+
+    listen('policy', agent.model)
+    listen('critic', agent.central_value_net.model)
     agent.train_epoch()
-    assert {states for training, states in asked if training} == {False}
+    rollout, training = (False, True), (True, False)
+    assert asked == {'policy': {rollout, training}, 'critic': {rollout, training}}
 
 
 def _reference_returns(rewards, values, dones, last_values, last_dones, gamma, tau):

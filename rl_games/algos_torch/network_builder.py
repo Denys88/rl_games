@@ -106,8 +106,9 @@ class NetworkBuilder:
 
         def _run_rnn(self, rnn, input, states, dones, obs_dict):
             bptt_len = obs_dict.get('bptt_len', 0)
+            # return_rnn_states False: the caller does not hand the states on, as in the training of the PPO agents
             # not for a subclass with a forward of its own, which need not know final_states
-            if obs_dict.get('is_train', False) and type(rnn).forward is RnnWithDones.forward:
+            if not obs_dict.get('return_rnn_states', True) and type(rnn).forward is RnnWithDones.forward:
                 return rnn(input, states, dones, bptt_len, final_states=False)
             return rnn(input, states, dones, bptt_len)
 

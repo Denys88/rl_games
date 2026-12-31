@@ -135,8 +135,9 @@ def test_a_network_trains_with_one_rnn_call_and_rolls_out_with_its_states(separa
     dones = torch.zeros(64, 16)
     dones[0, 3] = dones[5, 7] = 1.0
 
-    mu, _, value, _ = net({'obs': torch.randn(64 * 16, 3), 'rnn_states': states, 'seq_length': 16,
-                           'dones': dones.flatten(), 'is_train': True})
+    mu, _, value, final = net({'obs': torch.randn(64 * 16, 3), 'rnn_states': states, 'seq_length': 16,
+                               'dones': dones.flatten(), 'return_rnn_states': False})
+    assert not any(torch.is_tensor(s) for s in final or ())
     assert mu.shape == (64 * 16, 2) and value.shape == (64 * 16, 1)
     assert all(s == [68] for s in sizes)
 
@@ -152,8 +153,31 @@ def test_a_network_trains_with_an_rnn_that_has_its_own_forward():
     net = _network()
     net.rnn = OwnForward(8, 4)
     mu, _, _, states = net({'obs': torch.randn(8 * 4, 3), 'rnn_states': tuple(torch.zeros(1, 8, 4) for _ in range(2)),
-                            'seq_length': 4, 'dones': torch.zeros(8 * 4), 'is_train': True})
+                            'seq_length': 4, 'dones': torch.zeros(8 * 4), 'return_rnn_states': False})
     assert mu.shape == (8 * 4, 2) and states[0].shape == (1, 8, 4)
+
+
+@pytest.mark.parametrize('separate', [False, True])
+@pytest.mark.parametrize('with_dones', [False, True])
+def test_a_sequence_trained_in_two_halves_equals_the_whole(separate, with_dones):
+    # what the distillation of a recurrent student does: is_train, and the states handed on to the next forward
+    net = _network(separate)
+    obs, dones = torch.randn(2, 8, 3), torch.zeros(2, 8)
+    dones[0, 2] = dones[1, 5] = 1.0   # an episode starts inside each half
+
+    def forward(steps, states):
+        batch = {'obs': obs[:, steps].flatten(0, 1), 'rnn_states': states, 'seq_length': obs[:, steps].size(1),
+                 'is_train': True}
+        if with_dones:
+            batch['dones'] = dones[:, steps].flatten()
+        mu, _, value, states = net(batch)
+        return torch.cat([mu, value], dim=1).view(2, -1, 3), states
+
+    start = tuple(torch.randn(1, 2, 4) for _ in range(4 if separate else 2))
+    whole, _ = forward(slice(0, 8), start)
+    first, states = forward(slice(0, 4), start)
+    second, _ = forward(slice(4, 8), states)
+    torch.testing.assert_close(torch.cat([first, second], dim=1), whole)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')

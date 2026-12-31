@@ -220,6 +220,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         rnn_masks = input_dict.get('rnn_masks', None)
         if self.is_rnn:
             batch_dict['rnn_states'] = input_dict['rnn_states']
+            batch_dict['return_rnn_states'] = False
             batch_dict['seq_length'] = self.seq_length
 
             if self.zero_rnn_on_done:
