@@ -1038,7 +1038,6 @@ class SACBuilder(NetworkBuilder):
                 self.critic = self._build_critic(1, **critic_mlp_args)
                 print("Building Critic Target")
                 self.critic_target = self._build_critic(1, **critic_mlp_args)
-                self.critic_target.load_state_dict(self.critic.state_dict())
 
             mlp_init = self.init_factory.create(**self.initializer)
             if self.has_cnn:
@@ -1052,6 +1051,10 @@ class SACBuilder(NetworkBuilder):
                     mlp_init(m.weight)
                     if getattr(m, "bias", None) is not None:
                         torch.nn.init.zeros_(m.bias)
+
+            # After the initializers, which draw new weights for every module.
+            if self.separate:
+                self.critic_target.load_state_dict(self.critic.state_dict())
 
         def _build_critic(self, output_dim, **mlp_args):
             return DoubleQCritic(output_dim, **mlp_args)

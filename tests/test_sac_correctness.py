@@ -136,10 +136,10 @@ class SameStepFakeVecEnv(FakeNextStepVecEnv):
         return info
 
 
-def make_fake_env_sac_agent(num_envs=3, ep_len=EP_LEN, env_cls=FakeNextStepVecEnv, **config_overrides):
+def make_fake_env_sac_agent(num_envs=3, ep_len=EP_LEN, env_cls=FakeNextStepVecEnv, params=None, **config_overrides):
     from rl_games.torch_runner import Runner
     fake = env_cls(num_envs, ep_len)
-    params = _load_params(SAC_YAML)
+    params = params or _load_params(SAC_YAML)
     cfg = params['config']
     cfg.pop('env_config', None)
     cfg.update({
@@ -430,6 +430,94 @@ def test_gymnasium_manual_path_declares_same_step():
 def test_fake_env_declares_next_step_mode():
     agent, fake = make_fake_env_sac_agent()
     assert agent.env_info.get('autoreset_mode') == 'next_step'
+
+
+class SharedMemoryVecEnv:
+    """Returns every step in the arrays (or tensors) it returned before, like a simulator that hands out
+    views of its state, and overwrites the actions it was given. reuse=False: the same data, nothing shared."""
+
+    def __init__(self, env, tensors=True, reuse=True):
+        self.env, self.tensors, self.reuse = env, tensors, reuse
+        self.shared = {}
+
+    def __getattr__(self, name):
+        return getattr(self.env, name)
+
+    def _out(self, key, value):
+        if isinstance(value, dict):
+            return {name: self._out(name, item) for name, item in value.items()}
+        new = torch.as_tensor(value).clone() if self.tensors else np.array(value)
+        if not self.reuse:
+            return new
+        shared = self.shared.setdefault(key, new)
+        shared[:] = new
+        return shared
+
+    def reset(self):
+        return self._out('obs', self.env.reset())
+
+    def step(self, actions):
+        obs, rewards, dones, infos = self.env.step(actions)
+        if self.reuse:
+            actions[:] = 0
+        return self._out('obs', obs), self._out('rewards', rewards), self._out('dones', dones), self._out('infos', infos)
+
+
+class Uint8SameStepFakeVecEnv(SameStepFakeVecEnv):
+    def _obs(self):
+        return super()._obs().astype(np.uint8)
+
+    def get_env_info(self):
+        return dict(super().get_env_info(), observation_space=spaces.Box(0, 255, (OBS_DIM,), dtype=np.uint8))
+
+
+@pytest.mark.parametrize('tensors', [True, False], ids=['tensors', 'numpy'])
+@pytest.mark.parametrize('n_step', [1, 3])
+@pytest.mark.parametrize('env_cls, memory_efficient', [
+    (StaggeredFakeNextStepVecEnv, False),
+    (functools.partial(SameStepFakeVecEnv, provide_final_obs=True), False),
+    (functools.partial(SameStepFakeVecEnv, provide_final_obs=True), True),
+    (functools.partial(Uint8SameStepFakeVecEnv, provide_final_obs=True), False),
+], ids=['next_step', 'same_step', 'same_step-memory_efficient', 'same_step-uint8'])
+def test_replay_does_not_depend_on_the_env_reusing_its_memory(tensors, n_step, env_cls, memory_efficient):
+    # The replay stores s_t and the action after the env has stepped, and n-step returns keep whole
+    # steps for n - 1 more: all must still hold the values of that step.
+
+    def replay(reuse):
+        agent, _ = make_fake_env_sac_agent(
+            env_cls=lambda *args: SharedMemoryVecEnv(env_cls(*args), tensors, reuse),
+            n_step=n_step, replay_memory_efficient=memory_efficient, num_steps_per_episode=3 * EP_LEN)
+        torch.manual_seed(0)
+        agent.init_tensors()
+        agent.obs = agent.env_reset()
+        agent.play_steps(random_exploration=True)
+        agent.writer.close()
+        buffer = agent.replay_buffer
+        if memory_efficient:
+            return buffer.sample_batch(0, rows=torch.arange(buffer.size - n_step * agent.num_actors))
+        return {name: getattr(buffer, name)[:buffer.idx] for name in (
+            'obses', 'actions', 'rewards', 'next_obses', 'dones', 'truncated')}
+
+    expected, actual = replay(reuse=False), replay(reuse=True)
+    assert expected['truncated'].any()
+    for name, value in expected.items():
+        if value is not None:
+            torch.testing.assert_close(actual[name], value, rtol=0, atol=0, msg=lambda m: f'{name}: {m}')
+
+
+@pytest.mark.parametrize('initializer', [
+    {'name': 'default'},
+    {'name': 'orthogonal_initializer', 'gain': 1.0},
+    {'name': 'variance_scaling_initializer', 'scale': 2.0},
+], ids=lambda initializer: initializer['name'])
+def test_target_critic_starts_as_a_copy_of_the_critic(initializer):
+    params = _load_params(SAC_YAML)
+    params['network']['mlp']['initializer'] = initializer
+    agent, _ = make_fake_env_sac_agent(params=params)
+    net = agent.model.sac_network
+    agent.writer.close()
+    for (name, critic), target in zip(net.critic.named_parameters(), net.critic_target.parameters()):
+        assert torch.equal(critic, target), name
 
 
 class MultiAgentFakeNextStepVecEnv(FakeNextStepVecEnv):

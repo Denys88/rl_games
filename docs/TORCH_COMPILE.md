@@ -106,8 +106,7 @@ in the simulator.
 
 If you encounter compilation errors:
 1. Set `torch_compile: false` to disable compilation
-2. Update to PyTorch 2.2 or newer
-3. Check for custom operations that may not support torch.compile
+2. Check for custom operations that may not support torch.compile
 
 ### CUDA Graph Errors with RNN/LSTM
 
