@@ -257,7 +257,6 @@ class SACAgent(BaseAlgorithm):
         if backend == 'nccl':  # this rank's GPU before any CUDA work or the process group
             device = f'cuda:{self.local_rank}'
             torch.cuda.set_device(self.local_rank)
-            torch_ext.check_nccl(device)
             config['device'] = device
             env_config = config.get('env_config') or {}
             if str(env_config.get('device', '')).startswith('cuda'):
