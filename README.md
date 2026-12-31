@@ -294,6 +294,8 @@ Triton is enabled by default. To disable:
 RLG_NO_TRITON=1 python runner.py --train --file rl_games/configs/mujoco/ant.yaml
 ```
 
+Triton needs a C compiler (`gcc` or `clang`) to build the kernel. Without one, rl_games says so and uses the PyTorch loop, which computes the same values and takes 1 to 2 ms more per epoch.
+
 With an NVIDIA GPU, run the benchmark to see the speedup:
 
 ```bash
@@ -469,7 +471,7 @@ Additional environment supported properties and functions
   * Population Based Training in the core library, `rl_games.common.pbt`: the DexPBT and threshold replacement rules, restarts in place, through a supervisor or in the running process, and members on several GPUs. `examples/pbt` is a runnable CartPole population; see [docs/PBT.md](docs/PBT.md) (#359, #382).
   * MJLab support, with configs and results for Unitree Go1 and G1, WujiHand and MicroDuck, and live viewer play with runtime commands; see [docs/MJLAB.md](docs/MJLAB.md) (#347, #360, #372, #381).
   * Apple Silicon: training on MPS with `device: mps` (#351).
-  * Triton kernel for GAE, used when Triton is installed; `RLG_NO_TRITON=1` turns it off (#346, #358).
+  * Triton kernel for GAE, used when Triton is installed and the machine has a C compiler; `RLG_NO_TRITON=1` turns it off (#346, #358).
   * SAC: multi-GPU data-parallel training (`multi_gpu: True`), FlashSAC options, CUDA-graph updates (`update_cuda_graph`) and the replay buffer in checkpoints (`save_replay_buffer`) (#340, #395, #396). MuJoCo results are in [docs/SAC_BENCHMARKS.md](docs/SAC_BENCHMARKS.md).
   * PPO options: `mixed_precision: fp16` and `bf16`, `sigma_parametrization` (`exp`, `softplus`, `linear`), `min_sigma`, `max_sigma`, `logstd_bounds`, `kl_reference`, `kl_schedule_source` and `lr_multiplier`; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md) (#360, #362, #381, #383, #422).
   * `stop_fn`: a custom stop callback for training (#350).

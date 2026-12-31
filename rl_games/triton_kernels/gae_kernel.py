@@ -2,6 +2,7 @@
 
 Provides compute_gae() which automatically dispatches to a Triton kernel
 when available and enabled, otherwise falls back to the PyTorch loop.
+It does the same when Triton cannot build the kernel: that needs a C compiler.
 
 Disable Triton: export RLG_NO_TRITON=1
 """
@@ -122,6 +123,7 @@ def _triton_gae(mb_rewards, mb_values, mb_dones, last_values, last_dones, gamma,
 
 
 _backend_logged = False
+_triton_state = 'untried'   # after the first launch: 'works' or 'failed'
 
 
 def compute_gae(mb_rewards, mb_values, mb_dones, last_values, last_dones, gamma, tau):
@@ -139,11 +141,23 @@ def compute_gae(mb_rewards, mb_values, mb_dones, last_values, last_dones, gamma,
     Returns:
         mb_advs: [horizon_length, num_envs, value_size]
     """
-    use_triton = USE_TRITON and mb_rewards.is_cuda
-    global _backend_logged
+    global _backend_logged, _triton_state
+    inputs = (mb_rewards, mb_values, mb_dones, last_values, last_dones, gamma, tau)
+    use_triton = USE_TRITON and mb_rewards.is_cuda and _triton_state != 'failed'
+    mb_advs = None
+    if use_triton and _triton_state == 'untried':
+        # The first launch builds the kernel, and Triton needs a C compiler for that. torch brings
+        # Triton along but no compiler, so on a machine without one this has to work as well.
+        try:
+            mb_advs = _triton_gae(*inputs)
+            _triton_state = 'works'
+        except Exception as e:
+            _triton_state, use_triton = 'failed', False
+            print(f'compute_gae: Triton could not build its kernel ({type(e).__name__}: {e}). '
+                  'The PyTorch loop computes the same advantages; the training goes on with it.')
     if not _backend_logged:
         print(f'compute_gae: using {"Triton" if use_triton else "PyTorch"} backend')
         _backend_logged = True
-    if use_triton:
-        return _triton_gae(mb_rewards, mb_values, mb_dones, last_values, last_dones, gamma, tau)
-    return _pytorch_gae(mb_rewards, mb_values, mb_dones, last_values, last_dones, gamma, tau)
+    if mb_advs is not None:
+        return mb_advs
+    return _triton_gae(*inputs) if use_triton else _pytorch_gae(*inputs)

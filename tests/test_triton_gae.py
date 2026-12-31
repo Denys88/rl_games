@@ -138,3 +138,76 @@ def test_rlg_no_triton_env_values_do_not_crash(value):
     assert result.returncode == 0, result.stderr
     if value.strip().lower() in ('1', 'true', 'yes'):
         assert result.stdout.strip() == 'False'
+
+
+class OnGpu(torch.Tensor):
+    """A CPU tensor that compute_gae takes for one on the GPU."""
+    is_cuda = True
+
+
+def gpu_like_inputs():
+    rewards, *others = make_inputs(8, 4, 1)
+    return (rewards.as_subclass(OnGpu), *others)
+
+
+@pytest.fixture
+def fresh_backend(monkeypatch):
+    """compute_gae as in a new process with Triton switched on."""
+    from rl_games.triton_kernels import gae_kernel
+    monkeypatch.setattr(gae_kernel, 'USE_TRITON', True)
+    monkeypatch.setattr(gae_kernel, '_triton_state', 'untried')
+    monkeypatch.setattr(gae_kernel, '_backend_logged', False)
+    return gae_kernel
+
+
+def test_pytorch_loop_replaces_a_triton_that_cannot_start(fresh_backend, monkeypatch, capsys):
+    """torch brings Triton along, but its first launch needs a C compiler. Without one the
+    training has to go on, and the output has to say what happened."""
+    tried = []
+
+    def no_compiler(*args):
+        tried.append(1)
+        raise RuntimeError('Failed to find C compiler.')
+
+    monkeypatch.setattr(fresh_backend, '_triton_gae', no_compiler)
+    inputs = gpu_like_inputs()
+    for _ in range(3):
+        assert torch.equal(compute_gae(*inputs, 0.99, 0.95), _pytorch_gae(*inputs, 0.99, 0.95))
+    assert len(tried) == 1, 'every epoch would try the build again'
+    out = capsys.readouterr().out
+    assert 'Failed to find C compiler.' in out and 'using PyTorch backend' in out
+
+
+def test_an_error_after_the_first_launch_is_not_hidden(fresh_backend, monkeypatch):
+    results = iter([torch.ones(8, 4, 1), RuntimeError('CUDA error: an illegal memory access')])
+
+    def works_once(*args):
+        r = next(results)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    monkeypatch.setattr(fresh_backend, '_triton_gae', works_once)
+    inputs = gpu_like_inputs()
+    assert torch.equal(compute_gae(*inputs, 0.99, 0.95), torch.ones(8, 4, 1))
+    with pytest.raises(RuntimeError, match='illegal memory access'):
+        compute_gae(*inputs, 0.99, 0.95)
+
+
+@pytest.mark.skipif(not TRITON_CUDA, reason='requires CUDA and triton')
+@pytest.mark.parametrize('compiler', ['missing', 'failing'])
+def test_gae_runs_on_the_gpu_without_a_working_c_compiler(compiler, tmp_path):
+    code = (
+        'import sys; sys.path.insert(0, "tests")\n'
+        'from test_triton_gae import make_inputs, compute_gae, _pytorch_gae\n'
+        'import torch\n'
+        'x = make_inputs(16, 64, 1, device="cuda")\n'
+        'assert torch.equal(compute_gae(*x, 0.99, 0.95), _pytorch_gae(*x, 0.99, 0.95))\n')
+    env = {k: v for k, v in os.environ.items() if k not in ('CC', 'CXX', 'RLG_NO_TRITON')}
+    env.update(PATH=str(tmp_path), TRITON_CACHE_DIR=str(tmp_path / 'cache'))   # an old build would need no compiler
+    if compiler == 'failing':
+        env['CC'] = '/bin/false'
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, '-c', code], env=env, cwd=root, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert 'using PyTorch backend' in r.stdout, r.stdout
