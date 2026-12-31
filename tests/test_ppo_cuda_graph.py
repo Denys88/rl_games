@@ -211,6 +211,23 @@ def test_a_batch_without_masks_is_not_trained_with_the_old_ones():
 
 
 @cuda
+@pytest.mark.parametrize('rows', [1, 10])
+def test_a_minibatch_of_another_size_is_trained_as_it_is(rows):
+    agents = [make_agent(captured, normalize_input=False) for captured in (False, True)]
+    means = []
+    for agent in agents:
+        torch.cuda.manual_seed(3)
+        train(agent, 2)
+        agent.prepare_dataset(agent.play_steps())
+        few = {k: v[:rows] if torch.is_tensor(v) else v for k, v in agent.dataset[0].items()}
+        means.append(agent.train_actor_critic(few)[6])
+
+    assert means[0].shape == (rows, ACT_DIM) and means[0].isfinite().all()
+    assert_same(means[1], means[0])
+    assert_same(learner_state(agents[1]), learner_state(agents[0]))
+
+
+@cuda
 @pytest.mark.parametrize('saved_by, loaded_by', [(True, False), (False, True), (True, True)])
 def test_a_checkpoint_continues_with_and_without_the_captured_step(saved_by, loaded_by):
     agent = make_agent(saved_by, **ADAPTIVE)

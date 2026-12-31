@@ -114,7 +114,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
     def _captured_values(self, batch):
         """What a graph keeps as it was at the capture: Python numbers, the inputs, the weights it trains."""
         return (self.optimizer, self.e_clip, self.critic_coef, self.entropy_coef, self.bounds_loss_coef, self.grad_norm,
-                self.symmetry_loss_coef, self.clip_value, *batch,
+                self.symmetry_loss_coef, self.clip_value, *((k, v.shape, v.dtype, v.device) for k, v in batch.items()),
                 *(v for group in self.optimizer.param_groups for k, v in group.items() if k not in ('params', 'lr')),
                 *((p.requires_grad, p.data_ptr()) for p in self.model.parameters()))
 
