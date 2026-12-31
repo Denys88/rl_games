@@ -4,7 +4,7 @@ Watch a checkpoint drive any registered mjlab task in real time::
 
     python -m rl_games.envs.mjlab_play \
         --file rl_games/configs/mjlab/ppo_go1_velocity.yaml \
-        --checkpoint runs/MJLab_Go1_Velocity/nn/MJLab_Go1_Velocity.pth
+        --checkpoint runs/MJLab_Go1_Velocity_<day-hour-minute-second>/nn/MJLab_Go1_Velocity.pth
 
 Uses mjlab's own viewers (mjlab >= 1.5.3):
 
