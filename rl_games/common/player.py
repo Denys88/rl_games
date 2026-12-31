@@ -83,7 +83,7 @@ class BasePlayer(object):
             patterns = ["*.pth"]
             from watchdog.observers import Observer
             from watchdog.events import PatternMatchingEventHandler
-            self.file_events = PatternMatchingEventHandler(patterns)
+            self.file_events = PatternMatchingEventHandler(patterns=patterns)
             self.file_events.on_created = self.on_file_created
             self.file_events.on_modified = self.on_file_modified
 
@@ -296,7 +296,7 @@ class BasePlayer(object):
         return registration is not None and 'env_creator' not in registration
 
     def create_env(self):
-        return env_configurations.configurations[self.env_name]['env_creator'](**self.env_config)
+        return env_configurations.registered(self.env_name)['env_creator'](**self.env_config)
 
     def get_action(self, obs, is_deterministic=False):
         raise NotImplementedError('step')

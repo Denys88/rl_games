@@ -10,6 +10,7 @@ from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
 from rl_games.algos_torch import torch_ext
 from rl_games.common import schedulers
+from rl_games.common.algo_observer import call_new_hook
 from rl_games.common.config_counts import config_count
 from rl_games.common.experience import ExperienceBuffer
 from rl_games.common.interval_summary_writer import IntervalSummaryWriter
@@ -981,7 +982,7 @@ class A2CBase(BaseAlgorithm):
             merge_rank_stats(m, lambda t: dist.all_reduce(t, op=dist.ReduceOp.SUM))
 
     def train_epoch(self):
-        self.algo_observer.before_steps()
+        call_new_hook(self.algo_observer, 'before_steps')
         self.vec_env.set_train_info(self.frame, self)
 
     def _sync_exit_reason(self, reason):
@@ -1825,7 +1826,7 @@ class DiscreteA2CBase(A2CBase):
 
             exit_reason = self._sync_exit_reason(exit_reason)
             if exit_reason is not None:
-                self.algo_observer.after_train(exit_reason)
+                call_new_hook(self.algo_observer, 'after_train', exit_reason)
                 return self.last_mean_rewards, epoch_num
 
 
@@ -2167,5 +2168,5 @@ class ContinuousA2CBase(A2CBase):
 
             exit_reason = self._sync_exit_reason(exit_reason)
             if exit_reason is not None:
-                self.algo_observer.after_train(exit_reason)
+                call_new_hook(self.algo_observer, 'after_train', exit_reason)
                 return self.last_mean_rewards, epoch_num

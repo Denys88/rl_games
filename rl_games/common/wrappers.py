@@ -215,7 +215,10 @@ class WarpFrame(gym.ObservationWrapper):
                 shape=(self.height, self.width, 3), dtype=np.uint8)
 
     def observation(self, frame):
-        import cv2
+        try:
+            import cv2
+        except ImportError as e:
+            raise ImportError("WarpFrame needs OpenCV: pip install opencv-python, or rl-games[atari]") from e
         if self.grayscale:
             frame = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
@@ -734,4 +737,4 @@ class OldGymWrapper:
         raise RuntimeError(
             "OldGymWrapper was removed in rl_games 2.0.0. Implement the gymnasium API on the "
             "env side -- reset() -> (obs, info), step() -> (obs, reward, terminated, truncated, "
-            "info) -- see the 2.0.0 release notes and docs/MIGRATING_TO_2.0.md.")
+            "info) -- see https://github.com/Denys88/rl_games/blob/master/docs/MIGRATING_TO_2.0.md")

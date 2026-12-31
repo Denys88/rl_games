@@ -23,7 +23,7 @@ import torch
 import torch.distributed as dist
 
 from rl_games.algos_torch import torch_ext
-from rl_games.common.algo_observer import AlgoObserver
+from rl_games.common.algo_observer import AlgoObserver, call_new_hook
 from rl_games.common.pbt import pbt_utils
 from rl_games.common.pbt.mutation import clamp_to_bounds, mutate
 from rl_games.common.pbt.pbt_cfg import (  # noqa: F401 (PbtCfg: public here since #359)
@@ -1736,7 +1736,8 @@ class MultiObserver(AlgoObserver):
         self._call_multi("process_infos", infos, done_indices)
 
     def before_steps(self):
-        self._call_multi("before_steps")
+        for o in self.observers:
+            call_new_hook(o, "before_steps")
 
     def after_steps(self):
         self._call_multi("after_steps")
@@ -1748,4 +1749,5 @@ class MultiObserver(AlgoObserver):
         self._call_multi("after_print_stats", frame, epoch_num, total_time)
 
     def after_train(self, reason):
-        self._call_multi("after_train", reason)
+        for o in self.observers:
+            call_new_hook(o, "after_train", reason)

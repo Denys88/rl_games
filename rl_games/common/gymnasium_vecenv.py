@@ -198,7 +198,7 @@ class GymnasiumVecEnv(IVecEnv):
                 time_outs.append(to)
             else:
                 time_outs.extend(to)
-        merged_info = {'time_outs': np.array(time_outs)}
+        merged_info = {'time_outs': np.array(time_outs), 'worker_infos': all_infos}   # as RayVecEnv
         if final_observations:
             final_obs = [final_observations.get(i, obs) for i, obs in enumerate(all_obs)]
             if self._use_global_observations:
@@ -245,6 +245,10 @@ class GymnasiumVecEnv(IVecEnv):
             ret_obs = _concat_observations(all_obs, concat_func)
 
         return ret_obs
+
+    def close(self):
+        for env in [self.env] if self._use_native_vec else self.envs:
+            env.close()
 
     def _get_num_agents(self, env):
         env = getattr(env, 'unwrapped', env)
