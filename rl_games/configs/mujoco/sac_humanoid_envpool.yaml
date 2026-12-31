@@ -48,9 +48,9 @@ params:
     env_config:
       env_name: Humanoid-v5
       use_contact_force: False
-      # The published benchmark numbers (docs/SAC_BENCHMARKS.md) were run with
-      # use_contact_force: False (348-dim obs); without it envpool's Humanoid-v5
-      # adds contact forces and scores lower in a 1M-frame budget.
+      # As in docs/SAC_BENCHMARKS.md. It takes the contact cost out of the reward
+      # (the obs has 348 dims either way); with the cost three seeds reach 4,760
+      # instead of 5,195 at 1M frames.
       seed: 5
 
     player:

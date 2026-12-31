@@ -15,8 +15,9 @@ params:
           name: default
         sigma_init:
           name: const_initializer
-          val: 0
+          val: 0.541                  # a standard deviation of 1.0
         fixed_sigma: true
+        sigma_parametrization: linear
     mlp:
       units:
       - 512
@@ -29,6 +30,7 @@ params:
     name: MJLab_Go1_Velocity
     env_name: mjlab_go1_velocity
     normalize_input: true
+    normalize_input_init_count: 1     # as in the trainings behind docs/MJLAB.md
     normalize_value: true
     value_bootstrap: true
     reward_shaper:
@@ -38,16 +40,18 @@ params:
     tau: 0.95
     learning_rate: 0.001
     lr_schedule: adaptive
-    kl_threshold: 0.016
+    kl_threshold: 0.01
     min_lr: 1.0e-6
-    # pre-2.0 default ceiling: the 97.0 in docs/MJLAB.md was measured under
-    # it, and learning_rate already sits at the new 1e-3 default cap
-    max_lr: 1.0e-2
+    max_lr: 1.0e-3
     grad_norm: 1.0
-    entropy_coef: 0.0
+    # keeps the exploration noise from fading; without it both robots learn more slowly
+    entropy_coef: 0.01
     truncate_grads: true
     e_clip: 0.2
     clip_value: false
+    # mjlab scales the actions itself and does not limit them to [-1, 1]. With rl_games' clamp the
+    # entropy bonus drives the exploration noise up without limit
+    clip_actions: false
     num_actors: 4096
     horizon_length: 24
     minibatch_size: 24576
@@ -68,7 +72,7 @@ params:
     central_value_config:
       minibatch_size: 24576
       mini_epochs: 5
-      learning_rate: 0.0005
+      learning_rate: 0.001
       clip_value: true
       normalize_input: true
       network:

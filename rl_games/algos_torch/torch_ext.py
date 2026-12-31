@@ -436,8 +436,8 @@ def resolve_mixed_precision(value, device='cuda'):
     False, None or 0: no autocast (fp32 weights, TF32 matmuls). True, 1 or
     'fp16': float16 autocast with loss scaling, the meaning True had through
     rl_games 1.6.1. 'bf16': bfloat16, only on request, because at small sigma
-    its rounding adds a KL of 0.01-0.03 per update and noise in the PPO
-    ratio. Strings from CLI or Hydra overrides ('true', 'False', '0') map the
+    its rounding is noise in the PPO ratio (at a sigma of 0.05 a KL of 0.01-0.03
+    per update). Strings from CLI or Hydra overrides ('true', 'False', '0') map the
     same way. Half precision needs a CUDA device; elsewhere it resolves to
     None.
     """

@@ -10,6 +10,7 @@ from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
 from rl_games.algos_torch import torch_ext
 from rl_games.common import schedulers
+from rl_games.common.algo_observer import call_new_hook
 from rl_games.common.config_counts import config_count
 from rl_games.common.experience import ExperienceBuffer
 from rl_games.common.interval_summary_writer import IntervalSummaryWriter
@@ -504,10 +505,10 @@ class A2CBase(BaseAlgorithm):
             self.mini_epochs_num, self.batch_size)
 
         # Off by default: matmuls then run in TF32 (set in torch_runner).
-        # bf16 rounds the policy mean by up to 0.4 %, which at small sigma is a
-        # KL of 0.01-0.03 per update at any learning rate and noise in the PPO
-        # ratio. fp16 rounds 8x finer. Rollouts use the same autocast as the
-        # update, so both see the same policy. See docs/CONFIG_PARAMS.md.
+        # bf16 rounds the policy mean by up to 0.4 %. At small sigma that is noise
+        # in the PPO ratio, and at a sigma of 0.05 a KL of 0.01-0.03 per update at
+        # any learning rate. fp16 rounds 8x finer. Rollouts use the same autocast as
+        # the update, so both see the same policy. See docs/CONFIG_PARAMS.md.
         self.amp_dtype = torch_ext.resolve_mixed_precision(
             self.config.get('mixed_precision', False), self.ppo_device)
         self.mixed_precision = self.amp_dtype is not None
@@ -958,8 +959,9 @@ class A2CBase(BaseAlgorithm):
         Without this every rank's obs/value normalizers drift on their local
         shard, so ranks train subtly different models whose averaged
         gradients conflict — measured as an early-training reward deficit vs
-        single-GPU at identical global geometry (envpool Pong, 2 ranks:
-        86.9 vs 94.8 mean reward at epoch 2000 before the fix). Moment-based
+        single-GPU at identical global geometry (MJLab Go1, mean reward at
+        epoch 2000 before the fix: 86.9 and 89.9 in two runs on 2 GPUs,
+        94.8 in one run on one GPU). Moment-based
         parallel merge: mu = sum(n_i mu_i)/N,
         var = sum(n_i (var_i + mu_i^2))/N - mu^2.
         Two modes (`multi_gpu_sync_stats_mode`):
@@ -981,7 +983,7 @@ class A2CBase(BaseAlgorithm):
             merge_rank_stats(m, lambda t: dist.all_reduce(t, op=dist.ReduceOp.SUM))
 
     def train_epoch(self):
-        self.algo_observer.before_steps()
+        call_new_hook(self.algo_observer, 'before_steps')
         self.vec_env.set_train_info(self.frame, self)
 
     def _sync_exit_reason(self, reason):
@@ -1825,7 +1827,7 @@ class DiscreteA2CBase(A2CBase):
 
             exit_reason = self._sync_exit_reason(exit_reason)
             if exit_reason is not None:
-                self.algo_observer.after_train(exit_reason)
+                call_new_hook(self.algo_observer, 'after_train', exit_reason)
                 return self.last_mean_rewards, epoch_num
 
 
@@ -2167,5 +2169,5 @@ class ContinuousA2CBase(A2CBase):
 
             exit_reason = self._sync_exit_reason(exit_reason)
             if exit_reason is not None:
-                self.algo_observer.after_train(exit_reason)
+                call_new_hook(self.algo_observer, 'after_train', exit_reason)
                 return self.last_mean_rewards, epoch_num

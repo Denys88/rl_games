@@ -1,11 +1,12 @@
 # EnvPool
 
-[EnvPool](https://github.com/sail-sg/envpool) is a high-throughput C++ vectorized environment engine. The `envpool` extra in rl_games provides drop-in support for Atari, MuJoCo, and DeepMind Control families and typically delivers 3–4× faster environment stepping than `gym`/`gymnasium` vector wrappers.
+[EnvPool](https://github.com/sail-sg/envpool) is a high-throughput C++ vectorized environment engine. The `envpool` extra in rl_games provides drop-in support for the Atari, MuJoCo and DeepMind Control families. In [EnvPool's own benchmark](https://github.com/sail-sg/envpool#benchmark-results), its synchronous mode, the one rl_games uses, steps environments about 2 to 6 times as fast as `gym`'s subprocess vector env.
 
 ## Install
 
 ```bash
 pip install -e ".[envpool]"
+sudo apt-get install -y libegl1 libopengl0   # Linux: envpool needs them, and many servers do not have them
 ```
 
 Requires envpool >= 1.2.6 on Python 3.12+ (1.2.6 ships cp312+ wheels only); Python 3.11 resolves the envpool 1.2.5 fallback, which is fine for Atari/MuJoCo/dm_control but has deterministic MyoSuite resets — MyoSuite training needs 1.2.6, see docs/MYOSUITE.md. The wrapper refuses MyoSuite tasks on envpool < 1.2.6 unless `env_config: allow_deterministic_resets: true` is set (warns instead).
@@ -31,7 +32,7 @@ To target Apple Silicon, add `device: mps` to the YAML's `config` block.
 
 ## Results — Apple Silicon (M5 Max, MPS)
 
-Single-seed PPO runs on a 16-core M5 Max MacBook (48 GB unified memory) with envpool 1.2.5, torch 2.12 + MPS, on the stock YAML configs from this repo as of that run (the Ant config has since moved to 128 actors / minibatch 4096, 2× the frames per epoch; its row is the pre-2.0 geometry). Charts plot mean episode reward against wall-clock minutes.
+Single-seed PPO runs of May 2026 on an M5 Max MacBook Pro (18-core CPU, 48 GB unified memory) with envpool 1.2.5, torch 2.12 + MPS, on the stock YAML configs from this repo as of that run (the Ant config has since moved to 128 actors / minibatch 4096, 2× the frames per epoch; its row is the pre-2.0 geometry). Charts plot mean episode reward against wall-clock minutes.
 
 | Env | Epochs | Wall-clock | Total FPS | Best reward |
 |---|---|---|---|---|
@@ -56,33 +57,33 @@ Single-seed PPO runs on a 16-core M5 Max MacBook (48 GB unified memory) with env
 ### HalfCheetah-v5
 ![HalfCheetah MPS](pictures/envpool_mps/halfcheetah_envpool_mps.png)
 
-HalfCheetah is undertrained at 1000 epochs on this seed — Hopper/Ant/Walker2d sit at or near their expected PPO bands. For HalfCheetah, raise `max_epochs` or sweep seeds.
+HalfCheetah's 1,688 is a poor seed: of sixteen trainings with 2.0.0 and the same 1,000 epochs (eight with each start of the observation normalizer), thirteen peak at 4,143 to 7,084 and three at 1,492 to 1,802. Train several seeds.
 
-## Results — RTX 3090 (legacy, rl_games ≤ 1.6.5)
+## Results — 2022 and 2023 (legacy, rl_games ≤ 1.6.5)
 
-Historical learning curves from the rl_games 1.6.x docs (originally trained on an RTX 3090).
+Learning curves from the docs of rl_games 1.6.x. The GPU was not recorded.
 
 ### Atari PPO
 
-- **Pong-v5**: 20+ score in ~2 min
-- **Breakout-v3**: 400+ score in ~15 min
+- **Pong-v5**: score 20 in ~2.7 min
+- **Breakout-v5**: score 400 in ~17 min
 
-![Pong 3090](pictures/atari_envpool/pong_envpool.png)
-![Breakout 3090](pictures/atari_envpool/breakout_envpool.png)
+![Pong learning curve, rl_games 1.6 or older](pictures/atari_envpool/pong_envpool.png)
+![Breakout learning curve, rl_games 1.6 or older](pictures/atari_envpool/breakout_envpool.png)
 
 ### MuJoCo PPO
 
-Curves trained to convergence in roughly 5–30 min each.
+Runs of 3 to 17 min each.
 
-![HalfCheetah 3090](pictures/mujoco/mujoco_halfcheetah_envpool.png)
-![Hopper 3090](pictures/mujoco/mujoco_hopper_envpool.png)
-![Walker2d 3090](pictures/mujoco/mujoco_walker2d_envpool.png)
-![Ant 3090](pictures/mujoco/mujoco_ant_envpool.png)
-![Humanoid 3090](pictures/mujoco/mujoco_humanoid_envpool.png)
+![HalfCheetah learning curve, rl_games 1.6 or older](pictures/mujoco/mujoco_halfcheetah_envpool.png)
+![Hopper learning curve, rl_games 1.6 or older](pictures/mujoco/mujoco_hopper_envpool.png)
+![Walker2d learning curve, rl_games 1.6 or older](pictures/mujoco/mujoco_walker2d_envpool.png)
+![Ant learning curve, rl_games 1.6 or older](pictures/mujoco/mujoco_ant_envpool.png)
+![Humanoid learning curve, rl_games 1.6 or older](pictures/mujoco/mujoco_humanoid_envpool.png)
 
 ### DeepMind Control PPO
 
-No tuning, 4000 epochs (~32M steps) for most envs (HumanoidRun used fewer). The reward transform `log(reward + 1)` reaches the best scores fastest.
+No tuning, 4000 epochs (~32M steps) for most envs; the Humanoid Run config trains for 100M steps. All of them train on `log(reward + 1)` (`log_val: True`).
 
 | Env | Reward |
 |---|---|
@@ -101,7 +102,7 @@ No tuning, 4000 epochs (~32M steps) for most envs (HumanoidRun used fewer). The 
 
 ## Notes
 
-- The MPS and 3090 numbers above are not a head-to-head benchmark. The 3090 numbers predate `torch.compile` support and the Triton GAE kernel; the MPS numbers are on today's code. A clean comparison would require re-running this branch on a 3090.
-- envpool's MuJoCo throughput is CPU-bound for the small MLP policies in these configs, which is why Apple Silicon stays competitive with discrete-GPU wall-clock despite MPS being slower than CUDA per FLOP.
+- Do not compare the MPS numbers with the legacy ones: other code, other machines. The legacy runs are older than `torch.compile` support and the Triton GAE kernel, and the MPS runs are older than most PPO changes of 2.0.0.
+- EnvPool steps the environments on the CPU. On a workstation with an RTX PRO 6000 this took a third to half of the training time (HalfCheetah and Ant), so a faster GPU shortens only the rest.
 - For Atari, envpool's native frame-stack and lives tracking are passed through via the `Envpool` wrapper — see `rl_games/envs/envpool.py`.
 - Changed in 2.0.0: for Atari with `has_lives: True`, `scores/mean` counts a game the time limit ends as a game of its own. Before, its points were added to the next game's score: a game of 10 cut off by the time limit and a game of 5 were logged as one game of 15, and are now two games with mean 7.5. Curves of games that hit the time limit are not comparable across the two versions. With `has_lives: False` nothing changed: the score starts over at every `done`, in 1.6.5 and now, so those curves (`ppo_pong_envpool.yaml`, for one) stay comparable.

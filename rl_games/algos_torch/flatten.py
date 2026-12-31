@@ -144,6 +144,9 @@ class TracingAdapter(nn.Module):
     A model may take rich input/output format (e.g. dict or custom classes),
     but `torch.jit.trace` requires tuple of tensors as input/output.
     This adapter flattens input/output format of a model so it becomes traceable.
+    It is for `torch.jit.trace`, which torch 2.16 no longer has. With `torch.export` it works only if every
+    input is a tensor: with a None or a bool among them (`rnn_states: None`, `is_train: False`) the exported
+    graph ignores its inputs. Export a policy as notebooks/train_and_export_onnx_example_*.ipynb do.
     It also records the necessary schema to rebuild model's inputs/outputs from flattened
     inputs/outputs.
     Example:

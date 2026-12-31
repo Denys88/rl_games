@@ -47,6 +47,7 @@ params:
     env_config:
       env_name: Ant-v5
       use_contact_force: False
+      contact_cost_weight: 0  # from envpool 1.4.0 on, use_contact_force: False alone keeps the contact cost in the reward
       # The published benchmark numbers (docs/SAC_BENCHMARKS.md) were run with
       # use_contact_force: False (27-dim obs); without it envpool's Ant-v5 adds
       # contact forces (105-dim obs) and scores lower in a 1M-frame budget.

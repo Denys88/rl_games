@@ -1,5 +1,5 @@
 from rl_games.common.ivecenv import IVecEnv
-from rl_games.common.env_configurations import configurations
+from rl_games.common.env_configurations import registered
 from rl_games.common.tr_helpers import dicts_to_dict_with_arrays
 import numpy as np
 import random
@@ -71,15 +71,17 @@ class RayWorker:
     """Wraps a third-party (e.g. gym) environment so it can run as a Ray actor
     for asynchronous parallel training.
     """
-    def __init__(self, config_name, config):
+    def __init__(self, config_name, config, env_creator=None):
         """Create the wrapped env via the `rl_games.common.env_configurations.configurations` dict.
 
         Args:
             config_name (:obj:`str`): Key of the environment to create.
             config: Misc. kwargs passed on to the environment creator function
+            env_creator: The function itself. A worker is a new process, whose `configurations` lack
+                the envs that the training script registered.
 
         """
-        self.env = configurations[config_name]['env_creator'](**config)
+        self.env = (env_creator or registered(config_name)['env_creator'])(**config)
 
     def _obs_to_fp32(self, obs):
         if isinstance(obs, dict):
@@ -224,7 +226,8 @@ class RayVecEnv(IVecEnv):
         self.seed = kwargs.pop('seed', None)
 
         self.remote_worker = self.ray.remote(RayWorker)
-        self.workers = [self.remote_worker.remote(self.config_name, kwargs) for i in range(self.num_actors)]
+        env_creator = registered(config_name)['env_creator']
+        self.workers = [self.remote_worker.remote(self.config_name, kwargs, env_creator) for i in range(self.num_actors)]
 
         if self.seed is not None:
             seeds = range(self.seed, self.seed + self.num_actors)
@@ -377,7 +380,7 @@ def register(config_name, func):
     vecenv_config[config_name] = func
 
 def create_vec_env(config_name, num_actors, **kwargs):
-    config = configurations[config_name]
+    config = registered(config_name)
     vec_env_name = config['vecenv_type']
     # Merge default_env_config from configuration with user kwargs
     if 'default_env_config' in config:

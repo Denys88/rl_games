@@ -14,6 +14,7 @@ from rl_games.algos_torch import a2c_continuous
 from rl_games.algos_torch import a2c_discrete
 from rl_games.algos_torch import players
 from rl_games.common.algo_observer import DefaultAlgoObserver
+from rl_games.common.gymnasium_vecenv import GymnasiumVecEnv
 from rl_games.algos_torch import sac_agent
 
 # Limit tensor printouts to 3 decimal places globally
@@ -190,6 +191,9 @@ class Runner:
             self.seed += self.global_rank
 
             print(f"global_rank = {self.global_rank} local_rank = {self.local_rank} world_size = {self.world_size}")
+        elif os.getenv("WORLD_SIZE", "") not in ("", "0", "1"):
+            print(f"WARNING: one of {os.environ['WORLD_SIZE']} processes, but the config does not set multi_gpu: True. "
+                  "Every process trains a policy of its own.")
 
         print(f"self.seed = {self.seed}")
 
@@ -282,14 +286,14 @@ class Runner:
         # torch.compile modes:
         # - "default": kernel fusion + operator optimization (recommended default)
         # - "reduce-overhead": adds CUDA graph capture/replay on top of default
-        # - "max-autotune": best runtime, longest compilation
+        # - "max-autotune": tries many kernel variants, longest compilation
         # WARNING: 'reduce-overhead' and 'max-autotune' use CUDA graphs which are
         # incompatible with RNN/LSTM models — graph output buffers get overwritten
         # across sequential rollout calls and LSTM internal allocations violate
         # CUDA graph memory pool constraints during backward pass.
 
-        # Off by default: on default-size networks compile costs about 1 % of
-        # total throughput and adds startup time; it pays on large networks.
+        # Off by default: it adds startup time, and PPO on MJLab's Go1 gained
+        # nothing from it on a default-size network (docs/TORCH_COMPILE.md).
         compile_config = self.params.get('config', {}).get('torch_compile', False)
 
         if compile_config is False:
@@ -344,6 +348,10 @@ class Runner:
         _restore(player, args)
         _override_sigma(player, args)
         player.run()
+        # gymnasium's worker processes have to stop before Python exits, or their __del__ prints an error;
+        # an env that the caller handed over in config['vec_env'] stays open
+        if isinstance(player.env, GymnasiumVecEnv) and player.env is not self.params['config'].get('vec_env'):
+            player.env.close()
 
     def create_player(self):
         return self.player_factory.create(self.algo_name, params=self.params)

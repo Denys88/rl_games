@@ -277,5 +277,5 @@ def test_old_gym_wrapper_is_a_stub_with_a_migration_pointer():
 
     with pytest.raises(RuntimeError, match="removed in rl_games 2.0.0") as excinfo:
         OldGymWrapper(object())
-    assert "MIGRATING_TO_2.0.md" in str(excinfo.value)
+    assert "https://github.com/Denys88/rl_games/blob/master/docs/MIGRATING_TO_2.0.md" in str(excinfo.value)
     assert "terminated, truncated" in str(excinfo.value)

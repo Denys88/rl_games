@@ -5,17 +5,18 @@ RL-Games supports [DeepMind Control Suite](https://github.com/google-deepmind/dm
 ## Installation
 
 ```bash
-pip install shimmy[dm-control]
+pip install "shimmy[dm-control]"
 ```
 
-This installs `dm_control`, `shimmy`, and registers all DM Control environments under the `dm_control/` Gymnasium namespace.
+This installs `dm_control` and `shimmy`. `import shimmy` registers all DM Control environments under the `dm_control/` Gymnasium namespace.
 
 ## Single-Agent Environments
 
-Shimmy registers 85 DM Control environments with Gymnasium. Environment IDs follow the pattern `dm_control/{domain}-{task}-v0`:
+Shimmy registers 85 DM Control environments with Gymnasium. The 51 ids of the suite have the form `dm_control/{domain}-{task}-v0`; the 9 locomotion and 25 manipulation ids are a name only, for example `dm_control/CmuHumanoidRunWalls-v0` and `dm_control/stack_2_bricks_features-v0`:
 
 ```python
 import gymnasium as gym
+import shimmy  # registers the dm_control ids
 
 env = gym.make("dm_control/cartpole-balance-v0", render_mode="human")
 observation, info = env.reset()
@@ -40,6 +41,7 @@ Common environments:
 
 To list all available environments:
 ```python
+import shimmy
 from gymnasium.envs.registration import registry
 dm_envs = [env_id for env_id in registry if env_id.startswith("dm_control")]
 ```
@@ -49,14 +51,16 @@ dm_envs = [env_id for env_id in registry if env_id.startswith("dm_control")]
 DM Control includes a multi-agent soccer environment where teams of agents compete. This uses [PettingZoo](https://pettingzoo.farama.org/) for the multi-agent API via Shimmy.
 
 ```bash
-pip install shimmy[dm-control-multi-agent]
+pip install "shimmy[dm-control-multi-agent]"
 ```
+
+Install it in an environment of its own. It brings protobuf 3.20, with which TensorBoard, and so `runner.py`, does not start.
 
 ```python
 from shimmy import DmControlMultiAgentCompatibilityV0
 
 env = DmControlMultiAgentCompatibilityV0(team_size=2, render_mode="human")
-observations = env.reset()
+observations, infos = env.reset()
 while env.agents:
     actions = {agent: env.action_space(agent).sample() for agent in env.agents}
     observations, rewards, terminations, truncations, infos = env.step(actions)
@@ -65,10 +69,12 @@ env.close()
 
 Walker types: `BOXHEAD`, `ANT`, `HUMANOID`.
 
-## Training with RL-Games
+## Training with rl_games
 
-TODO: DM Control configs need to be migrated from the legacy envpool format to Gymnasium. New training results and plots will be added.
+`rl_games/configs/dm_control/` has 16 configs. `cartpole_balance.yaml` runs through Gymnasium and Shimmy, the others through [EnvPool](ENVPOOL.md):
 
-## Previous Results
+```bash
+python runner.py --train --file rl_games/configs/dm_control/walker_walk.yaml
+```
 
-See [EnvPool legacy results](ENVPOOL_LEGACY.md) for training results from rl_games <= 1.6.5.
+Results from rl_games <= 1.6.5: [DeepMind Control PPO](ENVPOOL.md#deepmind-control-ppo).

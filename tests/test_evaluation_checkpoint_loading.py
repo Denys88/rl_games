@@ -1,6 +1,7 @@
 """Evaluation checkpoint probes must handle full states, partial writes and no monitored dir."""
 
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -103,3 +104,16 @@ def test_evaluation_without_monitored_dir_plays_its_games():
     # one full episode per env: the loop got past the checkpoint probe of its first step
     assert env.t.tolist() == [EP_LEN] * env.num_envs
     assert player.checkpoint_to_load is None
+
+
+def test_a_new_checkpoint_in_the_monitored_dir_is_found(tmp_path):
+    player = _evaluation_player(FakeNextStepVecEnv(2), dir_to_monitor=str(tmp_path))
+    try:
+        torch.save({"model": {}}, tmp_path / "new.pth")
+        for _ in range(100):
+            if player.checkpoint_to_load is not None:
+                break
+            time.sleep(0.05)
+        assert player.checkpoint_to_load is not None
+    finally:
+        player.file_observer.stop()

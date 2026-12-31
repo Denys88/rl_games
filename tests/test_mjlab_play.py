@@ -499,7 +499,7 @@ def test_microduck_config_parses_and_matches_recipe():
 
     # the default MicroDuck config
     assert config['normalize_input'] is True
-    assert config['normalize_value'] is True  # +8 final return on paired seeds (docs/MJLAB.md)
+    assert config['normalize_value'] is True  # 147.7 vs 144.1 final return, means of 3 seeds (see the config)
     assert config['value_bootstrap'] is True    # 20 s truncation
     assert config['gamma'] == 0.99
     assert config['tau'] == 0.95
@@ -507,10 +507,10 @@ def test_microduck_config_parses_and_matches_recipe():
     assert config['lr_schedule'] == 'adaptive'
     assert config['kl_threshold'] == 0.01
     assert config['e_clip'] == 0.2
-    # entropy MUST be 0 on the free per-dim logstd head: a positive bonus
-    # puts a constant gradient on logstd and Adam grows sigma to collapse
+    # entropy 0 on the free per-dim logstd head: a large bonus puts a constant
+    # gradient on logstd and Adam grows sigma to collapse
     assert config['entropy_coef'] == 0.0
-    # explicit adaptive-LR band; no [-1, 1] action pre-clamp (env clamps)
+    # explicit adaptive-LR band; no [-1, 1] action pre-clamp
     assert config['min_lr'] == 1e-6
     assert config['max_lr'] == 1e-3
     assert config['clip_actions'] is False

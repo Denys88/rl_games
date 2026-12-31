@@ -54,6 +54,7 @@ class DMControlObsWrapper(gym.ObservationWrapper):
 def _create_gymnasium_single_env(**kwargs):
     env_name = kwargs.pop('env_name')
     flatten_obs = kwargs.pop('flatten_obs', False)
+    kwargs.pop('use_async', None)   # for the training's vector env; the player builds one env
     env = gym.make(env_name, **kwargs)
     if flatten_obs:
         env = FlattenObservation(env)
@@ -221,6 +222,7 @@ configurations = {
         'vecenv_type' : 'GYMNASIUM',
         'default_env_config': {
             'env_name': 'ALE/Pong-v5',
+            'repeat_action_probability': 0.0,
             'frameskip': 1,  # Disable env's frameskip, let wrapper handle it
             'wrap_env': lambda env: wrap_atari(env, frame_skip=4, noop_max=30),
         },
@@ -229,6 +231,7 @@ configurations = {
         'vecenv_type' : 'GYMNASIUM',
         'default_env_config': {
             'env_name': 'ALE/Breakout-v5',
+            'repeat_action_probability': 0.0,
             'frameskip': 1,
             'wrap_env': lambda env: wrap_atari(env, frame_skip=4, noop_max=30),
         },
@@ -237,6 +240,7 @@ configurations = {
         'vecenv_type' : 'GYMNASIUM',
         'default_env_config': {
             'env_name': 'ALE/MsPacman-v5',
+            'repeat_action_probability': 0.0,
             'frameskip': 1,
             'wrap_env': lambda env: wrap_atari(env, frame_skip=4, noop_max=30),
         },
@@ -328,6 +332,18 @@ configurations = {
     },
 }
 
+configurations['openai_gym'] = configurations['ray']   # its name up to 1.6.5
+
+
+def registered(name):
+    """The entry of an env name. For an unknown name the error says where to find the names of 1.6.5."""
+    if name not in configurations:
+        raise KeyError(f"env_name {name!r} is not registered. Names that changed since rl_games 1.6.5: "
+                       "https://github.com/Denys88/rl_games/blob/master/docs/MIGRATING_TO_2.0.md#environment-names "
+                       f"Registered names: {', '.join(sorted(configurations))}")
+    return configurations[name]
+
+
 def get_env_info(env):
     result_shapes = {}
     result_shapes['observation_space'] = env.observation_space
@@ -352,7 +368,7 @@ def get_env_info(env):
 
 def get_obs_and_action_spaces_from_config(config):
     env_config = config.get('env_config', {})
-    env = configurations[config['env_name']]['env_creator'](**env_config)
+    env = registered(config['env_name'])['env_creator'](**env_config)
     result_shapes = get_env_info(env)
     env.close()
     return result_shapes

@@ -12,8 +12,9 @@ https://github.com/Denys88/rl_games/tree/v1.6.5
 
 For current GPU-accelerated training use
 [MJLab (MuJoCo Warp)](MJLAB.md) or
-[Isaac Lab](https://github.com/isaac-sim/IsaacLab), both supported by
-rl_games 2.x. The implementation notes below reference IsaacGymEnvs (now
+[Isaac Lab](https://github.com/isaac-sim/IsaacLab) 3.x, both supported by
+rl_games 2.x (Isaac Lab 2.x: keep the rl_games it installs, because its torch
+is too old for 2.x). The implementation notes below reference IsaacGymEnvs (now
 archived) as the example downstream integration; the described rl_games
 extension patterns (custom agents, players, models, networks) remain current
 and are the same ones Isaac Lab and MJLab tasks use.

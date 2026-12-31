@@ -37,6 +37,13 @@ class AlgoObserver:
         pass
 
 
+def call_new_hook(observer, name, *args):
+    """Call a hook that 2.0 added. An observer written for 1.6 without this base class does not have it."""
+    hook = getattr(observer, name, None)
+    if hook is not None:
+        hook(*args)
+
+
 class DefaultAlgoObserver(AlgoObserver):
     def __init__(self):
         pass

@@ -1,10 +1,10 @@
 """SAC MuJoCo validation harness (envpool).
 
 Batch-runs the SAC MuJoCo configs and reports each run's final score (mean of
-the last 10 logged `rewards/step` points) against published single-environment
-SAC reference bands. Battery: HalfCheetah/Ant 3 seeds x 1M frames (banded);
+the last 10 logged `rewards/step` points) against the scores of one open-source
+single-environment SAC (seungju-k1m/sac-td3-td7, v4 tasks). Battery: HalfCheetah/Ant 3 seeds x 1M frames (banded);
 Humanoid 3 seeds x 1M + seed 7 extended to 3M; gymnasium HC spot check.
-Bands (v4-derived reference): HC 10469+-1123, Ant 4623+-984, Humanoid 5044+-390.
+Bands of that reference: HC 10469+-1123, Ant 4623+-984, Humanoid 5044+-390.
 
 Usage:
   uv sync --extra envpool --extra mujoco          # one-time
