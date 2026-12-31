@@ -196,7 +196,8 @@ With optional extras (e.g. Atari, Mujoco, EnvPool):
 pip install -e ".[atari,mujoco,envpool]"
 ```
 
-Available extras: `atari`, `mujoco`, `envpool`. (`pufferlib` is no longer an
+Available extras: `atari` (also brings OpenCV, which CarRacing needs), `mujoco`, `envpool` and
+`wandb` (for `--track`). (`pufferlib` is no longer an
 extra: its current releases pin numpy<2 / old gymnasium, conflicting with this
 project's floors — `pip install pufferlib --no-deps`; the extra returns with
 pufferlib 4.0.)
@@ -446,6 +447,7 @@ Additional environment supported properties and functions
   * Python 3.11 to 3.14, torch 2.7 or newer, numpy 1.26 or 2.x. torch 2.16, which removed `torch.jit.script`, is supported (#462).
   * Poetry and `setup.py` are replaced by `pyproject.toml` with uv, and `uv.lock` is committed (#343, #355).
   * EnvPool 1.2.6 on Python 3.12 and newer, 1.2.5 on Python 3.11 (#351, #375).
+  * `opencv-python`, `wandb` and `setproctitle` are not installed with the package. The `atari` extra brings OpenCV, which the Atari and CarRacing wrappers need, and the `wandb` extra brings Weights and Biases for `--track`.
 * Changed defaults and behaviour. Check these before comparing runs with 1.6.x:
   * `torch_compile` is off by default; it was on in 1.6.5 (#372).
   * Adaptive LR schedule: the default ceiling `max_lr` is 1e-3 instead of 1e-2. `min_lr` and `max_lr` are config keys (#360, #372).
