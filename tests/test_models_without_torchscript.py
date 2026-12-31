@@ -1,9 +1,9 @@
-"""A model with normalization builds on a torch without ``torch.jit.script``.
+"""A model's normalizers are plain modules on every torch.
 
-torch 2.16 removed ``torch.jit.script``. models.py scripted its normalizers
-with it, so every model with ``normalize_input`` or ``normalize_value`` raised
-AttributeError at construction there. Without scripting the model uses the
-plain modules, which compute the same statistics.
+models.py scripted its normalizers with ``torch.jit.script``. torch 2.16 removed it, and where it
+exists a scripted normalizer is no faster in a training epoch and keeps ``torch.compile`` from
+compiling it together with the model. The plain modules have the same state dict keys, so
+checkpoints of scripted normalizers load.
 """
 
 import pytest
@@ -12,11 +12,31 @@ import torch
 from rl_games.algos_torch.models import BaseModelNetwork
 from rl_games.algos_torch.running_mean_std import RunningMeanStd, RunningMeanStdObs
 
+DICT_SHAPES = {'proprio': (4,), 'camera': (8,)}
+
+needs_torchscript = pytest.mark.skipif(not hasattr(torch.jit, 'script'),
+                                       reason='torch 2.16 removed torch.jit.script')
+
+
+def _dict_obs(n=64):
+    return {'proprio': torch.randn(n, 4) + 3, 'camera': torch.randn(n, 8) * 2 - 1}
+
 
 @pytest.fixture
 def torch_without_jit_script(monkeypatch):
     """The state of torch 2.16 and later, also when the installed torch is older."""
     monkeypatch.delattr(torch.jit, 'script', raising=False)
+
+
+@pytest.mark.parametrize('obs_shape', [(4,), DICT_SHAPES], ids=['flat', 'dict'])
+def test_a_model_builds_plain_normalizers(obs_shape):
+    net = BaseModelNetwork(obs_shape=obs_shape, normalize_value=True, normalize_input=True, value_size=1)
+
+    for name in ('running_mean_std', 'value_mean_std'):
+        module = getattr(net, name)
+        assert not isinstance(module, torch.jit.ScriptModule), f'{name} is a scripted module'
+    assert type(net.value_mean_std) is RunningMeanStd
+    assert type(net.running_mean_std) is (RunningMeanStdObs if isinstance(obs_shape, dict) else RunningMeanStd)
 
 
 def test_a_model_with_normalization_builds_without_jit_script(torch_without_jit_script):
@@ -38,27 +58,43 @@ def test_a_model_with_normalization_builds_without_jit_script(torch_without_jit_
 
 def test_a_dict_observation_model_builds_without_jit_script(torch_without_jit_script):
     torch.manual_seed(5)
-    shapes = {'proprio': (4,), 'camera': (8,)}
-    net = BaseModelNetwork(obs_shape=shapes, normalize_value=False, normalize_input=True, value_size=1)
-    expected = RunningMeanStdObs(shapes)
-    obs = {'proprio': torch.randn(64, 4) + 3, 'camera': torch.randn(64, 8) * 2 - 1}
+    net = BaseModelNetwork(obs_shape=DICT_SHAPES, normalize_value=False, normalize_input=True, value_size=1)
+    expected = RunningMeanStdObs(DICT_SHAPES)
+    obs = _dict_obs()
 
     net.train()
     normed = net.norm_obs(obs)
 
     want = expected(obs)
-    assert set(normed) == set(shapes)
-    for key in shapes:
+    assert set(normed) == set(DICT_SHAPES)
+    for key in DICT_SHAPES:
         torch.testing.assert_close(normed[key], want[key])
 
 
-@pytest.mark.skipif(not hasattr(torch.jit, 'script'), reason='this torch has no torch.jit.script')
-def test_the_state_dict_keys_are_the_same_with_and_without_jit_script(monkeypatch):
-    """A checkpoint saved on one torch loads on the other."""
-    kwargs = dict(obs_shape=(4,), normalize_value=True, normalize_input=True, value_size=1)
-    scripted = BaseModelNetwork(**kwargs)
-    monkeypatch.delattr(torch.jit, 'script')
-    plain = BaseModelNetwork(**kwargs)
+@needs_torchscript
+@pytest.mark.parametrize('obs_shape', [(4,), DICT_SHAPES], ids=['flat', 'dict'])
+def test_a_checkpoint_of_scripted_normalizers_loads_and_gives_the_same_output(obs_shape):
+    """Checkpoints written before this change hold the state of scripted normalizers."""
+    torch.manual_seed(11)
+    is_dict = isinstance(obs_shape, dict)
+    scripted_obs = torch.jit.script(RunningMeanStdObs(obs_shape) if is_dict else RunningMeanStd(obs_shape))
+    scripted_value = torch.jit.script(RunningMeanStd((1,)))
+    obs = _dict_obs(256) if is_dict else torch.randn(256, 4) * 3 + 2
+    value = torch.randn(256, 1) * 5 - 1
+    scripted_obs.train(), scripted_value.train()
+    scripted_obs(obs), scripted_value(value)
+    scripted_obs.eval(), scripted_value.eval()
+    old_state = {f'running_mean_std.{k}': v for k, v in scripted_obs.state_dict().items()}
+    old_state.update({f'value_mean_std.{k}': v for k, v in scripted_value.state_dict().items()})
 
-    assert list(plain.state_dict()) == list(scripted.state_dict())
-    plain.load_state_dict(scripted.state_dict())
+    net = BaseModelNetwork(obs_shape=obs_shape, normalize_value=True, normalize_input=True, value_size=1)
+    assert sorted(net.state_dict()) == sorted(old_state)
+    net.load_state_dict(old_state, strict=True)
+    net.eval()
+
+    got, want = net.norm_obs(obs), scripted_obs(obs)
+    for key in (obs_shape if is_dict else [None]):
+        assert torch.equal(got[key] if is_dict else got, want[key] if is_dict else want)
+    assert torch.equal(net.value_mean_std(value), scripted_value(value))
+    # and back: a scripted normalizer takes the state of a plain one
+    scripted_obs.load_state_dict(net.running_mean_std.state_dict(), strict=True)

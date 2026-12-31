@@ -39,7 +39,7 @@ from rl_games.common import env_configurations
 
 # a Gymnasium id, built with gymnasium.make and run as a Gymnasium vector env
 # (CartPole-v1, Acrobot-v1 and others are registered this way already)
-env_configurations.register('MountainCarContinuous-v0', {'vecenv_type': 'GYMNASIUM'})
+env_configurations.register('InvertedPendulum-v5', {'vecenv_type': 'GYMNASIUM'})
 
 # your own constructor; it returns an env with the Gymnasium API
 env_configurations.register('MyEnv-v0', {

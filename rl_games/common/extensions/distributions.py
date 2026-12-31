@@ -27,6 +27,9 @@ class CategoricalMasked(torch.distributions.Categorical):
             super(CategoricalMasked, self).__init__(probs, logits, validate_args)
         else:
             self.device = self.masks.device
+            # Keep the mask sentinel finite and probability arithmetic in fp32 for half heads.
+            if logits.dtype in (torch.float16, torch.bfloat16):
+                logits = logits.float()
             logits = torch.where(self.masks, logits, torch.tensor(-1e+8).to(self.device))
             super(CategoricalMasked, self).__init__(probs, logits, validate_args)
     
