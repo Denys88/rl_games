@@ -2,7 +2,7 @@
 name = "rl_games"
 version = "2.0.0"
 description = "High-performance PyTorch reinforcement learning: PPO and SAC for GPU-vectorized simulators (MJLab, Isaac Lab), envpool and gymnasium"
-readme = "README.md"
+dynamic = ["readme"]  # README.md with absolute links, see [tool.hatch.metadata.hooks.fancy-pypi-readme]
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -26,13 +26,14 @@ dependencies = [
     "torch>=2.7.0",  # floor matches Isaac Lab / Isaac Sim 5.1 (torch 2.7 pin); dev lock pins 2.12
     "gymnasium>=1.0.0",
     "numpy>=1.26",  # direct dependency (31 imports); 1.26 = Isaac Sim 5.x / Isaac Lab (numpy<2), dev lock tests 2.x
-    "tensorboard>=2.8.0",
-    "tensorboardX>=2.5",
+    "tensorboard>=2.12.0",   # older ones, and tensorboardX before 2.6.2, fail on import with protobuf 4 and newer
+    "tensorboardX>=2.6.2",
     "PyYAML>=6.0",
     "psutil>=5.9.0",
     "setproctitle>=1.2.2",
     "opencv-python>=4.5.5",
     "wandb>=0.19.0",
+    "watchdog>=2.1.9",  # the player option evaluation: True with dir_to_monitor
 ]
 
 [project.urls]
@@ -68,7 +69,7 @@ dev = ["pytest>=8"]
 [build-system]
 # 1.27: PEP 639 license expression (License-Expression in METADATA); 1.30 and 1.32 emit
 # Metadata-Version 2.5, which twine 7.0 / packaging 26.3 still reject -- lift the cap once they accept it
-requires = ["hatchling>=1.27,<1.30"]
+requires = ["hatchling>=1.27,<1.30", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 # The sdist is what PyPI serves for source installs: sources, configs, tests,
@@ -96,6 +97,22 @@ exclude = [
     "*.jpg",
     "*.mp4",
 ]
+
+# PyPI shows README.md as the project page and does not resolve relative links: point them at this
+# version's tag on GitHub. The tag has to exist before the upload.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(<img[^>]*?\ssrc=")(?!https?:)'
+replacement = '\1https://raw.githubusercontent.com/Denys88/rl_games/v$HFPR_VERSION/'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(<a[^>]*?\shref="|(?<!!)\[[^\]]*\]\()(?!https?:|mailto:|#)'
+replacement = '\1https://github.com/Denys88/rl_games/tree/v$HFPR_VERSION/'
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
