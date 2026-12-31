@@ -286,14 +286,14 @@ class Runner:
         # torch.compile modes:
         # - "default": kernel fusion + operator optimization (recommended default)
         # - "reduce-overhead": adds CUDA graph capture/replay on top of default
-        # - "max-autotune": best runtime, longest compilation
+        # - "max-autotune": tries many kernel variants, longest compilation
         # WARNING: 'reduce-overhead' and 'max-autotune' use CUDA graphs which are
         # incompatible with RNN/LSTM models — graph output buffers get overwritten
         # across sequential rollout calls and LSTM internal allocations violate
         # CUDA graph memory pool constraints during backward pass.
 
-        # Off by default: on default-size networks compile costs about 1 % of
-        # total throughput and adds startup time; it pays on large networks.
+        # Off by default: it adds startup time, and PPO on MJLab's Go1 gained
+        # nothing from it on a default-size network (docs/TORCH_COMPILE.md).
         compile_config = self.params.get('config', {}).get('torch_compile', False)
 
         if compile_config is False:

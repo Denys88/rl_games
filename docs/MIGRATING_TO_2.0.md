@@ -48,7 +48,7 @@ five. [GYMNASIUM_COMPATIBILITY.md](GYMNASIUM_COMPATIBILITY.md) has the details.
 |---|---|---|---|
 | `lr_schedule: adaptive` | The learning rate can rise to 1e-2. | It can rise to 1e-3. | `max_lr: 1.0e-2` |
 | `torch_compile` | On by default. | Off by default. | `torch_compile: True` |
-| `mixed_precision: True` | Computes in bf16. | Computes in fp16 with loss scaling. | `mixed_precision: bf16` |
+| `mixed_precision: True` | The updates of the policy compute in bf16. | Rollouts and updates compute in fp16 with loss scaling, also in the central value network. | `mixed_precision: bf16`, and with a central value network also `mixed_precision: False` in `central_value_config`. This restores the updates only: the rollouts, which 1.6.5 computed without autocast, then use bf16 as well. |
 | `normalization: layer_norm` or `batch_norm` in the network | Used for the `convs` of a `cnn` and for a `d2rl` MLP. Any other MLP ignored it. | Adds the layers to every MLP. | Without `convs` and `d2rl`: remove the key. With `d2rl`: keep it. With `convs` but no `d2rl`: no setting gives the old network. |
 | `normalize_input: True` (PPO) | The first few samples decide the scale. | Starts as if it had seen one epoch of samples with mean 0 and variance 1. | `normalize_input_init_count: 1` |
 | `multi_gpu: True` | Every GPU has its own running mean and std. | They are the same on all GPUs, and DistributedDataParallel averages the gradients. | `multi_gpu_sync_stats: False` and `multi_gpu_grad_sync: 'flat_allreduce'` |
@@ -110,7 +110,8 @@ uv pip install "rl-games>=2.0.0"
 uv run --no-sync isaaclab train --rl_library rl_games --task Isaac-Cartpole
 ```
 
-- Without `--no-sync`, `uv run --extra rl-games` brings the copy back and does not say so.
+- Without `--no-sync`, `uv run --extra rl-games` brings the copy back. uv prints only `Uninstalled 1 package` and
+  `Installed 1 package`, without the name.
 - Keep the `gym` package installed. Isaac Lab's wrapper imports it.
 - With its default settings 2.0.0 learned Isaac Lab's Ant less well than the old copy.
   `agent.params.config.normalize_input_init_count=1` at the end of the command closed the gap. Mean reward of

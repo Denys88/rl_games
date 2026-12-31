@@ -22,7 +22,7 @@ params:
   config:
     name: Humanoid-v5_SAC
     env_name: gymnasium
-    normalize_input: False  # High-dim obs (376) benefits from normalization
+    normalize_input: False
     mixed_precision: False
     reward_shaper:
       scale_value: 1.0

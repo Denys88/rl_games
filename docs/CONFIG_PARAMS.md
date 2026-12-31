@@ -48,18 +48,22 @@ Selects autocast for the policy and critic forward passes, in rollouts and in up
 
 `True` selects `fp16`. fp16 overflows above 65,504: with large returns, keep `normalize_value: true`. The central value network follows this key unless `central_value_config` sets its own. Half precision needs a CUDA device.
 
-Keep the default for continuous control. bf16 keeps 8 significant bits, so it rounds the policy mean by up to 0.4 %. Once sigma drops below about 0.1, that rounding adds noise to the PPO ratio and a KL of 0.01 to 0.03 per update at any learning rate. With `lr_schedule: adaptive`, the rate then falls to `min_lr`. fp16 rounds 8 times finer and does neither.
+Keep the default for continuous control. bf16 keeps 8 significant bits, so it rounds the policy mean by up to 0.4 %. Once sigma drops below about 0.1, that rounding adds noise to the PPO ratio; at a sigma of 0.05 it adds a KL of 0.01 to 0.03 per update at any learning rate. With `lr_schedule: adaptive`, the rate then falls to `min_lr`. fp16 rounds 8 times finer and does neither.
 
-| Rounding noise before any update | sigma 0.19 | sigma 0.067 | sigma 0.024 |
+| Rounding noise before any update, rollouts in TF32 | sigma 0.19 | sigma 0.067 | sigma 0.024 |
 |---|---|---|---|
 | Samples outside the PPO clip range, bf16 | 0.1 % | 7.8 % | 57 % |
 | Samples outside the PPO clip range, fp16 | 0.0 % | 0.0 % | 0.0 % |
 
-| MicroDuck task, 4096 envs | bf16 | TF32 |
+| MicroDuck task, 4096 envs | bf16 updates, TF32 rollouts | TF32 |
 |---|---|---|
 | Velocity, final return (2 seeds) | 136.1, 138.3 | 149.7, 148.1 |
 | Ball walk, final return (seed 42) | 13.8 | 25.0 |
 | Training throughput, frames/s | 130.1k | 133.4k |
+
+Both tables were measured before 2.0.0, when only the updates ran in bf16. In 2.0.0 `bf16` covers the rollouts too,
+which removes the difference in the first table. The rounding still adds the KL described above. No whole training
+has been repeated with this setting.
 
 Use `fp16` when the network update dominates the iteration time, for example with image encoders. With small MLPs the simulator dominates and TF32 is as fast.
 
@@ -68,9 +72,10 @@ Use `fp16` when the network update dominates the iteration time, for example wit
 Wraps the model forwards in `torch.compile`. Default: `False`. Accepts `True`, a mode name
 (`default`, `reduce-overhead`, `max-autotune`) or a dict with `mode` and `critic_mode`.
 
-On default-size policy networks compile is a net loss of about 1 % of total throughput (RTX PRO 6000,
-torch 2.13), and it adds startup time. It pays on large networks, about +2–3 % at
-`[4096, 2048, 1024]`. `docs/TORCH_COMPILE.md` covers the modes.
+In August 2026, before the normalizers were compiled with the model, PPO on MJLab's Go1 gained nothing from it
+at the default network size (−0.9 to +0.1 % of total throughput) and 2–3 % at `[4096, 2048, 1024]`. SAC gained
+more: 17 and 28 % in two comparisons. It adds startup time.
+`docs/TORCH_COMPILE.md` has the measurements and the modes.
 
 ## Adaptive LR (under `config:`)
 
@@ -161,7 +166,8 @@ run's values in every phase; on the WujiHand recipe that is 0.002 (0.002
 before takeoff, 0.003 after). Pair it with `schedule_type: standard`: the
 per-minibatch step KL has a heavy upper tail, and per-minibatch stepping
 brakes on every tail event while nothing ever triggers an increase, so the
-rate ratchets down to `min_lr` (measured on WujiHand: 19.3 vs 20.1 reaches).
+rate ratchets down to `min_lr` (WujiHand, one run each on seed 42: 19.3 reaches
+against 20.1 with `standard`, whose two other seeds gave 19.1 and 19.5).
 
 The actor's distribution parameters must be deterministic for a matched
 input to isolate optimizer movement. Custom stochastic forwards (for example,
@@ -291,8 +297,9 @@ the floor, saturates at `max_sigma`, and keeps a (polynomially decaying) gradien
 `min_sigma`, by the `actor_critic` and `resnet_actor_critic` builders; `max_sigma <= min_sigma` is
 rejected when the network is built. It bounds the exploration noise only; the policy mean is not
 bounded. Use it when a state-dependent sigma head can extrapolate on rare states: for actions in
-`[-1, 1]` a cap of `1.0` is a natural choice (see the MJLab WujiHand notes). With `min_sigma 0.2`,
-`max_sigma 1.0` and `sigma_init -1.05` the initial std is 0.42 instead of 0.5.
+`[-1, 1]` a cap of `1.0` is a natural choice (see the MJLab WujiHand notes). With
+`sigma_parametrization: softplus`, `min_sigma 0.2`, `max_sigma 1.0` and `sigma_init -1.05` the initial std is
+0.42 instead of 0.5.
 
 ### `sigma_parametrization`
 
@@ -303,7 +310,7 @@ Default `exp` (historical rl_games behavior, fully backward compatible).
 |---|---|---|
 | `exp` | `exp(r)` | `r` is a log-std. Entropy bonus applies a **constant** upward force on `r` regardless of current sigma — on weak-reward tasks this can run away (sigma grows exponentially). |
 | `softplus` | `softplus(r) + min_sigma` | smooth positive map with an additive floor. |
-| `linear` (alias: `scalar`) | `floor + softplus(r - floor)`, `floor = max(min_sigma, 1e-3)` | std-space: the head output *is* the std away from the floor — asymptotically: the identity holds for `r >> floor`, with a maximum deviation of `ln 2 ≈ 0.693` at `r = floor` (e.g. `r = 1.0`, floor `0.05` gives sigma ≈ 1.29, not 1.0). `scalar` is the reference-compat alias (rsl-rl-lineage `std_type="scalar"` = std-space naming). Entropy pressure decays as `1/sigma`, so the same coefficient self-attenuates as sigma grows. |
+| `linear` (alias: `scalar`) | `floor + softplus(r - floor)`, `floor = max(min_sigma, 1e-3)` | std-space: the head output *is* the std away from the floor — asymptotically: the identity holds for `r >> floor`; the deviation is `ln 2 ≈ 0.693` at `r = floor` and grows below it (e.g. `r = 1.0`, floor `0.05` gives sigma ≈ 1.33, not 1.0). `scalar` is the reference-compat alias (rsl-rl-lineage `std_type="scalar"` = std-space naming). Entropy pressure decays as `1/sigma`, so the same coefficient self-attenuates as sigma grows. |
 
 The floor is a softplus, not a hard clamp, on purpose: a clamp has zero
 gradient below the floor, stranding dimensions that drift under it (no
@@ -313,7 +320,7 @@ restoring gradient; observed to produce NaNs). The smooth floor keeps
 **`sigma_init.val` units depend on the parametrization.** Under `exp` it is
 a log-std (`val: 0.0` → σ₀ = 1). Under `scalar` it is in std units but the
 floor shifts it: σ₀ = `floor + softplus(val - floor)` — e.g. `val: 1.0`,
-`min_sigma: 0.05` gives σ₀ ≈ 1.29, not 1.0. To hit a target σ₀ exactly:
+`min_sigma: 0.05` gives σ₀ ≈ 1.33, not 1.0. To hit a target σ₀ exactly:
 `val = floor + softplus_inverse(σ₀ - floor)` (`val: 0.511` → σ₀ ≈ 1.0 at
 floor 0.05).
 
@@ -326,8 +333,10 @@ decaying std-space force under `linear`. Retune when switching.
 
 Synchronize obs/value running-normalization statistics across ranks each
 epoch. Without it every rank's normalizers drift on their local shard, so
-ranks train subtly different models whose averaged gradients conflict
-(measured: envpool Pong, 2 ranks, 86.9 vs 94.8 mean reward at epoch 2000).
+ranks train subtly different models whose averaged gradients conflict.
+On MJLab's Go1 with the same number of frames per epoch, two runs on 2 GPUs
+without it had a mean reward of 86.9 and 89.9 at epoch 2000, one run on one GPU
+94.8; at epoch 10,000 the first of them and the one-GPU run were level.
 Enabled by default — this changes multi-GPU behavior relative to rl_games
 < 2.0; set `multi_gpu_sync_stats: False` to restore the old (unsynced)
 behavior.
@@ -337,11 +346,12 @@ behavior.
 **Type:** str | **Default:** `'pooled'` | **Options:** `'pooled'`, `'broadcast'`
 
 - `'pooled'`: moment-based merge of per-epoch deltas — every rank gets the
-  statistics of the pooled global stream. Exact at any world size up to one
-  startup artifact: each rank's mean-0/var-1 initialization prior is counted
-  once, so a fresh merge carries `world_size` prior pseudo-samples instead
-  of one (relative effect ~1e-5 against real per-epoch batches, decaying as
-  1/epoch). The default.
+  statistics of the pooled global stream. Exact at any world size up to the
+  starting samples (mean 0, variance 1), which are counted once per rank. A
+  normalizer that starts from 1 sample carries `world_size` of them after a
+  fresh merge instead of one (relative effect ~1e-5 against real per-epoch
+  batches, decaying as 1/epoch). With `normalize_input_init_count: null` they
+  add up to one *global* epoch, as on a single GPU. The default.
 - `'broadcast'`: every rank adopts rank 0's statistics (standard DDP
   `broadcast_buffers` semantics). Stateless and idempotent, but estimator
   variance and within-update drift grow ~linearly with world size (at fixed
@@ -365,11 +375,11 @@ parity — pooled 19.46 ± 0.38 vs broadcast 18.96 ± 0.28, paired p = 0.398.
   hatch for downstream agents that override `calc_gradients()` and forward
   through `self.model` directly; scheduled for removal.
 
-2-GPU A/B (Isaac Humanoid, 16k envs/rank): bit-identical gradients between
-modes. Throughput with working GPU peer-to-peer: `'ddp'` is +1-3% step and
-total fps at the default `[512, 256, 128]` net on GPU-pipeline sims, within
-noise on CPU-bound sims and on the ~44 MB-gradient net, and never
-meaningfully worse; not measured beyond 2 GPUs. Only on host-staged links
+Both modes give bit-identical gradients (two-process test on the CPU).
+Throughput on 2 GPUs with working peer-to-peer, 16k envs per rank: `'ddp'` is
++1-3% step and total fps at the default `[512, 256, 128]` net on MJLab's Go1,
+within noise on Isaac Lab's Humanoid and on Go1 with a ~44 MB-gradient net, and
+never meaningfully worse; not measured beyond 2 GPUs. Only on host-staged links
 without P2P can `'flat_allreduce'` come out ~4% ahead on small nets. A
 multi-GPU run that never routes its training forward through
 `train_model()` under `'ddp'` raises at the optimizer step instead of
@@ -448,64 +458,57 @@ config:
 
 **Default:** none for the PPO agents (`a2c_continuous`, `a2c_discrete`) and for
 `central_value_config`, which need the key; `False` for SAC. SAC has its own
-`normalize_input` handling and is not affected by the warm-start parameter
-below.
+`normalize_input` handling and does not use `normalize_input_init_count`.
 
 ### `normalize_input_init_count`
 
-Seeds the sample count of the obs normalizer's zero-mean/unit-variance prior.
-With the legacy count of 1, the first training minibatch outweighs the prior
-thousands to one and the running stats jump straight to the batch stats; the
-policy recomputed under the shifted stats diverges from the rollout policy that
-collected the data (a large first-epoch KL — with `lr_schedule: adaptive` this
-can floor the LR at `min_lr` in epoch 1 before learning starts). A larger count
-turns that jump into a damped update.
+How many samples with mean 0 and variance 1 the observation normalizer has already counted when a
+training starts.
 
 ```yaml
 config:
   normalize_input: True
-  normalize_input_init_count: 81920   # explicit prior weight (int or 8.2e4)
-  # normalize_input_init_count: 1     # legacy cold start
-  # omit or null                      # auto: one PPO epoch of samples (default)
+  # normalize_input_init_count: null   # the default: one PPO epoch of samples
+  # normalize_input_init_count: 1      # as in rl_games 1.6
+  # normalize_input_init_count: 81920  # a number of your own (int or 8.2e4)
 ```
 
-**Default (`null`/absent):** for the agents' input normalizer,
-`mini_epochs * horizon_length * num_actors * num_agents` — one PPO epoch of
-*counted* samples (the normalizer updates on every training minibatch, so its
-count accrues `mini_epochs`× the rollout size per epoch; the derivation matches
-that accounting). The central value network derives its default from its **own**
-geometry instead: `central_value_config.mini_epochs * horizon_length *
-num_actors` (its state batch is per-env, not per-agent). After `n` epochs the prior
-has the weight of one epoch in `n + 1`. An observation whose variance `v` is far
-below 1 therefore keeps a too small scale for longer: it reaches the network
-multiplied by `sqrt(v (n + 1) / (1 + n v))` instead of 1, for `v = 0.01` by 0.71
-after 100 epochs. Values below 1 are rejected (a 0 or negative count poisons
-the running stats).
+- **`1`:** the first minibatch decides the mean and the std. In the first epoch the policy is
+  therefore trained with other statistics than it collected the data with, and the KL of that epoch can be
+  large. With `lr_schedule: adaptive` a large KL lowers the learning rate, at worst to `min_lr`.
+- **`null` (default):** one epoch of samples, which makes that jump smaller. For the agents this is
+  `mini_epochs * horizon_length * num_actors * num_agents`, because the normalizer counts every minibatch
+  of every mini-epoch. The central value network uses its own numbers:
+  `central_value_config.mini_epochs * horizon_length * num_actors`. The disadvantage: after `n`
+  epochs these samples still count as one epoch in `n + 1`, so an observation that varies little stays too
+  small for a long time. An observation with a standard deviation of 0.1, for example, should reach the
+  network with 1; after 100 epochs it reaches it with 0.71.
 
-**Which start to choose:** the default helps when the KL of the first epoch pins the
-adaptive learning rate at `min_lr`, as with a transformer policy on MyoSuite's hand
-pose (KL 3.1 instead of 69). `1` can be better when many observations have a small
-variance: on Isaac Lab's Ant, 8 trainings each, it reached a reward of 66.9 and the
-default 62.0.
+Values below 1 stop with an error.
 
-**Multi-GPU:** with pooled stats sync, the first merge sums every rank's seeded
-prior, so the effective prior weight is exactly one *global* epoch — consistent
-with the single-GPU behavior.
+**Which one to choose:** keep the default; in most tasks the start made no clear difference. For Isaac Lab's Ant
+use `1`, and try it when a policy learns more slowly than with rl_games 1.6. These tasks were trained with both:
 
-**Scope and follow-ups:** an explicit top-level value seeds the *input*
-normalizer of the PPO agents **and** the central value network (as before);
-`normalize_input_init_count` inside `central_value_config` overrides it for the
-central value net alone. Only the *defaults* are derived per-network (agent and
-CV geometry respectively, see above). `value_mean_std` (`normalize_value`) has the
-same cold start and is a planned follow-up; SAC is unaffected. Note the warm
-start damps the first-epoch stat jump but does not change the update scheme
-itself — stats still drift within each epoch (updated per minibatch over the
-same rollout data); collection-time freezing à la VecNormalize would remove
-that drift entirely and remains a possible future change.
+- On Isaac Lab's Ant `1` was better: a reward of 66.9 against 62.0 (8 trainings each, p = 0.003).
+- On MyoSuite's hand pose with an LSTM `null` was slightly ahead: -219.3 against -223.8 after 300 of the
+  config's 4,000 epochs (8 trainings each, p = 0.045).
+- With a transformer policy on the same task (not part of 2.0.0), `null` lowered the KL of the first epoch from 61
+  to 2.5. After 600 epochs both starts were level: -274.7 with `null`, -275.7 with `1` (8 trainings each, p = 0.83).
+- On Isaac Lab's Humanoid (5 trainings each), five MuJoCo tasks (8 each) and MyoSuite's elbow pose, finger pose
+  (8 each) and hand reach (4 each) no difference was significant. Four of these ran for a part of the config's
+  epochs only: MuJoCo's Ant 1,000 of 2,000, Humanoid 600 of 2,000 and Walker2d 600 of 1,000, hand reach 300 of 2,000.
+
+**Multi-GPU:** with pooled stats sync, the first merge sums every rank's samples, so
+`null` is one *global* epoch, as on a single GPU.
+
+**Scope:** the key applies to the input normalizer of the PPO agents and of the central value
+network; `normalize_input_init_count` inside `central_value_config` overrides it for the central value
+network alone. The value normalizer (`normalize_value`) always starts from 1, and SAC does not use the key.
 
 ## SAC options (under `config:` and `network:`)
 
-All off by default; the default SAC is unchanged. `rl_games/configs/sac_flash_point_mass.yaml`
+All off by default, except `min_alpha` (0.01, the fixed value of 1.6.5), `resume_refill_frames` (acts only
+after a restore) and `multi_gpu_overlap` (acts only with `multi_gpu`). `rl_games/configs/sac_flash_point_mass.yaml`
 combines them (FlashSAC recipe) on a GPU-vectorized test task with two action groups.
 
 | Key | Default | Meaning |

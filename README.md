@@ -39,14 +39,14 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 
 ## Why rl_games
 
-- **Beats the reference trainers on their own tasks, same machine, same budget.** Lift-Cube-Yam: success 0.85 vs 0.72 in held-out episodes. WujiHand reorientation, measured during training: 19.1–20.1 vs 16.9 goal reaches per episode over three seeds, the reference's score in 1.3–1.4 h instead of 2.1 h, 21.1 on two GPUs. Go1 flat velocity: training reward 86.8 vs 83.2.
+- **Beats the task's own trainer on WujiHand, a robot hand that turns a cube to given orientations.** Same machine, same number of frames. Played without exploration noise, our policies reach 20.6–21.6 orientations per episode of 50 s (three seeds). Those of the rsl-rl trainer that comes with the task reach 18.1, or 18.4 with our network size (one run each). In training, ours pass its final score (16.9, with exploration noise) after 1.3–1.4 h; it needs 2.1 h.
 - **Built for GPU simulators.** One process drives thousands of environments. Asymmetric actor-critic with a separate central-value critic, RNN policies, Triton GAE, `torch.compile`, DistributedDataParallel multi-GPU, population-based training, self-play, ONNX export, a live viewer with keyboard command control.
 - **Proven in sim-to-real.** DeXtreme, DexPBT, TriFinger, DextrAH-RGB and Play2Perfect trained their policies with rl_games.
-- **SAC too.** Matches or exceeds published reference scores at 1M frames on HalfCheetah, Ant and Humanoid, and keeps improving past that budget.
+- **SAC too.** After 1M frames its scores on HalfCheetah, Ant and Humanoid (three seeds each) are level with those of [an open-source SAC that uses one environment](docs/SAC_BENCHMARKS.md). One Humanoid run kept improving to 5M frames.
 
 ## Results
 
-### MicroDuck: Pollen's biped, their recipe, same machine
+### MicroDuck: Pollen's biped, their task, same machine
 
 *The task plugin runs on mjlab 1.6 from our fork, [ViktorM/microduck_rl](https://github.com/ViktorM/microduck_rl) (branch `rl-games`, the default), which also carries the ONNX exporter and the deployment guide; install steps in [docs/MJLAB.md](docs/MJLAB.md).*
 
@@ -56,8 +56,8 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 <td width="50%" align="center"><img src="docs/pictures/mjlab/microduck_backward.gif" width="100%" alt="MicroDuck walking backward under a 0.4 m/s command"></td>
 </tr>
 <tr>
-<td><b>Forward 0.4 m/s</b>, the shipped config's policy. The overlay shows the commanded and the measured body-frame velocity. The return is level with Pollen's rsl-rl policy when both play without exploration noise: 153 (three seeds) and 155 (one run).</td>
-<td><b>Backward 0.4 m/s</b>, same policy.</td>
+<td><b>Forward, 0.4 m/s command</b>: measured 0.26 m/s (mean of 64 robots); Pollen's released policy walks at 0.19 m/s in the same simulator. The overlay shows the commanded and the measured body-frame velocity. Played without exploration noise, the shipped config's return is level with that of Pollen's rsl-rl recipe trained on the same machine: 153 (three seeds) and 155 (one run).</td>
+<td><b>Backward, 0.4 m/s command</b>: measured 0.23 m/s, same policy.</td>
 </tr>
 <tr>
 <td width="50%" align="center"><img src="docs/pictures/mjlab/microduck_turn.gif" width="100%" alt="MicroDuck turning in place at 1.0 rad/s"></td>
@@ -65,7 +65,7 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 </tr>
 <tr>
 <td><b>Turn in place at 1.0 rad/s</b>: measured 1.0 rad/s.</td>
-<td><b>Speed lane.</b> A tracking-gated curriculum on the forward command, a gait term and a mirror-symmetry loss take the same robot to <b>0.39 m/s</b> with no falls, against 0.33 m/s for Pollen's released policy under the same 0.8 m/s command. Recipe in <a href="docs/MJLAB.md#microduck-flat-velocity">docs/MJLAB.md</a>.</td>
+<td><b>Trained for speed.</b> A second config walks at <b>0.39 m/s</b> under a 0.8 m/s command, without falls. Its forward command gets faster whenever the robot follows the current one well. It also has a weaker penalty on quick action changes, a reward for longer steps and a loss for left-right symmetry. Pollen's released policy, trained for commands up to 0.4 m/s, reaches 0.33 m/s. Recipe ("speed lane") in <a href="docs/MJLAB.md#microduck-flat-velocity">docs/MJLAB.md</a>.</td>
 </tr>
 </table>
 
@@ -74,23 +74,19 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 <table width="100%">
 <tr>
 <td width="50%" align="center"><img src="docs/pictures/mjlab/go1_velocity.gif" width="100%" alt="Unitree Go1 tracking velocity commands: 1.0 m/s, a 0.7 rad/s turn, 1.5 m/s"></td>
-<td width="50%"><img src="docs/pictures/mjlab/go1_flat_comparison_5000.png" width="100%" alt="Go1 flat velocity: rl_games 97.0 vs mjlab rsl-rl reference 94.0 over the first 5000 iterations"></td>
+<td width="50%"><img src="docs/pictures/mjlab/go1_rough_training.png" width="100%" alt="Go1 rough terrain: central value network reaches about 60 reward vs about 45 without it"></td>
 </tr>
 <tr>
-<td><b>Go1 flat velocity</b>, the shipped config's policy: 1.0 m/s, a 0.7 rad/s turn, then 1.5 m/s (1.1 m/s achieved).</td>
-<td>Training reward against mjlab's rsl-rl reference, first 5000 of 10k iterations: 97.0 vs 94.0; final 86.8 vs 83.2 after the stage-2 command range opens.</td>
+<td><b>Go1 flat velocity</b>: 1.0 m/s, a 0.7 rad/s turn, then 1.5 m/s (1.1 m/s achieved). The policy was trained with 8192 environments on each of two GPUs.</td>
+<td><b>Go1 rough terrain.</b> With 1024 environments the asymmetric central-value critic on the privileged observation group lifts the training reward from about 45 to about 60 (one run each; these two configs are not shipped). Lift-Cube-Yam manipulation uses the same kind of critic. Configs and the live viewer: <a href="docs/MJLAB.md">docs/MJLAB.md</a>.</td>
 </tr>
 <tr>
 <td width="50%" align="center"><img src="docs/pictures/mjlab/wujihand_reorient.gif" width="100%" alt="WujiHand in-hand cube reorientation"></td>
-<td width="50%"><img src="docs/pictures/mjlab/wuji_reorient_comparison.png" width="100%" alt="WujiHand reorientation: rl_games 19.1–20.1 vs rsl-rl fork 16.9 goal reaches per episode, three seeds"></td>
+<td width="50%"><img src="docs/pictures/mjlab/wuji_reorient_comparison.png" width="100%" alt="WujiHand reorientation: rl_games 19.1–20.1 (three seeds) vs rsl-rl fork 16.9 (one run) goal reaches per episode"></td>
 </tr>
 <tr>
-<td><b>WujiHand in-hand reorientation</b> (<a href="https://github.com/wuji-technology/wuji-mjlab">wuji-mjlab</a>), unmodified task; the exported ONNX policy passes the project's sim2sim deployment protocol.</td>
-<td>19.1–20.1 vs 16.9 goal reaches per episode during training, at the same budget (three seeds), the reference's final score in 1.3–1.4 h instead of 2.1 h; 21.1 on two GPUs. Recipe and stability notes in <a href="docs/MJLAB.md">docs/MJLAB.md</a>.</td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/pictures/mjlab/go1_rough_training.png" width="100%" alt="Go1 rough terrain: central value network reaches about 60 reward vs about 45 without it"></td>
-<td><b>Go1 rough terrain.</b> The asymmetric central-value critic on the privileged observation group lifts the reward from about 45 to about 60. The same recipe trains Lift-Cube-Yam manipulation to 0.85 episode success vs 0.72 for the reference. Recipes, configs and the live viewer: <a href="docs/MJLAB.md">docs/MJLAB.md</a>.</td>
+<td><b>WujiHand in-hand reorientation</b> (<a href="https://github.com/wuji-technology/wuji-mjlab">wuji-mjlab</a>, June 2026 version), unmodified task. Exported to ONNX, the policies solve 100 of 100 trials in wuji-mjlab's own success-rate test in MuJoCo.</td>
+<td>Goal reaches per episode during training, at the same budget: 19.1–20.1 (three seeds) vs 16.9 for the reference (one run); 21.1 on two GPUs with twice the frames. Ours pass the reference's final 16.9 after 1.3–1.4 h; the reference needs 2.1 h. Played without exploration noise: 20.6–21.6 vs 18.1. Recipe and stability notes in <a href="docs/MJLAB.md">docs/MJLAB.md</a>.</td>
 </tr>
 </table>
 
@@ -98,12 +94,12 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 
 <table width="100%">
 <tr>
-<td width="50%" align="center"><img src="docs/pictures/mjlab/g1_velocity.gif" width="100%" alt="Unitree G1 humanoid walking toward the camera at 1.0 m/s and turning"></td>
-<td width="50%"><img src="docs/pictures/mjlab/g1_flat_training_8k.png" width="100%" alt="G1 flat velocity training reward over 10k iterations at 8192 envs on two GPUs"></td>
+<td width="50%" align="center"><img src="docs/pictures/mjlab/g1_velocity.gif" width="100%" alt="Unitree G1 humanoid walking toward the camera at 1.0 m/s"></td>
+<td width="50%"><img src="docs/pictures/mjlab/g1_flat_training_8k.png" width="100%" alt="G1 flat velocity training reward over 10k iterations at 8192 envs on each of two GPUs"></td>
 </tr>
 <tr>
-<td><b>G1 flat velocity</b>: 1.0 m/s (1.05 achieved), a 0.5 rad/s turn, 0.8 m/s, no falls. 8192 environments on two GPUs with DistributedDataParallel.</td>
-<td>Training reward of that run; the clip is the iteration-4959 checkpoint. Humanoid reward is a poor proxy for walking, so the G1 config is documented by behaviour rather than by a reward comparison.</td>
+<td><b>G1 flat velocity</b>: 1.0 m/s (1.05 achieved), then 0.8 m/s (0.91), no falls in 9 s. A 0.5 rad/s turn command in between is not followed (0.09). 8192 environments on each of two GPUs.</td>
+<td>Training reward of that run; the clip is the iteration-4959 checkpoint. Reward is a poor proxy for walking here: the shipped config (4096 environments) reaches about 70, and its policy does not walk forward on command. We claim no result against the reference.</td>
 </tr>
 </table>
 
@@ -116,20 +112,22 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 </tr>
 </table>
 
-| Task (1M frames, 3 seeds) | rl_games SAC | Reference SAC |
+| Task (1M frames) | rl_games SAC, v5 tasks, 3 seeds | [sac-td3-td7](https://github.com/seungju-k1m/sac-td3-td7) SAC, v4 tasks |
 |------|--------------|--------------------|
 | HalfCheetah | 11,140 ± 665 | 10,469 ± 1,123 |
 | Ant | 4,706 ± 1,379 | 4,623 ± 984 |
 | Humanoid | 5,195 ± 198 | 5,044 ± 390 |
 
-Humanoid keeps improving past the 1M-frame budget: a single run extended to 5M frames reaches **7,066**, about 40% above the reference mean. Full table, plots and reproduction in [docs/SAC_BENCHMARKS.md](docs/SAC_BENCHMARKS.md).
+Reward per episode after 1M frames. rl_games: training reward with exploration noise, mean ± standard deviation of 3 seeds. sac-td3-td7: test episodes without noise, as printed in its README.
+
+Humanoid keeps improving past the 1M-frame budget: a single run extended to 5M frames reaches **7,066**, about 40% above the reference's score at 1M frames. Full table, plots and reproduction in [docs/SAC_BENCHMARKS.md](docs/SAC_BENCHMARKS.md).
 
 ## Environments
 
 * [Isaac Lab](https://github.com/isaac-sim/IsaacLab) 3.x: NVIDIA's robot learning framework, with its own rl_games wrapper and train command; see [which rl_games it installs](docs/MIGRATING_TO_2.0.md#isaac-lab)
 * [MJLab (MuJoCo Lab)](docs/MJLAB.md): quadruped, humanoid and MicroDuck locomotion, dexterous manipulation, live viewer play
 * [EnvPool](docs/ENVPOOL.md): high-throughput MuJoCo, Atari and DM Control
-* [MyoSuite](docs/MYOSUITE.md): musculoskeletal control, envpool-vectorized
+* [MyoSuite](docs/MYOSUITE.md): musculoskeletal control through EnvPool, with results for elbow pose, finger pose and hand reach
 * [DeepMind Control Suite](docs/DEEPMIND_CONTROL.md)
 * [StarCraft 2 Multi-Agent Challenge](docs/SMAC.md)
 * [NVIDIA Isaac Gym](docs/ISAAC_GYM.md) (legacy, rl_games <= 1.6.5)
@@ -240,7 +238,7 @@ python runner.py --train --file rl_games/configs/mujoco/ant_envpool.yaml --track
 
 ## Installation
 
-For maximum training performance, PyTorch >= 2.2 with CUDA is recommended.
+For maximum training performance, PyTorch with CUDA is recommended. rl_games 2.0.0 needs torch 2.7 or newer.
 
 ```bash
 pip install rl-games
@@ -431,7 +429,7 @@ Additional environment supported properties and functions
 | concat_infos               | False         | Should default vecenv convert list of dicts to the dicts of lists. Very usefull if you want to use value_boostrapping. in this case you need to always return 'time_outs' : True or False, from the env. |
 | get_number_of_agents(self) | 1             | Returns number of agents in the environment                                                                                                                                                              |
 | has_action_mask(self)      | False         | Returns True if environment has invalid actions mask.                                                                                                                                                    |
-| get_action_mask(self)      | None          | Returns action masks if  has_action_mask is true.  Good example is [SMAC Env](rl_games/envs/test/smac_env.py)                                                                                            |
+| get_action_mask(self)      | None          | Returns action masks if  has_action_mask is true.  Good example is [SMAC Env](rl_games/envs/smac_env.py)                                                                                            |
 
 
 ## Release Notes
@@ -450,10 +448,10 @@ Additional environment supported properties and functions
   * Adaptive LR schedule: the default ceiling `max_lr` is 1e-3 instead of 1e-2. `min_lr` and `max_lr` are config keys (#360, #372).
   * The KL that drives the adaptive schedule is exact; the old formula's 1e-5 terms biased it at small sigma (#381).
   * `normalize_input`: the observation normalizer starts from a prior worth one PPO epoch of samples. `normalize_input_init_count: 1` gives the old start (#371).
-  * The observation and value normalizers are plain modules; they were `torch.jit.script` modules. Checkpoints load unchanged. A PPO epoch is as fast or up to 3% faster, and 7 to 18% faster with `torch_compile`, which now compiles the normalizer with the model. The batch mean and variance come from one pass, so the running statistics can differ from 1.6.5 in the last float32 digit (#463).
+  * The observation and value normalizers are plain modules; they were `torch.jit.script` modules. Checkpoints load unchanged. On an env that takes no time, a PPO epoch is as fast or up to 3% faster. With `torch_compile` on before and after this change it is 7 to 18% faster, because the normalizer is now compiled with the model. The batch mean and variance come from one pass, so the running statistics can differ from 1.6.5 in the last float32 digit (#463).
   * `normalize_value`: the stored value predictions are normalized with the same running statistics as the returns, which shifts the `clip_value` window (#381).
   * Multi-GPU PPO averages gradients with `DistributedDataParallel` (`multi_gpu_grad_sync: 'flat_allreduce'` keeps the old path) and synchronizes the running normalization statistics across ranks (`multi_gpu_sync_stats`, on by default). An agent subclass with its own `train` or `calc_gradients` calls `self.setup_multi_gpu()` before training and runs the training forward through `self.train_model()`; otherwise the first step stops with an error that says so. A network with parameters that get no gradient needs `ddp_find_unused_parameters: True` (#363, #369, #376).
-  * `mixed_precision: True` means fp16 with loss scaling, as up to 1.6.1; in 1.6.5 it meant bf16. `mixed_precision: bf16` gives the precision of 1.6.5. Rollouts run under the same autocast as the updates, and the central value network follows the key unless `central_value_config` sets its own. For continuous control keep the default, `False`; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md) (#383).
+  * `mixed_precision: True` means fp16 with loss scaling, as up to 1.6.1; in 1.6.5 it meant bf16. `mixed_precision: bf16` gives the policy's updates the precision of 1.6.5. New: rollouts run under the same autocast as the updates, and the central value network follows the key unless `central_value_config` sets its own. For continuous control keep the default, `False`; see [docs/CONFIG_PARAMS.md](docs/CONFIG_PARAMS.md) (#383).
   * `normalization: layer_norm` or `batch_norm` in a network config adds the norm layers to every MLP; 1.6.5 used the key only for `cnn.convs` and for a `d2rl` MLP. A 1.6.5 checkpoint without `d2rl` loads after the key is removed, except one with `cnn.convs`, which does not load (#343).
   * `PongNoFrameskip-v4`, `BreakoutNoFrameskip-v4` and `MsPacmanNoFrameskip-v4` are Gymnasium vector envs with frames of shape (4, 84, 84); they were Ray envs with (84, 84, 4). A lost life now starts a new game, and nothing presses FIRE at the start. A 1.6.5 checkpoint plays with `env_name: atari_gym` and `env_config: {name: PongNoFrameskip-v4}` (#335).
   * The shipped MuJoCo configs use the v5 envs. Their observations can differ in size from v4 (Ant: 105 instead of 27), so play a 1.6.5 checkpoint with your old config file (#343).
@@ -485,13 +483,13 @@ Additional environment supported properties and functions
   * A PPO checkpoint without a central value network restores into an agent that has one (#450).
 * Fixes:
   * PPO: `normalize_rms_advantage` trains again (#365); action masks for multi-discrete heads of different sizes (#361); normalization of dict observations (#364); frame-based LR schedules anneal, and the ranks of a multi-GPU run keep the same learning rate (#355); a resume no longer overwrites the best checkpoint (#355); NaN from advantage normalization of a single transition and from the smoothed clip (#406, #407).
-  * Recurrent training: `seq_len` is read as a fallback for `seq_length` (#367); minibatches that would split sequences are rejected (#394); the multi-agent central value keeps dones with their env and its state through bootstrap queries (#391, #405). PPO without an RNN no longer needs a batch divisible by `seq_length` (#442).
+  * Recurrent training: `seq_len` is read as a fallback for `seq_length` (#367); `PPODataset` itself rejects minibatches that would split sequences, as the agents already did (#394); the multi-agent central value keeps dones with their env and its state through bootstrap queries (#391, #405). PPO without an RNN no longer needs a batch divisible by `seq_length` (#442).
   * An env that your script registers with `vecenv_type: 'RAY'` reaches the Ray workers; it stopped with a `KeyError` (#475).
   * `torchrun` with a config that lacks `multi_gpu: True` prints a warning. It starts separate trainings on the first GPU (#475).
   * `IsaacAlgoObserver` on several GPUs: only rank 0 collects the episode infos. The other ranks kept all of them, so their memory grew for the whole run (#473).
   * Counts written with an exponent in YAML (`max_frames: 1e7`, `replay_buffer_size: 1e6`) are read as whole numbers. PyYAML gives such values as strings, and they failed with a `TypeError` that did not name the key. Covers `max_frames`, `max_steps` and `max_epochs` for PPO and SAC, and SAC's `replay_buffer_size`, `num_warmup_frames` and `resume_refill_frames` (#464).
   * SAC: checkpoints save what restore reads (#355); replay buffer fixes for batches larger than the capacity, NumPy 2 and prioritized sampling (#384, #392, #393, #397); the player runs without autograd (#421). The replay keeps its own copy of the observation and the action; with an env that returns the same tensor every step, it stored the next observation in place of the current one. The target critic starts as a copy of the critic with every initializer (#469). NumPy observation dicts (#446) and the random warm-up with several agents per env (#443) work. `--play` scales the actions to the env's bounds, as training does; before, it only clipped them, so play scores change on envs with bounds other than -1 to 1 (#356).
-  * Player: action masks of vector envs (#410), the `env_config` seed reaches the envs (#426), discrete action shapes (#420), balanced reward statistics (#412), evaluation checkpoints and evaluation without `dir_to_monitor` (#411, #432). `evaluation: True` works with `watchdog` 5 and newer, and `watchdog` is installed with the package (#475).
+  * Player: action masks of vector envs (#410), the `env_config` seed reaches the envs (#426), discrete action shapes (#420), balanced reward statistics (#412), evaluation checkpoints and evaluation without `dir_to_monitor` (#411, #432). `evaluation: True` works with `watchdog` 5 and newer (#475).
   * `RayVecEnv` with a single worker batches dict observations (#385).
   * Networks: recurrent Impala policies (#419, #423), `IdentityRNN` (#417), noisy dense layers (#400), spatial softargmax on rectangular maps (#401), `CoordConv2d` memory (#414), MLP widths with `norm_only_first_layer` (#413), two-hot targets (#404), signed transforms (#403), the bias correction of moving statistics (#402), `RunningMeanStd` on empty batches (#399).
   * Experiment sweeps visit every group (#398).
@@ -499,8 +497,8 @@ Additional environment supported properties and functions
 
 1.6.5
 
-* Added torch.compile support with configurable modes. Provides 10-40% performance improvement. Requires torch 2.2 or newer.
-  * Default mode is `reduce-overhead` for balanced compilation time and runtime performance
+* Added torch.compile support with configurable modes. Requires torch 2.2 or newer.
+  * On by default, with the mode `default`
   * Configurable via `torch_compile` parameter in yaml configs (true/false/"default"/"reduce-overhead"/"max-autotune")
   * Separate compilation modes for actor and central value networks
   * See [torch.compile documentation](docs/TORCH_COMPILE.md) for detailed configuration and mode selection guidance

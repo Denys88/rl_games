@@ -12,7 +12,7 @@ This installs `dm_control` and `shimmy`. `import shimmy` registers all DM Contro
 
 ## Single-Agent Environments
 
-Shimmy registers 85 DM Control environments with Gymnasium. Environment IDs follow the pattern `dm_control/{domain}-{task}-v0`:
+Shimmy registers 85 DM Control environments with Gymnasium. The 51 ids of the suite have the form `dm_control/{domain}-{task}-v0`; the 9 locomotion and 25 manipulation ids are a name only, for example `dm_control/CmuHumanoidRunWalls-v0` and `dm_control/stack_2_bricks_features-v0`:
 
 ```python
 import gymnasium as gym
@@ -60,7 +60,7 @@ Install it in an environment of its own. It brings protobuf 3.20, with which Ten
 from shimmy import DmControlMultiAgentCompatibilityV0
 
 env = DmControlMultiAgentCompatibilityV0(team_size=2, render_mode="human")
-observations = env.reset()
+observations, infos = env.reset()
 while env.agents:
     actions = {agent: env.action_space(agent).sample() for agent in env.agents}
     observations, rewards, terminations, truncations, infos = env.step(actions)

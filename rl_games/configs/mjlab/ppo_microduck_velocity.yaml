@@ -48,16 +48,16 @@ params:
     min_lr: 1.0e-6
     max_lr: 1.0e-3
     grad_norm: 1.0
-    # MUST stay 0 on the free per-dim logstd head (fixed_sigma: true):
-    # a constant positive entropy bonus puts a persistent gradient on the
-    # logstd parameter and Adam grows sigma exponentially -> collapse.
+    # 0.01, the reference's value, collapsed on the free per-dim logstd head
+    # (fixed_sigma: true, max_lr 1e-2): its constant gradient let Adam grow
+    # sigma exponentially. 1e-4 and 5e-4 ended level with 0 (one run each).
     entropy_coef: 0.0
     truncate_grads: true
     e_clip: 0.2
     clip_value: false
-    # mjlab scales/clamps position targets in the env; rl_games' default
-    # pre-clamp to [-1, 1] would distort both the actions and the KL the
-    # adaptive LR reads
+    # the actions are joint targets in radians around the default pose, and the
+    # task does not clamp them; rl_games' default clamp to [-1, 1] would cut
+    # the larger ones
     clip_actions: false
     num_actors: 4096
     horizon_length: 24

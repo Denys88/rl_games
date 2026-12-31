@@ -1,8 +1,8 @@
 """mixed_precision: TF32 by default, fp16 with loss scaling, bf16 on request.
 
-bf16 rounding of the policy mean adds a KL of 0.01-0.03 per update and noise
-in the PPO ratio at small sigma, independent of the learning rate, so the
-default is no autocast. The default tests pretend a bf16-capable GPU is
+bf16 rounding of the policy mean is noise in the PPO ratio at small sigma (at a
+sigma of 0.05 a KL of 0.01-0.03 per update), independent of the learning rate, so
+the default is no autocast. The default tests pretend a bf16-capable GPU is
 present, because on CPU the removed bf16 default was already off.
 """
 import pytest
