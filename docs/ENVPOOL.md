@@ -6,6 +6,7 @@
 
 ```bash
 pip install -e ".[envpool]"
+sudo apt-get install -y libegl1 libopengl0   # Linux: envpool needs them, and many servers do not have them
 ```
 
 Requires envpool >= 1.2.6 on Python 3.12+ (1.2.6 ships cp312+ wheels only); Python 3.11 resolves the envpool 1.2.5 fallback, which is fine for Atari/MuJoCo/dm_control but has deterministic MyoSuite resets — MyoSuite training needs 1.2.6, see docs/MYOSUITE.md. The wrapper refuses MyoSuite tasks on envpool < 1.2.6 unless `env_config: allow_deterministic_resets: true` is set (warns instead).

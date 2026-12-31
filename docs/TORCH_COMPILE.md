@@ -11,7 +11,7 @@ for large networks, where it gains about 2–3 %.
 Add `torch_compile` to your YAML config under `params.config`:
 
 ```yaml
-# Compile with the default mode
+# Compile (PPO: mode `default`, SAC: mode `reduce-overhead`)
 torch_compile: true
 
 # No compilation (the default)

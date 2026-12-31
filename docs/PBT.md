@@ -40,11 +40,14 @@ python -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=2 \
 
 ## Writing a train script
 
+To run a population of your own config, no train script is needed: see `--file` in
+[examples/pbt](../examples/pbt/README.md).
+
 A restart re-executes the member's launch command with `--checkpoint=<member dir>/restart.pth` and
 every mutable parameter as a `<key>=<value>` override, e.g. `agent.params.config.gamma=0.99`. A
 train script must:
 
-1. accept those overrides and the checkpoint argument (`checkpoint_arg`); `rl_games/runner.py`
+1. accept those overrides and the checkpoint argument (`checkpoint_arg`); `runner.py`
    doesn't. Isaac Lab's Hydra train script takes them as they are;
    `examples/pbt/train_member.py` uses argparse's `parse_intermixed_args`. Values are written with
    Python's `str()`, and PyYAML reads `1e-05` as a string: parse a value as int, then float, then

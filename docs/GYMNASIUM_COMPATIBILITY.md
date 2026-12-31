@@ -4,8 +4,8 @@ rl_games 2.0.0 runs on [Gymnasium](https://gymnasium.farama.org/) only (`gymnasi
 3.11 to 3.14). The `gym` package is no longer supported, and the pieces that bridged the two are
 removed: the `gym_compat` module, `OldGymWrapper`, and the cule and diambra integrations.
 
-This page lists what changed for environments since 1.6.5. Everything else that changed is in the
-[release notes](../README.md#release-notes).
+This page lists what changed for environments since 1.6.5. For names, settings and checkpoints see
+[MIGRATING_TO_2.0.md](MIGRATING_TO_2.0.md).
 
 ## What an environment has to provide
 
@@ -48,8 +48,11 @@ env_configurations.register('MyEnv-v0', {
 })
 ```
 
-The YAML config names the entry as `env_name`. [HOW_TO_RL_GAMES.md](HOW_TO_RL_GAMES.md) shows how
-to add a vec env class of your own.
+`RAY` runs each env in a process of its own and needs `pip install ray`. `GYMNASIUM` runs the envs of an
+`env_creator` one after another in the training's process.
+
+The YAML config names the entry as `env_name`, and `import_modules` imports the module that registers
+it. [HOW_TO_RL_GAMES.md](HOW_TO_RL_GAMES.md) has complete examples, also for a vec env class of your own.
 
 ## Autoreset
 
@@ -72,6 +75,7 @@ statistics. PPO and SAC raise at start for a `next_step` env with more than one 
 
 ## Moving an environment from rl_games 1.6.5
 
+- Some names changed: see the [table of names](MIGRATING_TO_2.0.md#environment-names).
 - Import `gymnasium` in place of `gym`, and take the spaces from `gymnasium.spaces`.
 - Return `(obs, info)` from `reset` and the five values from `step`. Report a time limit as
   `truncated=True`, not as `done=True`.

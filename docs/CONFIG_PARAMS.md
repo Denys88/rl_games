@@ -141,8 +141,8 @@ reference or its loss.
 
 | Value | Scheduler measurement |
 |-------|-----------------------|
-| `reference` (default) | Mean `KL(current || reference)` from the pre-optimizer forward pass, using `kl_reference`. Preserves existing behavior. |
-| `optimizer_step` | Mean `KL(post_step || pre_step)` on the same valid minibatch rows, with the same observation-normalization statistics for both distributions. Measures the change caused by that optimizer step. |
+| `reference` (default) | Mean `KL(current \|\| reference)` from the pre-optimizer forward pass, using `kl_reference`. Preserves existing behavior. |
+| `optimizer_step` | Mean `KL(post_step \|\| pre_step)` on the same valid minibatch rows, with the same observation-normalization statistics for both distributions. Measures the change caused by that optimizer step. |
 
 `optimizer_step` requires an extra forward pass without gradients on every
 rank. It supports feedforward continuous PPO; recurrent policies and
@@ -179,7 +179,8 @@ turning on adaptation or `use_diagnostics`.
 adaptation, to compare against the fixed-rate baseline after calibration.
 Keep frames, minibatches, mini-epochs, seeds and instrumentation matched;
 include the extra forward's cost in wall-clock comparisons. The shipped
-WujiHand recipe remains fixed-rate.
+WujiHand recipe uses this signal: `kl_schedule_source: optimizer_step`,
+`schedule_type: standard`, `kl_threshold: 0.002`.
 
 `info/kl` retains the reference-KL meaning selected by `kl_reference`.
 `info/scheduler_kl` reports the epoch mean of the selected scheduler signal.
@@ -200,6 +201,8 @@ config value differs from the one the checkpoint was trained with.
 
 Changed in 2.0.0: in 1.6.5 a resume started the adaptive learning rate over
 from the config's `learning_rate` and kept the checkpoint's `weight_decay`.
+A checkpoint written by 1.6.5 holds no scheduled value, so its learning rate
+still starts there.
 
 When a restore leaves the learner a value other than the checkpoint's, rank
 0 prints one line, for example `restore: the config changes the
@@ -443,10 +446,10 @@ config:
   normalize_input: True
 ```
 
-**Default:** `False`. Applies to the PPO agents (`a2c_continuous`,
-`a2c_discrete`) and, when configured in `central_value_config`, to the central
-value network. SAC has its own `normalize_input` handling and is not affected by
-the warm-start parameter below.
+**Default:** none for the PPO agents (`a2c_continuous`, `a2c_discrete`) and for
+`central_value_config`, which need the key; `False` for SAC. SAC has its own
+`normalize_input` handling and is not affected by the warm-start parameter
+below.
 
 ### `normalize_input_init_count`
 
@@ -472,8 +475,11 @@ config:
 count accrues `mini_epochs`× the rollout size per epoch; the derivation matches
 that accounting). The central value network derives its default from its **own**
 geometry instead: `central_value_config.mini_epochs * horizon_length *
-num_actors` (its state batch is per-env, not per-agent). The prior then fades
-after roughly one epoch. Values below 1 are rejected (a 0 or negative count poisons
+num_actors` (its state batch is per-env, not per-agent). After `n` epochs the prior
+has the weight of one epoch in `n + 1`. An observation whose variance `v` is far
+below 1 therefore keeps a too small scale for longer: it reaches the network
+multiplied by `sqrt(v (n + 1) / (1 + n v))` instead of 1, for `v = 0.01` by 0.71
+after 100 epochs. Values below 1 are rejected (a 0 or negative count poisons
 the running stats).
 
 **Multi-GPU:** with pooled stats sync, the first merge sums every rank's seeded
@@ -502,7 +508,7 @@ combines them (FlashSAC recipe) on a GPU-vectorized test task with two action gr
 | `action_groups` | unset | Partition of the action dims, e.g. `{right: ["0:3", 6, 7], left: [...]}` (ints or `"start:stop"`). Falls back to `env_info['action_groups']`. Each group gets an actor tower, a Q twin pair, a reward column and a temperature; the env passes per-group rewards in `infos['reward_heads']` (B, H). Needs the `flash_sac` network. |
 | `target_entropy_sigma` | unset | Target entropy per group `0.5 n ln(2 pi e sigma^2)` instead of `-target_entropy_coef * n`. |
 | `min_alpha` | `0.01`; `0` with `flash_sac` | Floor on the temperature. Default network: in the actor loss. `flash_sac`: in the actor loss and the critic target, and log alpha is clamped at it after every temperature step, so the temperature cannot go below it; off by default there. `0` = no floor. |
-| `normalize_reward` | `False` | Divide rewards (per group) by `max(std(G), max|G| / normalized_return_max)`, `G` the running discounted return per env (reset after the step that ends an episode). |
+| `normalize_reward` | `False` | Divide rewards (per group) by `max(std(G), max\|G\| / normalized_return_max)`, `G` the running discounted return per env (reset after the step that ends an episode). |
 | `normalized_return_max` | `5.0` | Largest scaled return; match the critic support. |
 | `held_noise` | `False` | Exploration `tanh(mu + sigma * eps)` with `eps` reused for `n ~ zeta(held_noise_zeta_mu)` on `1..held_noise_max_steps` steps (defaults 2.0, 16), drawn per env; an env starting an episode draws fresh noise. |
 | `lr_schedule` | constant | `cosine`: linear warm-up over `lr_warmup_steps` updates, cosine to `lr_end_factor` (0.5) x LR at `lr_decay_steps` (default: the run's update count from `max_frames` or `max_epochs`). |
@@ -529,3 +535,50 @@ Size the categorical support for the entropy term as well as the scaled return: 
 soft return shifts by `gamma^n * H * alpha / (1 - gamma^n)` (`n` = `n_step`). For 28 dims at sigma 0.15 (`H` = -13.4),
 gamma 0.98 and n 5 that is -126 alpha, -1.3 at alpha 0.01. `info/target_edge_low<h>` and `info/target_edge_high<h>`
 log the target mass on the two edge bins.
+
+## Other keys
+
+Keys that the sections above do not cover. "Where" is the block of the YAML file: `config` is `params.config`, `network` is `params.network`, and `central_value_config` and `player` stand inside `config`. "Required" means that the run stops with a `KeyError` or an error without the key.
+
+| Key | Where | Default | Meaning |
+|---|---|---|---|
+| `multi_gpu` | `config`, PPO and SAC | `False` | Data-parallel training under `torchrun`, one process per GPU. With `False`, every process that `torchrun` starts trains alone. |
+| `central_value_config` | `config`, PPO | unset | A separate value network on the env's privileged observation: the key `states` in a vec env's observation dict. A single env sets `use_central_value = True` and returns it as `state`. Required inside: `network` (with `central_value: True`), `minibatch_size` or `minibatch_size_per_env`, `mini_epochs`, `learning_rate`, `clip_value`, `normalize_input`. |
+| `truncate_grads`, `grad_norm`, `e_clip`, `weight_decay` | `central_value_config` | `False`, `1`, `0.2`, `0.0` | This network's own values. The agent's values of the same names are not used for it. |
+| `lr_schedule` | `central_value_config` | constant | `linear`: the rate falls to 1e-6 over the run's `max_epochs` or `max_frames`. `adaptive` has no effect here. |
+| `use_action_masks` | `config`, discrete PPO | `False` | Ask the env for the valid actions at every step and sample only from them. The env has to be registered with `'vecenv_type': 'RAY'` and to have `has_action_mask()` and `get_action_mask()` (bool, one row per agent); `GYMNASIUM` does not support this key. A vec env class of your own needs `has_action_masks()` and `get_action_masks()`. |
+| `seq_length` | `config`, PPO with an RNN | `4` | Steps in one training sequence. Choose `horizon_length` and `minibatch_size` as multiples of it. |
+| `actor_lr`, `critic_lr`, `alpha_lr` | `config`, SAC | required | Learning rates of the actor, the critics and the temperature. |
+| `batch_size`, `replay_buffer_size` | `config`, SAC | required | Transitions in one update, and transitions the replay buffer holds. |
+| `init_alpha`, `learnable_temperature` | `config`, SAC | required | Start value of the temperature, and whether it is trained towards the target entropy. |
+| `utd_ratio` | `config`, SAC | unset | Gradient updates per env frame: `round(utd_ratio * num_actors)` updates, at least 1, after each env step. Unset: `num_updates_per_step` (`1`) updates after each env step. |
+| `num_warmup_frames` | `config`, SAC | unset | Env frames of random actions before the first update. Unset: `num_warmup_steps` (`1000`) epochs of them. |
+| `num_steps_per_episode` | `config`, SAC | `1` | Steps of each env in one epoch. |
+| `critic_tau`, `policy_frequency`, `critic_grad_clip` | `config`, SAC | `0.005`, `2`, `5.0` | Share of the critic mixed into the target critic after each update; critic updates per actor and temperature update; largest gradient norm of the critics (`0`: no clipping). |
+| `target_entropy_coef` | `config`, SAC | `1.0` | The target entropy is `-target_entropy_coef` times the number of action dimensions. |
+| `save_replay_buffer` | `config`, SAC | `False` | Store the replay buffer in the checkpoints. |
+| `device` | `config` | `cuda:0` | Device of the training: `cuda`, `cpu` or `mps`. With `multi_gpu` each rank takes its own GPU. `--play` does not read this key. |
+| `device_name` | `config`, `--play` | `cuda` if there is a GPU, else `cpu` | Device of the player. |
+| `max_epochs`, `max_frames` | `config` | `-1` | Length of the run; `-1`: no limit. Without both, only `score_to_win` or `stop_fn` ends the training. For PPO `max_steps` is another name of `max_frames`. |
+| `save_best_after` | `config` | `100` for PPO, `500` for SAC | First epoch that may save a new best score as `nn/<name>.pth`. `score_to_win` is checked at those saves. |
+| `save_frequency` | `config` | `0` | Also save `nn/last_<name>_ep_<epoch>_rew_<reward>.pth` every N epochs. PPO starts after the first finished game. `0`: off. |
+| `min_lr` | `config`, PPO | `1e-6` | Lowest learning rate of the `adaptive` and `linear` schedules. |
+| `schedule_entropy` | `config`, PPO | `False` | With `lr_schedule: linear`, `entropy_coef` falls to 1e-4 along with the learning rate. |
+| `clip_actions` | `config`, continuous PPO | `True` | Clamp actions to `[-1, 1]` and scale them to the env's range. `False`: the env gets the raw action. |
+| `normalization` | `network` | none | `layer_norm` or `batch_norm` after each layer of the MLP and the CNN. The key stands beside `mlp`, not inside it. `resnet_actor_critic`: the MLP only. With `type: conv1d` use `batch_norm`; `layer_norm` stops with a shape error. |
+| `norm_only_first_layer` | `network: mlp` | `False` | Use `normalization` after the first MLP layer only. `resnet_actor_critic` and `d2rl: True` do not read it. |
+| `layer_norm`, `concat_input`, `concat_output` | `network: rnn` | `False` | LayerNorm on the RNN's output; add the observation (or CNN output) to the RNN's input, when the RNN follows the MLP; add it to the RNN's output. `resnet_actor_critic` reads `layer_norm` only. |
+| `permute_input` | `network: cnn` | `True` | `True`: images come as (height, width, channels). `False`: as (channels, height, width), for example Atari from EnvPool. |
+| `conv_depths` | `network: cnn`, `resnet_actor_critic` | required | Channels of the Impala blocks, for example `[16, 32, 32]`. |
+| `require_rewards`, `require_last_actions` | `network`, `resnet_actor_critic` with an RNN | unset | Give the last reward or the last action to the RNN. The env's observation is then a dict with `observation`, `reward` and `last_action`. |
+| `min_sigma`, `logstd_bounds` | `network: space: continuous` | `0`, unset | `min_sigma` is added to the policy's std, so the std stays above it. `logstd_bounds: [min, max]` clamps the raw log-std (`sigma_parametrization: exp` only). Only the model `continuous_a2c_logstd` uses them. |
+| `log_std_bounds` | `network`, `soft_actor_critic` | required | `[min, max]` of the actor's log-std, for example `[-5, 2]`. |
+| `shift_value`, `max_val`, `log_val` | `config: reward_shaper` | `0`, no limit, `False` | The reward becomes `(reward + shift_value) * scale_value`, clipped to `[min_val, max_val]`. `log_val: True` takes the logarithm of the result. |
+| `vecenv_type`, `import_modules` | `config` | unset, `[]` | `vecenv_type` registers `env_name` with a vec env type such as `MJLAB`. `import_modules` lists Python modules to import first, for example those that register your envs and networks. |
+| `algo_observer` | `config` | `default` | `isaac` logs the `episode` statistics and the single numbers that Isaac-style envs put into the infos. It does not log the `scores/*` curves of `default`. |
+| `train_dir`, `full_experiment_name` | `config` | `runs`, unset | The run writes to `<train_dir>/<full_experiment_name>`, or to `<train_dir>/<name>_<day-hour-minute-second>` without that name. |
+| `games_to_track` | `config` | `100` | The reported score is the mean of this many finished games. |
+| `normalize_rms_advantage`, `adv_rms_momentum` | `config`, PPO | `False`, `0.5` | With `normalize_advantage`, use moving statistics instead of those of the current batch; the second key is their decay. |
+| `env_config` | `config: player` | the training's `env_config` | Replaces the training's `env_config` as a whole, so repeat every key you need. The seed is kept. |
+| `n_game_life`, `balance_env_rewards`, `max_steps` | `config: player` | `1`, `False`, `27000` | Play `games_num * n_game_life` episodes and count `n_game_life` of them as one game; average each env first, so that envs with short games do not count more; steps after which the player resets the envs. |
+| `use_async`, `flatten_obs` | `config: env_config`, Gymnasium envs | `True`, `False` | Run every env in a process of its own (`False` by default with `render_mode: human`); flatten dict or image observations to a vector. Only for envs that `gymnasium.make` builds: with an `env_creator` of your own, training ignores both keys, and `--play` passes them to your creator. |

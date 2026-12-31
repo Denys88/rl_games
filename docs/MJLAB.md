@@ -1,6 +1,6 @@
 # MJLab (MuJoCo Lab)
 
-[MJLab](https://github.com/NVlabs/mjlab) is a GPU-accelerated robotics simulation framework built on MuJoCo (via Warp). It provides vectorized environments running entirely on GPU with fast parallel physics.
+[MJLab](https://github.com/mujocolab/mjlab) is a GPU-accelerated robotics simulation framework built on MuJoCo (via Warp). It provides vectorized environments running entirely on GPU with fast parallel physics.
 
 ## Setup
 
@@ -59,12 +59,12 @@ own viewers:
 # Go1
 python -m rl_games.envs.mjlab_play \
     --file rl_games/configs/mjlab/ppo_go1_velocity.yaml \
-    --checkpoint runs/MJLab_Go1_Velocity/nn/MJLab_Go1_Velocity.pth
+    --checkpoint $(ls -t runs/MJLab_Go1_Velocity_*/nn/MJLab_Go1_Velocity.pth | head -1)
 
 # MicroDuck
 python -m rl_games.envs.mjlab_play \
     --file rl_games/configs/mjlab/ppo_microduck_velocity.yaml \
-    --checkpoint runs/MJLab_MicroDuck_Velocity/nn/MJLab_MicroDuck_Velocity.pth
+    --checkpoint $(ls -t runs/MJLab_MicroDuck_Velocity_*/nn/MJLab_MicroDuck_Velocity.pth | head -1)
 ```
 
 The task's registered play variant is loaded (`load_env_cfg(task,
@@ -129,9 +129,8 @@ config:
       play: true
 ```
 
-Play runs are unseeded on the env side: the block above replaces the
-runner-seeded `env_config`, and `BasePlayer` pops `seed` without forwarding
-it (torch / numpy seeding still applies).
+The block above replaces the training's `env_config`. The run's `seed` is
+still passed to the play env.
 
 ## MicroDuck
 
@@ -305,15 +304,19 @@ Global std and entropy zero changed together, so their individual effects are no
 
 ### MicroDuck Flat Velocity
 
-`ppo_microduck_velocity.yaml` against Pollen's rsl-rl recipe on the same machine, with the same
-env, reward terms and 4096 × 24 geometry:
+`ppo_microduck_velocity.yaml` uses the env, the reward terms and the 4096 × 24 geometry of Pollen's
+rsl-rl recipe. The two trainers reach the same level:
 
-| | rl_games (3 seeds) | rsl-rl reference |
+| Return of 20 s, 256 robots | rl_games | rsl-rl reference (1 run) |
 |---|---|---|
-| final return | **147.7** (149.7 / 148.1 / 145.4) | 120.3 |
-| time to reach 120.3 | **3 min** | 16.3 min |
+| Played without exploration noise | 153.3 (3 seeds: 153.9 / 153.1 / 152.8) | 154.6 |
+| Played with the noise of its own training | 150.6 (1 seed) | 123.9 |
 
-![MicroDuck: rl_games vs rsl-rl](pictures/mjlab/microduck_comparison.png)
+All policies got the same start states, commands, pushes and robot masses. rl_games trained for 4,000 epochs,
+the reference for 5,000 iterations; after 4,000 iterations the reference reaches 153.6 without exploration
+noise. The second row is what the training curves show: they end near 148 for rl_games and near 120 for the
+reference. The reference explores with about four times as much noise, so do not compare the two trainers by
+their training curves.
 
 ![MicroDuck, forward 0.4 m/s](pictures/mjlab/microduck_forward.gif)
 
