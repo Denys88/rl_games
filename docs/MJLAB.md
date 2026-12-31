@@ -383,17 +383,11 @@ for 10 s each, no pushes). Both walk slower than commanded.
 
 ## Notebooks
 
-- `notebooks/mjlab_training.ipynb` — end-to-end at notebook scale: Go1 velocity training
-  (8192 envs, 1000 epochs, ~17 min on an RTX 4090), training curve, then rendering of the
-  trained policy and a commanded-vs-achieved velocity probe (the notebook-scale walker
-  achieves ~0.9 m/s at commanded 1.0; undertrained or under-diversified policies probe ~0).
-  Env count A/B'd back-to-back on an RTX 4090 (minibatch 16384, 1000 epochs): 8192 envs
-  reach 95.2 final reward in 17.1 min vs 4096's 88.8 in 11.8 min — same reward-per-frame
-  curve, 2× data; throughput scales (200k vs 145k total FPS) and VRAM is no constraint
-  (1.7 GiB peak — MJLab is compute-bound, not memory-bound).
-- `notebooks/mjlab_training_colab.ipynb` — the same pipeline for Colab: installs rl_games
-  from git (`master`) and mjlab from PyPI, auto-scales env count by GPU VRAM
-  (8192 envs on ≥20 GiB runtimes, 4096 below).
+- `notebooks/mjlab_training.ipynb` trains the shipped Go1 config for 1000 of its 5000 epochs (6 min on an
+  RTX PRO 6000), plots the reward, renders the policy and measures its speed at a command of 1.0 m/s
+  (0.90 m/s in the saved run).
+- `notebooks/mjlab_training_colab.ipynb` is the same for Colab. It installs rl_games from git (`master`) and mjlab
+  from PyPI.
 
 **Rendering design — record-then-replay (2026-08-03):** the notebooks never render
 from the simulation process. The rollout process (warp/CUDA, zero GL) dumps the
@@ -409,9 +403,9 @@ surfaces as an exit code, never a kernel crash. (The step-by-step diagnostic
 notebook that isolated this is in git history — removed once the fix was
 confirmed on a Colab G4 runtime, 2026-08-03.)
 
-**Versioning (updated 2026-08-02):** do not hand-pin `warp-lang`/`mujoco-warp` —
-install `mjlab>=1.5.3` and let it resolve its own pair (warp 1.15.0 +
-mujoco-warp 3.10.0.3 as of this writing). History: mjlab 1.5.0 with warp 1.15 /
+**Versioning (updated 2026-12-31):** do not hand-pin `warp-lang`/`mujoco-warp` —
+install `mjlab>=1.5.3` and let it resolve its own pair (mjlab 1.6.2 brings warp 1.20.1 and
+mujoco-warp 3.11.0). History: mjlab 1.5.0 with warp 1.15 /
 mujoco-warp 3.10.0.2 crashed env resets (fixed in 3.10.0.3). The segfault on Colab's
 G4 tier (Blackwell, sm_120) had another cause and also came with warp 1.15; see the
 rendering design above.
