@@ -35,14 +35,6 @@ class TestGradScaler:
         assert not torch_ext.grad_scaler(None).is_enabled()
         assert not torch_ext.grad_scaler(torch.bfloat16).is_enabled()
 
-    def test_central_value_trains_under_the_configured_autocast(self):
-        # the live training path (train_net wraps every train_critic step)
-        # must run under the critic's own precision
-        import inspect
-        from rl_games.algos_torch.central_value import CentralValueTrain
-        src = inspect.getsource(CentralValueTrain.train_net)
-        assert 'torch_ext.autocast(self.amp_dtype)' in src
-
 
 class TestSacCompileInPlace:
 

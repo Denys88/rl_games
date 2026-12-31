@@ -125,6 +125,8 @@ class NetworkBuilder:
             need_norm = True
             for unit in units:
                 layers.append(dense_func(in_size, unit))
+                # for optimizers.build_optimizer (muon): every layer but the first, which reads the input
+                layers[-1].hidden_weights = ('weight',) if len(layers) > 1 else ()
                 layers.append(self.activations_factory.create(activation))
                 in_size = unit
 
@@ -137,7 +139,11 @@ class NetworkBuilder:
                 elif norm_func_name == 'batch_norm':
                     layers.append(torch.nn.BatchNorm1d(unit))
 
-            return nn.Sequential(*layers)
+            mlp = nn.Sequential(*layers)
+            # the layers carry their own mark. Without layers (units: []) the MLP says that it has no hidden ones: with
+            # no mark in the whole network muon takes every matrix, heads and LSTM included
+            mlp.hidden_weights = ()
+            return mlp
 
         def _build_mlp(self, 
         input_size, 

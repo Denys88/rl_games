@@ -20,6 +20,7 @@ class D2RLNet(torch.nn.Module):
                 self.norm_layers.append(torch.nn.BatchNorm1d(units[i]))
             else:
                 self.norm_layers.append(torch.nn.Identity())
+        self.hidden_weights = [f'linears.{i}.weight' for i in range(1, self.num_layers)]  # see optimizers.py
 
     def forward(self, input):
         x = self.linears[0](input)
