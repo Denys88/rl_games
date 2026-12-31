@@ -573,7 +573,7 @@ Keys that the sections above do not cover. "Where" is the block of the YAML file
 | `save_frequency` | `config` | `0` | Also save `nn/last_<name>_ep_<epoch>_rew_<reward>.pth` every N epochs. PPO starts after the first finished game. `0`: off. |
 | `min_lr` | `config`, PPO | `1e-6` | Lowest learning rate of the `adaptive` and `linear` schedules. |
 | `schedule_entropy` | `config`, PPO | `False` | With `lr_schedule: linear`, `entropy_coef` falls to 1e-4 along with the learning rate. |
-| `clip_actions` | `config`, continuous PPO | `True` | Clamp actions to `[-1, 1]` and scale them to the env's range. `False`: the env gets the raw action. |
+| `clip_actions` | `config`, continuous PPO | `True` | Clamp actions to `[-1, 1]` and scale them to the env's range. `False`: the env gets the raw action, as MJLab's tasks expect. On Go1 and G1 the clamp and an entropy bonus together let the exploration noise grow without limit, see [MJLAB.md](MJLAB.md#go1-and-g1-flat-velocity). |
 | `normalization` | `network` | none | `layer_norm` or `batch_norm` after each layer of the MLP and the CNN. The key stands beside `mlp`, not inside it. `resnet_actor_critic`: the MLP only. With `type: conv1d` use `batch_norm`; `layer_norm` stops with a shape error. |
 | `norm_only_first_layer` | `network: mlp` | `False` | Use `normalization` after the first MLP layer only. `resnet_actor_critic` and `d2rl: True` do not read it. |
 | `layer_norm`, `concat_input`, `concat_output` | `network: rnn` | `False` | LayerNorm on the RNN's output; add the observation (or CNN output) to the RNN's input, when the RNN follows the MLP; add it to the RNN's output. `resnet_actor_critic` reads `layer_norm` only. |

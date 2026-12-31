@@ -40,7 +40,7 @@ params:
     tau: 0.95
     learning_rate: 0.0001
     grad_norm: 1.0
-    entropy_coef: 0.0    # a positive bonus on a global std runs away over long runs
+    entropy_coef: 0.0    # on this task a positive bonus can make the noise grow without limit in long runs
     truncate_grads: true
     e_clip: 0.2
     clip_value: false

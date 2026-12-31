@@ -4,65 +4,53 @@
 
 ## Setup
 
+Training needs an NVIDIA GPU. Use Python 3.11 to 3.13: mjlab does not support 3.14 yet. In a clone of rl_games, in the
+environment of the [quick start](../README.md#quick-start):
+
 ```bash
 pip install -e ".[mujoco]" "mjlab>=1.5.3"   # one command, so that torch and MuJoCo fit mjlab
 ```
 
-MicroDuck additionally needs the mjlab 1.6 port of its task plugin (see
-[MicroDuck](#microduck)).
+This is all that Go1, G1 and Lift-Cube-Yam need.
 
-## How to run
+**MicroDuck** also needs the mjlab 1.6 port of its task plugin, see [MicroDuck](#microduck). The config for speed needs
+the branch `speed-lane` of that port: run `git checkout speed-lane` in its folder.
 
-**Go1 Velocity (flat terrain)**
-```bash
-python runner.py --train --file rl_games/configs/mjlab/ppo_go1_velocity.yaml
-```
-
-**G1 Humanoid Velocity (flat terrain)**
-```bash
-python runner.py --train --file rl_games/configs/mjlab/ppo_g1_velocity.yaml
-```
-After its 5000 iterations this config's policy does not walk forward on command, see
-[G1's results](#g1-humanoid-flat-velocity).
-
-## Configs
-
-| Environment | Config | Envs | Horizon | Epochs |
-|-------------|--------|------|---------|--------|
-| Go1 Velocity (flat) | `configs/mjlab/ppo_go1_velocity.yaml` | 4096 | 24 | 5000 |
-| G1 Velocity (flat) | `configs/mjlab/ppo_g1_velocity.yaml` | 4096 | 24 | 5000 |
-| MicroDuck Velocity (flat) | `configs/mjlab/ppo_microduck_velocity.yaml` | 4096 | 24 | 4000 |
-
-**Lift-Cube-Yam (manipulation)**
-```bash
-python runner.py --train --file rl_games/configs/mjlab/ppo_lift_cube_yam.yaml
-```
-After 491M frames the policy brings the cube to the target reliably. In a test without exploration noise
-(88 robots, 20 s each) the target moved every 8 to 12 s, and the robot brought the cube within 5 cm of all
-176 targets that stayed for at least 8 s, typically after 1.1 s. The config has an asymmetric central-value
-critic on the env's privileged observations, value normalization and an adaptive learning rate.
-
-**WujiHand in-hand cube reorientation** (a separate package that adds its tasks to mjlab). The results below are
-from its June 2026 version, commit `4e438c0`. That version needs mjlab 1.5, which does not run with torch 2.16, so
-give it an environment of its own. From the rl_games folder:
+**WujiHand** comes from a separate package that adds its tasks to mjlab. The results below are from its June 2026
+version, commit `4e438c0`. That version needs mjlab 1.5, which does not run with torch 2.16, so give it an environment
+of its own. From the rl_games folder:
 ```bash
 git clone https://github.com/wuji-technology/wuji-mjlab
 git -C wuji-mjlab checkout 4e438c0
 uv venv --python 3.12 --seed .venv-wuji
 source .venv-wuji/bin/activate
 pip install -e ".[mujoco]" -e wuji-mjlab "mjlab==1.5.3" "torch<2.16" "mjviser<0.0.17"
-python runner.py --train --file rl_games/configs/mjlab/ppo_wujihand_reorient.yaml
 ```
-For long manipulation trainings with `fixed_sigma: true` keep `entropy_coef: 0`. With a positive value the
-exploration noise can grow without limit in runs of more than a billion frames (seen in fp32 and in bf16).
+
+## How to run
+
+```bash
+python runner.py --train --file rl_games/configs/mjlab/ppo_go1_velocity.yaml
+```
+
+| Task | Config in `rl_games/configs/mjlab/` | Envs | Horizon | Epochs |
+|------|--------|------|---------|--------|
+| Go1 walks on flat ground ([results](#go1-and-g1-flat-velocity)) | `ppo_go1_velocity.yaml` | 4096 | 24 | 5000 |
+| G1 humanoid walks on flat ground ([results](#go1-and-g1-flat-velocity)) | `ppo_g1_velocity.yaml` | 4096 | 24 | 5000 |
+| MicroDuck walks on flat ground ([results](#microduck-flat-velocity)) | `ppo_microduck_velocity.yaml` | 4096 | 24 | 4000 |
+| MicroDuck, trained for speed ([results](#microduck-flat-velocity)) | `ppo_microduck_speed_lane.yaml` | 16384 | 24 | 2000 |
+| A Yam robot arm lifts a cube ([results](#lift-cube-yam)) | `ppo_lift_cube_yam.yaml` | 4096 | 24 | 5000 |
+| WujiHand turns a cube in the hand ([results](#wujihand-in-hand-cube-reorientation)) | `ppo_wujihand_reorient.yaml` | 8192 | 40 | 5000 |
+
+One epoch is one iteration in the results below: every environment makes `Horizon` steps, then PPO updates the networks
+with them. The config key is `max_epochs`.
 
 ## Live viewer play
 
-Watch a trained checkpoint drive any mjlab task in real time, using mjlab's
-own viewers:
+Watch a trained policy in mjlab's own viewers:
 
 ```bash
-# Go1
+# Go1 (for G1 write g1 and G1 in place of go1 and Go1)
 python -m rl_games.envs.mjlab_play \
     --file rl_games/configs/mjlab/ppo_go1_velocity.yaml \
     --checkpoint $(ls -t runs/MJLab_Go1_Velocity_*/nn/MJLab_Go1_Velocity.pth | head -1)
@@ -73,28 +61,21 @@ python -m rl_games.envs.mjlab_play \
     --checkpoint $(ls -t runs/MJLab_MicroDuck_Velocity_*/nn/MJLab_MicroDuck_Velocity.pth | head -1)
 ```
 
-The task's registered play variant is loaded (`load_env_cfg(task,
-play=True)`). What that changes is up to the task: mjlab's built-in velocity
-tasks make episodes infinite and switch observation corruption off, while
-task plugins define their own (MicroDuck's play cfg keeps the 20 s episodes
-and noisy actor observations, and shortens the push interval instead).
-`--viewer auto` (the default) opens the native MuJoCo window when a display
-is present (`DISPLAY`/`WAYLAND_DISPLAY`),
-otherwise it starts `ViserPlayViewer` -- a browser UI that works on headless
-boxes and prints a local URL (force it with `--viewer viser`). Other flags:
-`--task` (override the config's task id), `--num-envs` (default 4),
-`--stochastic` (sample actions instead of the deterministic mean), `--device`.
+`--viewer auto`, the default, opens the native MuJoCo window if there is a display (`DISPLAY` or `WAYLAND_DISPLAY`).
+Otherwise it starts mjlab's browser viewer and prints its address. `--viewer viser` always takes the browser viewer.
+Other flags: `--task` (another task id than in the config), `--num-envs` (number of robots, default 4), `--stochastic`
+(play with the exploration noise), `--device`.
 
-Command control (native viewer, velocity tasks): the `twist` command term is
-overridden and re-asserted every step, with the standing/heading/world-frame
-rewrites and the resample timer suppressed, and the term's sampling
-distribution collapsed onto the commanded values. That last part matters:
-episode resets resample commands *inside* `env.step`, after the re-assert,
-so pinning the distribution is what keeps a reset from injecting a random
-command under the policy for a step. The pinning mutates the live term cfg;
-`CommandController.restore_distribution()` puts the original sampling back
-(required before handing the same env to mjlab's viser play UI, whose
-sliders derive their bounds from `cfg.ranges`).
+The viewer loads the play variant of the task. On Go1 and G1 an episode then ends only when a robot falls, the
+observations have no noise and nothing pushes the robots. MicroDuck's play variant keeps the 20 s episodes and the
+noise, and pushes more often.
+
+**Commands in the browser.** On Go1 and G1 each robot gets a new random command every 3 to 8 s. The commands go up to
+2 m/s, twice as fast as in the training of the shipped configs, so a robot may lag behind or stop. To steer the selected
+robot yourself, open `Controls`, `Commands`, `Twist`, tick `Enable` and move the sliders.
+
+**Commands in the native window.** The numeric keypad sets the command of all robots at once. It starts at zero, so the
+robots stand until you press a key. Without a numeric keypad use `--viewer viser`.
 
 | Key | Action |
 |-----|--------|
@@ -113,18 +94,23 @@ binding; the MuJoCo window toggles a visualization or render flag on every
 letter (`W` wireframe, `S` shadows, `D` static bodies, ...). The keypad is
 free in both layers.
 
-The keyboard override is attached only to the native window (the viser viewer
-ships its own play UI). `Enter` resets the env and the policy together
+`Enter` resets the env and the policy together
 (`PolicyAdapter.reset` zeroes RNN hidden states). Env-internal per-env
 resets (a fall; MicroDuck's 20 s truncation) and viser's per-env GUI reset
 hand the policy observations only, so an RNN policy carries stale hidden
 state across those and recovers over a few steps.
 
-The MJLAB vecenv also accepts `play: true` under `env_config`, which loads
-the play cfg through the normal wrapper -- the way to run `runner.py --play`
-evaluation on the play variant. `BasePlayer` replaces `env_config` with
-`player.env_config` wholesale (no merge), so the block must repeat
-`task_name` and `device`:
+`runner.py --play` plays a policy without a window and without exploration noise, in the training variant of the task.
+Whenever episodes end, it prints their mean reward and length. Stop it with Ctrl+C:
+
+```bash
+python runner.py --play --file rl_games/configs/mjlab/ppo_go1_velocity.yaml --num_actors 64 \
+    --checkpoint $(ls -t runs/MJLab_Go1_Velocity_*/nn/MJLab_Go1_Velocity.pth | head -1)
+```
+
+With this block under `params:` in the config it plays the play variant instead, here MicroDuck's. The block replaces the
+training's `env_config` as a whole, so it repeats `task_name` and `device`. The run's `seed` is still passed on. Do not
+use it for Go1 and G1: their play variants have no time limit, so only robots that fall would be counted.
 
 ```yaml
 config:
@@ -135,14 +121,11 @@ config:
       play: true
 ```
 
-The block above replaces the training's `env_config`. The run's `seed` is
-still passed to the play env.
-
 ## MicroDuck
 
 [MicroDuck](https://github.com/pollen-robotics/microduck_rl) is Pollen
 Robotics' open-source biped, about 25 cm tall.
-`configs/mjlab/ppo_microduck_velocity.yaml` is the default MicroDuck
+`rl_games/configs/mjlab/ppo_microduck_velocity.yaml` is the default MicroDuck
 velocity config: asymmetric actor-critic (actor obs 61, privileged critic
 obs 76 on the `critic` obs group), 4096 envs, 50 Hz control. Episodes are
 20 s and end in truncation, so `value_bootstrap: true` is essential.
@@ -157,32 +140,94 @@ Python 3.12 venv: `torch==2.13.0` from the cu130 index, `mjlab==1.6.0` with `mjv
 
 ## Results
 
-### Go1 Flat Velocity
+### Go1 and G1 Flat Velocity
 
-![Go1 velocity tracking: 1.0 m/s, a 0.7 rad/s turn, 1.5 m/s](pictures/mjlab/go1_velocity.gif)
-
-The clip plays iteration 1888 of a run with 8192 environments on each of two GPUs at 1.0 m/s,
-a 0.7 rad/s turn and 1.5 m/s (measured 0.90, 0.90 with 0.75 rad/s, and 1.10 m/s).
-
-Speeds that the policies of the shipped config reach after its 5000 iterations, without exploration
-noise (three trainings of July 2026, 48 robots per command for 10 s each, no falls):
-
-| Command | Speed reached |
+| Go1 | G1 |
 |---|---|
-| 1.0 m/s forward | 0.90 to 0.93 m/s |
-| 1.0 m/s backward | 0.81 to 0.90 m/s |
-| 0.5 m/s sideways | 0.45 to 0.51 m/s |
-| turn at 0.5 rad/s | 0.45 rad/s |
+| ![Go1 follows three velocity commands](pictures/mjlab/go1_velocity.gif) | ![G1 follows the same three commands](pictures/mjlab/g1_velocity.gif) |
 
-**mjlab's own rsl-rl recipe is ahead on this task.** Without exploration noise its policies earn 103 per
-episode after 2000 iterations (two trainings). Those of the shipped config earn 96, 98 and 99 after 5000. Measured
-in the training task of mjlab 1.6.0 with 256 robots for one episode of 20 s. The rewards shown during training
-hide this lead, because the shipped config trains with less exploration noise.
+Both robots get the same commands: 1.0 m/s forward, 0.8 m/s with a 0.5 rad/s turn, 0.5 m/s sideways. The policies are
+those of seed 1 after the 5000 iterations of the shipped configs, played without exploration noise.
 
-`velocity_stage_steps` in `env_config` sets when the task widens the command range, counted in env steps. By
-default this happens after iterations 5000 and 10,000, so the shipped config trains with commands up to 1 m/s.
-`[0, 60000, 120000]` opens the 2 m/s range after iteration 2500 and the 3 m/s range after iteration 5000. In a
-run of 10,000 iterations with the default schedule the policy walked at 1.07 m/s when 2.0 m/s was commanded.
+**Both configs end level with mjlab's own trainer, the PPO of the rsl-rl library. On G1 rl_games learns to walk earlier: after 1000 iterations its policies earn 94.9 per episode, those of mjlab's trainer 88.6.**
+
+![Training reward of Go1 and G1 over the training time, rl_games and mjlab's own trainer](pictures/mjlab/locomotion_comparison.png)
+
+Return per episode without exploration noise:
+
+| Iterations | Go1, rl_games | Go1, mjlab's trainer | G1, rl_games | G1, mjlab's trainer |
+|---|---|---|---|---|
+| 1000 | 102.6 | 102.8 | 94.9 | 88.6 |
+| 2000 | 103.5 | 103.5 | 98.5 | 97.9 |
+| 3000 | 103.8 | 103.9 | 99.6 | 99.2 |
+| 5000 | 104.1 | 104.2 | 100.5 | 100.3 |
+
+Each number is the mean of three trainings (Go1) or two (G1). Every policy played one episode of 20 s with 1024 robots
+in the training task of mjlab 1.6.0, all with the same random seed.
+
+At the pace of a training that has one RTX PRO 6000 to itself (0.38 s per iteration on Go1, 0.46 s on G1), the 5000
+iterations take 31 min on Go1 and 38 min on G1, with either trainer. The time axis of the picture uses this pace.
+mjlab's own budgets are longer: 10,000 iterations for Go1 and 30,000 for G1. After iteration 5000 the task gives faster
+commands, and this comparison does not cover that part.
+
+Speeds that the policies of rl_games reach after 5000 iterations (mean of the trainings, 48 robots per command for 10 s
+each, no falls):
+
+| Command | Go1 | G1 |
+|---|---|---|
+| 1.0 m/s forward | 0.93 m/s | 0.96 m/s |
+| 0.5 m/s forward | 0.46 m/s | 0.46 m/s |
+| 1.0 m/s backward | 0.93 m/s | 0.95 m/s |
+| 0.5 m/s sideways | 0.43 m/s | 0.45 m/s |
+| turn at 0.5 rad/s | 0.45 rad/s | 0.37 rad/s |
+| 1.0 m/s forward with a turn at 0.5 rad/s | 0.94 m/s with 0.48 rad/s | 0.96 m/s with 0.46 rad/s |
+
+**Recipe of both configs**
+
+- A separate value network, as large as the policy, trained with 5 mini-epochs (`central_value_config`). It is used in
+  training only, so it may see more than the policy: mjlab's `critic` observations have no noise and add the height,
+  air time, contacts and contact forces of the feet.
+- `clip_actions: false`. mjlab scales the actions itself and does not limit them to [-1, 1]. Set this for your own mjlab
+  tasks as well. With rl_games' default clamp the entropy bonus drives the noise up without limit.
+- `entropy_coef: 0.01` with `sigma_parametrization: linear`, starting at a standard deviation of 1.0. This entropy bonus
+  keeps the exploration noise from fading: it settles at 0.21 on Go1 and 0.34 on G1, as in mjlab's trainer. Keep `linear`
+  with it: with the default, `exp`, the noise can grow without limit, see
+  [`sigma_parametrization`](CONFIG_PARAMS.md#sigma_parametrization). The bonus does not suit every task: WujiHand and
+  MicroDuck train without it.
+- `kl_threshold: 0.01`, `max_lr: 1.0e-3` and a learning rate of 0.001 for the central value network. Before, these were
+  0.016, 1.0e-2 and 0.0005.
+
+What each change brings, as the return after 1000 iterations. "Clamped" means `clip_actions: true`, the "bonus" is the
+third point above, the "learning rates" are the fourth. The number of trainings is in brackets:
+
+| Settings | Go1 | G1 |
+|---|---|---|
+| Clamped, no bonus, old learning rates (the first version of both configs) | 89.4 (5) | 66.9 (2) |
+| Clamped, bonus, new learning rates | 69.3 (1) | 10.1 (1) |
+| Not clamped, no bonus, old learning rates | 88.1 (1) | 80.3 (1) |
+| Not clamped, no bonus, new learning rates | 101.0 (1) | 86.3 (1) |
+| Not clamped, bonus, old learning rates | 102.6 (1) | 95.5 (1) |
+| Not clamped, bonus, new learning rates (the shipped configs) | 102.6 (3) | 94.9 (2) |
+
+With unclamped actions the bonus brings the most in these first 1000 iterations. The other two changes also bring most
+of the gain without it, but later: 102.9 on Go1 and 98.2 on G1 after 5000 iterations (one training each).
+
+**Judge a policy by the speeds it reaches, not by its training reward.** The training reward includes the exploration
+noise, so a policy with less noise shows a higher reward for the same gait. Trained without the bonus, G1 ended at a
+training reward of 95, and with the shipped config at 69. Played without noise the order is the other way round: 98
+and 100. The two trainings with the first version of the G1 config ended at 72 and 68.5, about where the shipped config
+ends, and their policies stood still when they were told to walk forward at 1.0 m/s.
+
+**Faster commands.** The task makes its commands faster in three stages: up to 1 m/s from the start, up to 2 m/s after
+iteration 5000 and up to 3 m/s after iteration 10,000. The shipped configs stop at iteration 5000, so they train with
+commands up to 1 m/s. For more speed raise `max_epochs`. `velocity_stage_steps` in `env_config` moves the stages. It
+lists their starts in steps of one environment, 24 per iteration: with `[0, 60000, 120000]` the 2 m/s stage starts after
+iteration 2500 and the 3 m/s stage after iteration 5000.
+
+After such a training play the last checkpoint:
+`--checkpoint $(ls -t runs/MJLab_Go1_Velocity_*/nn/last_*.pth | head -1)`. `MJLab_Go1_Velocity.pth` holds the policy with
+the highest training reward. The reward falls when the commands get faster, so that policy may never have trained with
+the fast ones.
 
 ### Go1 Rough Velocity
 
@@ -191,39 +236,12 @@ terrain from about 45 to about 60 (one run each; these two configs are not shipp
 
 ![Go1 Rough Velocity](pictures/mjlab/go1_rough_training.png)
 
-### G1 Humanoid Flat Velocity
+### Lift-Cube-Yam
 
-Humanoid locomotion is a substantially harder task — mjlab's own default
-budget for G1 is 30k iterations (3× Go1's), and short-budget reward
-comparisons are misleading here: at 5000 iterations a policy can score a high
-reward and still not walk forward on command (measure deployable behavior, not
-reward meters). We claim no G1 comparison: our run of 30k iterations with 8192
-environments (July 2026) ended at a training reward of 25.6, 35.3 at its best,
-and stayed below the reference's. mjlab's own rsl-rl recipe learns to walk early:
-after 1000 iterations (one training, mjlab 1.6.0, training reward 41) its policy goes
-0.87 m/s at a command of 1.0 m/s.
-
-The G1 clip in the README comes from a run with 8192 environments on each of two
-GPUs (4959 epochs, 1.95B frames), with a state-dependent standard deviation
-limited by `logstd_bounds` and an entropy bonus. It is played without exploration
-noise at commands of 1.0 m/s forward, 1.0 m/s with a 0.5 rad/s turn, and 0.8 m/s
-forward: measured body-frame speeds 1.05, 1.03 and 0.91 m/s, no falls in 9 s. The
-turn is not followed (0.09 rad/s). The shipped config, with 4096 environments and
-5000 iterations, ends with a policy that ignores forward commands (0.00 m/s at
-1.0 m/s), although it follows backward, sideways and turn commands. Its reward of
-about 70 per episode does not show this, which is the trap the paragraph above
-describes.
-
-![G1 humanoid velocity tracking](pictures/mjlab/g1_velocity.gif)
-
-![G1 flat velocity training reward, 8192 envs on each of two GPUs](pictures/mjlab/g1_flat_training_8k.png)
-
-Recipe (both locomotion configs): asymmetric central value on the privileged
-`critic` obs group, same size as the actor net, trained with 5 mini-epochs (training
-reward on Go1 after 5000 iterations: 92.6 in one run with 2, and 94.5, 96.7 and 97.0 in
-three runs with 5);
-`schedule_type: standard` with `kl_threshold: 0.016`, entropy 0, truncation
-bootstrap on.
+After 491M frames the policy brings the cube to the target reliably. In a test without exploration noise
+(88 robots, 20 s each) the target moved every 8 to 12 s, and the robot brought the cube within 5 cm of all
+176 targets that stayed for at least 8 s, typically after 1.1 s. The config has an asymmetric central-value
+critic on the env's privileged observations, value normalization and an adaptive learning rate.
 
 ### WujiHand In-Hand Cube Reorientation
 
@@ -319,7 +337,8 @@ state-dependent std (`max_sigma: 1.0`, 17.6–18.6 reaches with the adaptive
 band; 18.8–19.1 with the fixed rate, two seeds). Do not clip
 actions in the trainer while using a state-dependent std here (the task's
 penalty then no longer restrains the std head), do not add an entropy bonus
-to a global std on long runs, and read every score together with a smoothness
+to a global std here (the noise can grow without limit in runs of more than a billion
+frames, seen in fp32 and in bf16), and read every score together with a smoothness
 metric. `use_diagnostics: true` logs the batch-max std per mini-epoch
 (`diagnostics/policy/sigma_max/<mini_epoch>`), which shows the tail long before a collapse.
 Global std and entropy zero changed together, so their individual effects are not isolated. `CONFIG_PARAMS.md` documents `max_sigma`, `kl_reference`, `kl_schedule_source` and the diagnostics.
@@ -350,7 +369,7 @@ Pollen's released policy at 0.19 m/s in the same simulator.
 `clip_actions: false` (the actions are joint targets in radians around the default pose, and the task does
 not clamp them) and `normalize_value: true`.
 
-**Speed lane.** `configs/mjlab/ppo_microduck_speed_lane.yaml` trains the same robot on a variant of
+**Speed lane.** `rl_games/configs/mjlab/ppo_microduck_speed_lane.yaml` trains the same robot on a variant of
 the task in our fork of `microduck_rl` ([ViktorM/microduck_rl](https://github.com/ViktorM/microduck_rl),
 branch `speed-lane`): a forward-command curriculum that raises the cap by 0.1 m/s whenever the tracking
 error at the current cap drops below 0.15 m/s and draws fast commands more often, an action-rate penalty

@@ -60,6 +60,16 @@ def test_every_shipped_config_names_registered_builders():
     assert not failures, '\n'.join(failures)
 
 
+def test_mjlab_configs_leave_the_actions_unclamped():
+    """mjlab's tasks scale the actions themselves and do not limit them to [-1, 1]. With rl_games'
+    default clamp an entropy bonus drives the exploration noise up, because the env no longer
+    feels, and so cannot punish, what goes beyond the limits."""
+    clamped = {rel: params['config'].get('clip_actions', True) for rel, params in _shipped_params()
+               if params['config'].get('vecenv_type') == 'MJLAB'}
+    assert len(clamped) >= 6, 'config sweep found too few MJLab configs; path wrong?'
+    assert not any(clamped.values()), [rel for rel, clamp in clamped.items() if clamp]
+
+
 @pytest.mark.parametrize('rel', [
     'ppo_continuous_lstm.yaml',
     'smac/v1/2s_vs_1c.yaml',

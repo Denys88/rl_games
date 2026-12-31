@@ -69,17 +69,28 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 </tr>
 </table>
 
-### Unitree Go1 and WujiHand on MJLab
+### Unitree Go1 and G1 on MJLab
 
 <table width="100%">
 <tr>
-<td width="50%" align="center"><img src="docs/pictures/mjlab/go1_velocity.gif" width="100%" alt="Unitree Go1 tracking velocity commands: 1.0 m/s, a 0.7 rad/s turn, 1.5 m/s"></td>
-<td width="50%"><img src="docs/pictures/mjlab/go1_rough_training.png" width="100%" alt="Go1 rough terrain: central value network reaches about 60 reward vs about 45 without it"></td>
+<td width="50%" align="center"><img src="docs/pictures/mjlab/go1_velocity.gif" width="100%" alt="Unitree Go1 following three velocity commands: 1.0 m/s forward, 0.8 m/s with a 0.5 rad/s turn, 0.5 m/s sideways"></td>
+<td width="50%" align="center"><img src="docs/pictures/mjlab/g1_velocity.gif" width="100%" alt="Unitree G1 humanoid following the same three velocity commands"></td>
 </tr>
 <tr>
-<td><b>Go1 flat velocity</b>: 1.0 m/s, a 0.7 rad/s turn, then 1.5 m/s (1.1 m/s achieved). The policy was trained with 8192 environments on each of two GPUs.</td>
-<td><b>Go1 rough terrain.</b> With 1024 environments the asymmetric central-value critic on the privileged observation group lifts the training reward from about 45 to about 60 (one run each; these two configs are not shipped). Lift-Cube-Yam manipulation uses the same kind of critic. Configs and the live viewer: <a href="docs/MJLAB.md">docs/MJLAB.md</a>.</td>
+<td><b>Go1</b> walks at 0.93 m/s when 1.0 m/s is commanded (mean of three trainings).</td>
+<td><b>G1</b> walks at 0.96 m/s when 1.0 m/s is commanded (mean of two trainings).</td>
 </tr>
+<tr>
+<td colspan="2"><img src="docs/pictures/mjlab/locomotion_comparison.png" width="100%" alt="Training reward of Go1 and G1 over the training time: both trainers end level, and rl_games learns G1 earlier"></td>
+</tr>
+<tr>
+<td colspan="2"><b>Level with mjlab's own trainer, and earlier on G1.</b> The curves show the reward during training, which includes the exploration noise: 94 on Go1 and about 70 on G1 at the end. Played without the noise, the policies of both trainers earn 104 per episode on Go1 and 100 on G1 after the same 5000 iterations. After 1000 iterations G1 earns 95 with rl_games and 89 with mjlab's trainer. The clips play the shipped configs' policies of seed 1 at three commands: 1.0 m/s forward, 0.8 m/s with a 0.5 rad/s turn, 0.5 m/s sideways. More: <a href="docs/MJLAB.md#go1-and-g1-flat-velocity">speeds and recipe</a>, <a href="docs/MJLAB.md#live-viewer-play">live viewer</a>.</td>
+</tr>
+</table>
+
+### WujiHand on MJLab
+
+<table width="100%">
 <tr>
 <td width="50%" align="center"><img src="docs/pictures/mjlab/wujihand_reorient.gif" width="100%" alt="WujiHand in-hand cube reorientation"></td>
 <td width="50%"><img src="docs/pictures/mjlab/wuji_reorient_comparison.png" width="100%" alt="WujiHand reorientation: rl_games 19.1–20.1 (three seeds) vs rsl-rl fork 16.9 (one run) goal reaches per episode"></td>
@@ -87,19 +98,6 @@ Also trained with rl_games: [TriFinger sim-to-real](https://s2r2-ig.github.io/),
 <tr>
 <td><b>WujiHand in-hand reorientation</b> (<a href="https://github.com/wuji-technology/wuji-mjlab">wuji-mjlab</a>, June 2026 version), unmodified task. Exported to ONNX, the policies solve 100 of 100 trials in wuji-mjlab's own success-rate test in MuJoCo.</td>
 <td>Goal reaches per episode during training, at the same budget: 19.1–20.1 (three seeds) vs 16.9 for the reference (one run); 21.1 on two GPUs with twice the frames. Ours pass the reference's final 16.9 after 1.3–1.4 h; the reference needs 2.1 h. Played without exploration noise: 20.6–21.6 vs 18.1. Recipe and stability notes in <a href="docs/MJLAB.md">docs/MJLAB.md</a>.</td>
-</tr>
-</table>
-
-### Unitree G1 humanoid on MJLab
-
-<table width="100%">
-<tr>
-<td width="50%" align="center"><img src="docs/pictures/mjlab/g1_velocity.gif" width="100%" alt="Unitree G1 humanoid walking toward the camera at 1.0 m/s"></td>
-<td width="50%"><img src="docs/pictures/mjlab/g1_flat_training_8k.png" width="100%" alt="G1 flat velocity training reward over 10k iterations at 8192 envs on each of two GPUs"></td>
-</tr>
-<tr>
-<td><b>G1 flat velocity</b>: 1.0 m/s (1.05 achieved), then 0.8 m/s (0.91), no falls in 9 s. A 0.5 rad/s turn command in between is not followed (0.09). 8192 environments on each of two GPUs.</td>
-<td>Training reward of that run; the clip is the iteration-4959 checkpoint. Reward is a poor proxy for walking here: the shipped config (4096 environments) reaches about 70, and its policy does not walk forward on command. We claim no result against the reference.</td>
 </tr>
 </table>
 
@@ -259,7 +257,7 @@ pip install -e ".[atari,mujoco,envpool]"         # in a clone
 * Some configs run their envs in [Ray](https://www.ray.io) processes and need `pip install ray`: the older Atari configs such as `ppo_breakout.yaml`, MiniGrid (also `pip install minigrid`), CarRacing, StarCraft and a few others. Without it they stop with `Ray is required for RayVecEnv`.
 * The LunarLander, BipedalWalker and CarRacing configs need Box2D: `pip install "gymnasium[box2d]"`.
 * `pufferlib` is not an extra, because its releases pin numpy < 2 and an old gymnasium: `pip install pufferlib --no-deps`.
-* Python 3.11 to 3.14 work. Isaac Lab 3.x needs 3.12.
+* Python 3.11 to 3.14 work. Isaac Lab 3.x needs 3.12, and MJLab does not support 3.14 yet.
 
 To work on rl_games itself, [uv](https://docs.astral.sh/uv/) installs the locked versions, all extras and the test tools:
 
@@ -368,7 +366,7 @@ The basic keys. More keys, with their defaults, are in [docs/CONFIG_PARAMS.md](d
 | save_best_after        | 10                        |         | How many epochs to wait before start saving checkpoint with best score.                                                                                      |
 | score_to_win           | 300                       |         | Training stops when the best mean score is above this value.                                                                                                 |
 | grad_norm              | 1.5                       |         | Grad norm. Applied if truncate_grads is True. Good value is in (1.0, 10.0)                                                                                   |
-| entropy_coef           | 0                         |         | Entropy coefficient. Good value for continuous space is 0. For discrete is 0.02                                                                              |
+| entropy_coef           | 0                         |         | Entropy coefficient. Good start: 0 for continuous actions, 0.02 for discrete ones. The MJLab configs of Go1 and G1 use 0.01                                  |
 | truncate_grads         | True                      |         | Apply truncate grads or not. It stabilizes training.                                                                                                         |
 | env_name               | BipedalWalker-v3          |         | Environment name.                                                                                                                                            |
 | device                 | cpu                       | cuda:0  | Device of the training: cuda:0, cpu or mps.                                                                                                                  |
