@@ -54,7 +54,7 @@ five. [GYMNASIUM_COMPATIBILITY.md](GYMNASIUM_COMPATIBILITY.md) has the details.
 | `multi_gpu: True` | Every GPU has its own running mean and std. | They are the same on all GPUs, and DistributedDataParallel averages the gradients. | `multi_gpu_sync_stats: False` and `multi_gpu_grad_sync: 'flat_allreduce'` |
 | `--play` | Starts one environment (EnvPool: 16). | Starts `num_actors` of them for plain Gymnasium names, EnvPool and PufferLib. | `--num_actors 1` |
 | `lr_schedule: linear` with `max_frames` and no `max_epochs` | The learning rate stays at its start value. | It falls over `max_frames`. | `lr_schedule: None` |
-| SAC with action bounds other than -1 to 1 | The entropy is measured for actions scaled to -1 to 1. | It is measured in the environment's units: with bounds below 1 the policy is noisier, with bounds above 1 less noisy. | For the old amount of noise with bounds of -s to s: `target_entropy_coef` = 1 - ln(s), written as a number (s = 0.4: 1.92). If you set this key yourself, subtract ln(s) from your value. |
+| SAC with action bounds other than -1 to 1 | The entropy is measured for actions scaled to -1 to 1. | It is measured in the environment's units: with bounds below 1 the policy is noisier, with bounds above 1 less noisy. | For the old amount of noise with bounds of ±s: `target_entropy_coef` = 1 - ln(s), written as a number (s = 0.4: 1.92). If you set this key yourself, subtract ln(s) from your value. |
 
 There is no switch back for three corrections: the KL that drives the adaptive learning rate is exact,
 value predictions are normalized like the returns, and SAC updates its observation normalizer once per
@@ -112,6 +112,10 @@ uv run --no-sync isaaclab train --rl_library rl_games --task Isaac-Cartpole
 
 - Without `--no-sync`, `uv run --extra rl-games` brings the copy back and does not say so.
 - Keep the `gym` package installed. Isaac Lab's wrapper imports it.
+- With its default settings 2.0.0 learned Isaac Lab's Ant less well than the old copy.
+  `agent.params.config.normalize_input_init_count=1` at the end of the command closed the gap. Mean reward of
+  8 trainings each on `Isaac-Ant-Direct`, played without exploration noise: old copy 66.9, 2.0.0 62.0, 2.0.0
+  with this setting 66.9.
 - Nearly all of Isaac Lab's configs use the adaptive learning rate without a limit of their own.
   `agent.params.config.max_lr=1.0e-2` at the end of the command gives them the old one.
 

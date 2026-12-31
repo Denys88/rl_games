@@ -482,6 +482,12 @@ multiplied by `sqrt(v (n + 1) / (1 + n v))` instead of 1, for `v = 0.01` by 0.71
 after 100 epochs. Values below 1 are rejected (a 0 or negative count poisons
 the running stats).
 
+**Which start to choose:** the default helps when the KL of the first epoch pins the
+adaptive learning rate at `min_lr`, as with a transformer policy on MyoSuite's hand
+pose (KL 3.1 instead of 69). `1` can be better when many observations have a small
+variance: on Isaac Lab's Ant, 8 trainings each, it reached a reward of 66.9 and the
+default 62.0.
+
 **Multi-GPU:** with pooled stats sync, the first merge sums every rank's seeded
 prior, so the effective prior weight is exactly one *global* epoch — consistent
 with the single-GPU behavior.
