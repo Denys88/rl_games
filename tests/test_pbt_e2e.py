@@ -107,9 +107,10 @@ class Population(NamedTuple):
     processes: dict     # member -> the most processes seen under the one launched (its supervisor)
 
 
-def wait_for_report(path, proc, deadline):
-    """Until the member logging to `path` reported its first env step, or ended."""
+def wait_for_report(path, proc, deadline, sample):
+    """Until the member logging to `path` reported its first env step, or ended; `sample()` runs at every poll."""
     while time.monotonic() < deadline and proc.poll() is None:
+        sample()
         with open(path) as f:
             if any(PREFIX in line for line in f):
                 return
@@ -147,15 +148,21 @@ def run_population(root, member_report, *member_args, supervise=False, watch=Non
     train_dir, log_dir = root / "runs", root / "logs"
     log_dir.mkdir()
     procs, commands, most = {}, {}, {}
+
+    def sample():
+        for idx, proc in procs.items():
+            most[idx] = max(most.get(idx, 0), descendants(proc.pid))
+
     deadline = time.monotonic() + 600
     try:
         for idx, objective in enumerate(OBJECTIVES):
             if idx == LOSER:
                 # member 2 starts once the others train: on a busy machine a member slow to start
                 # would leave member 2's first iterations without a full population ("only 2 of 3
-                # members reported"), and with fewer restarts
+                # members reported"), and with fewer restarts. A leader can end while another one
+                # starts, so their processes are counted here too
                 for leader in range(LOSER):
-                    wait_for_report(log_dir / f"member{leader}.log", procs[leader], deadline)
+                    wait_for_report(log_dir / f"member{leader}.log", procs[leader], deadline, sample)
             command = [sys.executable, SCRIPT, "--policy-idx", str(idx), "--num-policies", str(len(OBJECTIVES)),
                        "--interval-steps", str(INTERVAL), "--mutation-rate", "0.5", "--max-epochs", str(MAX_EPOCHS),
                        "--train-dir", str(train_dir), "--fake-objective", objective, "--report",
@@ -169,8 +176,7 @@ def run_population(root, member_report, *member_args, supervise=False, watch=Non
         while any(proc.poll() is None for proc in procs.values()) and time.monotonic() < deadline:
             if watch is not None:
                 watch(procs, commands, log_dir)
-            for idx, proc in procs.items():
-                most[idx] = max(most.get(idx, 0), descendants(proc.pid))
+            sample()
             time.sleep(0.2)
     finally:
         for proc in procs.values():
