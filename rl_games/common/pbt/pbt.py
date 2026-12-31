@@ -1034,7 +1034,9 @@ class PbtAlgoObserver(AlgoObserver):
             pbt_utils.cleanup(ckpts, self.curr_policy_dir)
             # what this member's yamls said where members 2+ iterations behind are (see member_status)
             own_objectives = pbt_utils.load_reader_objectives(self.curr_policy_dir, ckpts, self.pbt_it)
-            activity = {p: pbt_utils.member_activity(os.path.join(self.ws_dir, f"{p:03d}")) for p in ckpts}
+            # the peers only: this member is deciding, so it lives, however long its save took
+            activity = {p: pbt_utils.member_activity(os.path.join(self.ws_dir, f"{p:03d}")) for p in ckpts
+                        if p != cfg.policy_idx}
         except Exception as exc:
             self._consecutive_errors += 1
             print(f"Policy {cfg.policy_idx}: exception {exc!r} in PBT checkpoint save/load "

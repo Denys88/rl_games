@@ -185,6 +185,17 @@ class TestMemberStatus:
         assert pbt_utils.member_activity(member_dir(tmp_path, 0)) == {}
 
 
+def test_the_deciding_member_is_never_stale(tmp_path, monkeypatch, capsys):
+    """However long its own save took (here longer than a window of 0 s), the member that decides
+    lives and is ranked. The peers have no owner record, so time doesn't judge them."""
+    for idx, objective in {0: 2.0, 1: 1.9, 2: 1.8}.items():
+        report(tmp_path, idx, 5, objective)
+    monkeypatch.setattr(PbtAlgoObserver, "_member_lag", lambda self: 0.0)
+    decide(reader(tmp_path), Algo(tmp_path, epoch_num=40), 5, 1.0)
+    assert summary_status(capsys.readouterr().out, 3) == "OK"
+    assert decisions(tmp_path)[-1]["worst"] == [3]
+
+
 def test_a_dead_member_leaves_the_ranking_the_donors_and_the_spread(tmp_path, capsys):
     """Member 0, the best, went silent an hour ago: it is no donor, and the spread a transfer must
     beat is the live members'."""

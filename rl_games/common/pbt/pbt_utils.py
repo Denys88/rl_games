@@ -778,8 +778,9 @@ def member_status(checkpoints: dict[int, dict | None], reader_iteration: int, *,
     made since (a transfer, a self-mutation).
 
     "finished", "stale" and "waiting" come from `activity` and the clock (`now`): a member without
-    an owner record (an older rl_games) is none of them, and with `lag` None (unknown, or
-    max_member_lag 0) no member is stale or waiting.
+    an entry there (the reader itself: the observer gives it none) or without an owner record (an
+    older rl_games) is none of them, and with `lag` None (unknown, or max_member_lag 0) no member is
+    stale or waiting.
     """
     now = time.time() if now is None else now
     status = {}

@@ -1075,7 +1075,8 @@ class SACAgent(BaseAlgorithm):
         if self.is_tensor_obses:
             return self.obs_to_tensors(obs), rewards.to(self._device), dones.to(self._device), infos
         else:
-            return torch.from_numpy(obs).to(self._device), torch.from_numpy(rewards).to(self._device, dtype=torch.float32), torch.from_numpy(dones).to(self._device), infos
+            obs = self.obs_to_tensors(obs) if isinstance(obs, dict) else torch.from_numpy(obs).to(self._device)
+            return obs, torch.from_numpy(rewards).to(self._device, dtype=torch.float32), torch.from_numpy(dones).to(self._device), infos
 
     def env_reset(self):
         with torch.no_grad():
@@ -1244,7 +1245,7 @@ class SACAgent(BaseAlgorithm):
             self.set_eval()
             if random_exploration:
                 # Sample uniformly from the correct action bounds
-                action = torch.rand((self.num_actors, *self.env_info["action_space"].shape), device=self._device)
+                action = torch.rand((self.num_actors * self.num_agents, *self.env_info["action_space"].shape), device=self._device)
                 action = self.action_low + (self.action_high - self.action_low) * action
             else:
                 with torch.no_grad():
