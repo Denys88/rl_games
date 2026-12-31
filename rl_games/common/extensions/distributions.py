@@ -86,12 +86,14 @@ class TwoHotDist(distr.one_hot_categorical.OneHotCategorical):
     lower_indices = (x).to(torch.int64)
     lower_indices = torch.clip(lower_indices, min=0, max=len(self.buckets)-2)
     
-    upper_indices = lower_indices + 1
     upper_weight = x - lower_indices
     lower_weight = 1 - upper_weight
 
-    lower_log_prob = super().log_prob(F.one_hot(lower_indices.squeeze(1), num_classes=len(self.buckets))).unsqueeze(1)
-    upper_log_prob = super().log_prob(F.one_hot(upper_indices.squeeze(1), num_classes=len(self.buckets))).unsqueeze(1)
+    # Broadcast the batch dimensions just as Categorical.log_prob does.
+    lower, _ = torch.broadcast_tensors(lower_indices.squeeze(1), self.logits[..., 0])
+    indices = torch.stack((lower, lower + 1), dim=-1)
+    logits = self.logits.expand(*lower.shape, -1)
+    lower_log_prob, upper_log_prob = logits.gather(-1, indices).split(1, dim=-1)
 
     return lower_weight * lower_log_prob + upper_weight * upper_log_prob
   
