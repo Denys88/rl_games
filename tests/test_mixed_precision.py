@@ -17,20 +17,22 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
 
 
 class _OnCuda:
-    """The PPO test env returns CPU tensors; a CUDA agent expects them on its device."""
+    """The PPO test env returns CPU tensors; a CUDA agent expects them on its device. The observations are a view of a
+    larger tensor, as those of a GPU simulator often are."""
 
     def __init__(self, env):
         self.env = env
 
     def reset(self):
-        return self.env.reset().cuda()
+        return self._view(self.env.reset())
 
     def step(self, actions):
         obs, rew, dones, infos = self.env.step(actions)
-        return obs.cuda(), rew.cuda(), dones.cuda(), infos
+        return self._view(obs), rew.cuda(), dones.cuda(), infos
 
-    def set_train_info(self, *args, **kwargs):
-        pass
+    @staticmethod
+    def _view(obs):
+        return torch.stack([obs, obs]).cuda()[0]
 
     def __getattr__(self, name):
         return getattr(self.env, name)
