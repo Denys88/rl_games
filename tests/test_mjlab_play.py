@@ -21,6 +21,8 @@ from rl_games.envs import mjlab_play
 from rl_games.envs.mjlab_play import (CommandController, PolicyAdapter,
                                       pick_policy_group)
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 # ---------------------------------------------------------------- stubs
 
@@ -452,6 +454,20 @@ def test_viewer_reset_reaches_player():
 
 
 # ------------------------------------------------------ import hygiene
+
+@pytest.mark.parametrize('config, state_dim, player_class', [
+    ('ppo_go1_velocity', 9, 'PpoPlayerContinuous'), ('sac_flash_go1_velocity', 9, 'SACPlayer')])
+def test_the_player_of_the_configs_algorithm_acts_on_the_policys_observations(config, state_dim, player_class):
+    # the FlashSAC configs have asymmetric_critic: their networks are only built when the size of the critic group is known
+    with open(os.path.join(ROOT, 'rl_games/configs/mjlab', config + '.yaml')) as f:
+        params = yaml.safe_load(f)['params']
+    player = mjlab_play._build_player(params, obs_dim=7, num_actions=3, num_envs=4, device='cpu', state_dim=state_dim)
+    assert type(player).__name__ == player_class
+    obs = torch.randn(4, 7)
+    actions = PolicyAdapter(player, 'actor')({'actor': obs, 'critic': torch.full((4, state_dim), float('nan'))})
+    assert actions.shape == (4, 3) and actions.isfinite().all()
+    assert torch.equal(actions, player.get_action(obs, is_deterministic=True))
+
 
 def test_module_imports_without_mjlab():
     # CI has no mjlab: the module (incl. the key-code table) must import with

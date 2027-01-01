@@ -261,7 +261,7 @@ class CommandController:
 class PolicyAdapter:
     """mjlab obs-group dict -> action tensor, via a restored rl_games player.
 
-    Reuses ``PpoPlayerContinuous.get_action`` so observation normalization
+    Reuses the player's ``get_action`` so observation normalization
     runs inside the model's forward path exactly as during training. If a
     :class:`CommandController` is attached, its override is re-asserted on
     every call (i.e. right before the viewer steps the env), so no viewer
@@ -287,8 +287,8 @@ class PolicyAdapter:
         self.player.reset()
 
 
-def _build_player(params, obs_dim, num_actions, num_envs, device):
-    """Restore-ready PpoPlayerContinuous from runner params + live env dims.
+def _build_player(params, obs_dim, num_actions, num_envs, device, state_dim=None):
+    """Restore-ready PPO or SAC player from runner params + live env dims.
 
     env_info is injected so BasePlayer skips env construction entirely; the
     player is batch-mode (whole vectorized obs per get_action call).
@@ -305,9 +305,16 @@ def _build_player(params, obs_dim, num_actions, num_envs, device):
         'action_space': spaces.Box(
             low=-1.0, high=1.0, shape=(num_actions,), dtype=np.float32),
     }
+    if state_dim is not None:  # SAC with asymmetric_critic needs the size to build the networks
+        config['env_info']['state_space'] = spaces.Box(
+            low=-np.inf, high=np.inf, shape=(state_dim,), dtype=np.float32)
     config['device_name'] = str(device)
 
-    player = PpoPlayerContinuous(params=params)
+    if params['algo']['name'] == 'sac':
+        from rl_games.algos_torch.players import SACPlayer
+        player = SACPlayer(params=params)
+    else:
+        player = PpoPlayerContinuous(params=params)
     player.has_batch_dimension = True
     player.batch_size = num_envs
     if player.is_rnn:
@@ -353,6 +360,7 @@ def run_play(yaml_config_path, checkpoint, task_id_override=None, num_envs=4,
         num_actions=env.action_space.shape[-1],
         num_envs=env.num_envs,
         device=device,
+        state_dim=obs_dict['critic'].shape[-1] if 'critic' in obs_dict else None,
     )
     player.restore(checkpoint)
 
