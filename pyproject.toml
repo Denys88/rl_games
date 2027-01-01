@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "torch>=2.7.0",  # floor matches Isaac Lab / Isaac Sim 5.1 (torch 2.7 pin); dev lock pins 2.12
+    "torch>=2.11.0",  # floor matches Isaac Lab 3.x (torch 2.11); dev lock pins 2.12
     "gymnasium>=1.0.0",
     "numpy>=1.26",  # direct dependency (31 imports); 1.26 = Isaac Sim 5.x / Isaac Lab (numpy<2), dev lock tests 2.x
     "tensorboard>=2.8.0",

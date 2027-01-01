@@ -366,6 +366,7 @@ class CentralValueTrain(nn.Module):
         }
         if self.is_rnn:
             batch_dict['rnn_states'] = batch['rnn_states']
+            batch_dict['return_rnn_states'] = False
 
         res_dict = self.train_model()(batch_dict)
 

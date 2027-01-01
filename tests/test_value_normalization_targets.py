@@ -92,7 +92,7 @@ def test_all_invalid_rollout_preserves_value_normalization(base):
         agent.dataset.values_dict['returns'], expected_rms(batch['returns']))
 
 
-@pytest.mark.parametrize('scripted', [False, True])
+@pytest.mark.parametrize('scripted', [False, pytest.param(True, marks=pytest.mark.skipif(not hasattr(torch.jit, 'script'), reason='torch 2.16 removed torch.jit.script'))])
 def test_empty_normalizer_batch_preserves_subsequent_updates(scripted):
     rms = RunningMeanStd((2,))
     if scripted:

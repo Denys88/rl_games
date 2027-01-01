@@ -153,7 +153,6 @@ class SimpleNet(NetworkBuilder.BaseNetwork):
     def is_rnn(self):
         return False
 
-    @torch.compile
     def forward(self, obs):
         obs = obs['obs']
         x = self.linear(obs)

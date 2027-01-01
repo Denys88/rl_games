@@ -672,7 +672,6 @@ class TestRestoreKeepsMutatedValues:
 
 def _pbt_gloo_worker(rank, world_size, port, workdir, results):
     import datetime
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank))
     import torch.distributed as dist
     dist.init_process_group('gloo', rank=rank, world_size=world_size, init_method=f'tcp://127.0.0.1:{port}',
@@ -715,7 +714,7 @@ def test_two_process_gloo_objective_pooling_and_restart_broadcast(tmp_path):
     import torch.multiprocessing as mp
     with mp.Manager() as mgr:
         results = mgr.dict()
-        mp.spawn(_pbt_gloo_worker, args=(2, free_port(), str(tmp_path), results), nprocs=2, join=True)
+        spawn_cpu_ranks(_pbt_gloo_worker, str(tmp_path), results)
         (iterations0, trace0, broadcasts0, restarts0), (iterations1, trace1, broadcasts1, _) = results[0], results[1]
     # after_steps at frames 0, 60, ...; boundaries are crossed at 120, 240 and 300, the third iteration,
     # where rank 0 restarts and rank 1 leaves through os._exit(0) in the same step (it records no more)
@@ -804,6 +803,32 @@ class TestReviewRound2:
         assert (state["frame"], state["epoch"]) == (7000, 55)
 
 
+def spawn_cpu_ranks(worker, *args):
+    """Run `worker(rank, 2, port, *args)` in two new processes that see no GPU, and wait for both.
+    With CUDA available a learner checks NCCL on GPU `rank` and the PBT observer puts its all-reduce
+    on `cuda:<rank>`, which fails for rank 1 when exactly one GPU is visible. The GPUs are hidden
+    before the processes start: a process that imports rl_games on torch 2.12 or older has asked
+    torch for its GPUs by the time `worker` runs, and torch counts them once."""
+    import torch.multiprocessing as mp
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("CUDA_VISIBLE_DEVICES", "")
+        mp.spawn(worker, args=(2, free_port(), *args), nprocs=2, join=True)
+
+
+def enter_cpu_rank(rank, world_size, port):
+    """Make this process of spawn_cpu_ranks() rank `rank` of a gloo group, for a learner with
+    multi_gpu: True that trains on the CPU. The learner still pins the rank's GPU and opens an NCCL
+    group; both calls are replaced."""
+    import datetime
+    import torch.distributed as dist
+    assert not torch.cuda.is_available(), "a CPU rank sees a GPU: start it with spawn_cpu_ranks()"
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
+    dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
+                            timeout=datetime.timedelta(seconds=60))
+    dist.init_process_group = lambda *args, **kwargs: None  # the learner asks for NCCL: the group is up
+    torch.cuda.set_device = lambda *args: None               # the learner pins the rank's GPU
+
+
 def leave_rank():
     """End a spawned rank whose results are saved, without the interpreter's teardown: the teardown
     of gloo, and of a learner's summary-writer thread, sometimes aborts the process ("terminate
@@ -827,7 +852,6 @@ def _pbt_gloo_uneven_worker(rank, world_size, port, workdir, results):
     per step. Rank 0 ends 8 finite episodes per step: its window is full at once. Rank 1 ends one:
     a new objective at every boundary, but a full window only after 8 steps (frame 420)."""
     import datetime
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank))
     import torch.distributed as dist
     dist.init_process_group('gloo', rank=rank, world_size=world_size, init_method=f'tcp://127.0.0.1:{port}',
@@ -863,7 +887,7 @@ def test_two_process_gloo_window_gate_requires_every_rank(tmp_path):
     import torch.multiprocessing as mp
     with mp.Manager() as mgr:
         results = mgr.dict()
-        mp.spawn(_pbt_gloo_uneven_worker, args=(2, free_port(), str(tmp_path), results), nprocs=2, join=True)
+        spawn_cpu_ranks(_pbt_gloo_uneven_worker, str(tmp_path), results)
         (iterations0, trace0), (iterations1, trace1) = results[0], results[1]
     # after_steps at frames 0, 60, ..., 660; boundaries are crossed at 120, 240, 300, 420, 540, 600.
     # The iteration due at 120 waits on both ranks until rank 1's window is full at 420

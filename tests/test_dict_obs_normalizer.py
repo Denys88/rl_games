@@ -1,17 +1,22 @@
 """RunningMeanStdObs must survive torch.jit.script -- models.py wraps it
-unconditionally for dict observation spaces (regression: upstream #315
+for dict observation spaces wherever torch has it (regression: upstream #315
 scripted the container whose forward lacked the Dict annotation, so
-dict-obs + normalize_input crashed at model construction)."""
+dict-obs + normalize_input crashed at model construction). torch 2.16
+removed torch.jit.script: the scripted cases are skipped there."""
 
+import pytest
 import torch
 
 from rl_games.algos_torch.running_mean_std import RunningMeanStd, RunningMeanStdObs
+
+needs_torchscript = pytest.mark.skipif(not hasattr(torch.jit, 'script'), reason='torch 2.16 removed torch.jit.script')
 
 
 def _obs(n=64):
     return {'proprio': torch.randn(n, 4) + 3, 'camera': torch.randn(n, 8) * 2 - 1}
 
 
+@needs_torchscript
 def test_scripted_construction_matches_models_py_usage():
     m = torch.jit.script(RunningMeanStdObs({'proprio': (4,), 'camera': (8,)}))
     out = m(_obs())
@@ -19,6 +24,7 @@ def test_scripted_construction_matches_models_py_usage():
     assert out['proprio'].shape == (64, 4) and out['camera'].shape == (64, 8)
 
 
+@needs_torchscript
 def test_scripted_matches_eager_stats_and_output():
     torch.manual_seed(4)
     data = _obs(512)
@@ -40,6 +46,7 @@ def test_scripted_matches_eager_stats_and_output():
     assert abs(normed.mean().item()) < 0.2 and abs(normed.std().item() - 1.0) < 0.2
 
 
+@needs_torchscript
 def test_scripted_denorm_roundtrip():
     torch.manual_seed(9)
     m = torch.jit.script(RunningMeanStdObs({'a': (3,)}))
@@ -53,13 +60,13 @@ def test_scripted_denorm_roundtrip():
 
 
 def test_key_mismatch_fails_loudly():
-    import pytest
-    eager = RunningMeanStdObs({'a': (3,)})
-    scripted = torch.jit.script(RunningMeanStdObs({'a': (3,)}))
+    modules = [RunningMeanStdObs({'a': (3,)})]
+    if hasattr(torch.jit, 'script'):
+        modules.append(torch.jit.script(RunningMeanStdObs({'a': (3,)})))
     good = {'a': torch.randn(8, 3)}
     extra = {'a': torch.randn(8, 3), 'stray': torch.randn(8, 2)}
     missing = {}
-    for m in (eager, scripted):
+    for m in modules:
         m(good)   # sanity: matching keys pass
         with pytest.raises(Exception, match='normalizer keys'):
             m(extra)

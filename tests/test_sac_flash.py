@@ -11,7 +11,8 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_sac_correctness import TEST_TRAIN_DIR, FakeNextStepVecEnv, SameStepFakeVecEnv, make_fake_env_sac_agent
+from test_sac_correctness import (TEST_TRAIN_DIR, FakeNextStepVecEnv, SameStepFakeVecEnv, SharedMemoryVecEnv,
+                                  make_fake_env_sac_agent)
 
 from rl_games.algos_torch import sac_helper
 from rl_games.algos_torch.flash_sac_network import FlashSACBuilder, ObsWindowEncoder
@@ -568,8 +569,9 @@ class _StepCountCompactor:
 
 
 @pytest.mark.parametrize('from_env', [False, True])
-def test_agent_feeds_the_compactor_aux_and_final_aux(from_env):
-    env = _StepCountTracking(16, num_groups=2, episode_length=12)
+@pytest.mark.parametrize('reuse', [False, True], ids=['new_tensors', 'reused_tensors'])
+def test_agent_feeds_the_compactor_aux_and_final_aux(from_env, reuse):
+    env = SharedMemoryVecEnv(_StepCountTracking(16, num_groups=2, episode_length=12), reuse=reuse)
     compactor = _StepCountCompactor(env.get_env_info())
     if from_env:  # the env reports its compactor in env_info
         info = env.get_env_info()

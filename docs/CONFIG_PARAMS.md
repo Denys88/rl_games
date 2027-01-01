@@ -72,6 +72,38 @@ On default-size policy networks compile is a net loss of about 1 % of total thro
 torch 2.13), and it adds startup time. It pays on large networks, about +2–3 % at
 `[4096, 2048, 1024]`. `docs/TORCH_COMPILE.md` covers the modes.
 
+### `update_cuda_graph`
+
+Continuous PPO on a CUDA device. Default: `False`. The gradient step of a minibatch (forward, losses,
+backward, gradient clipping, Adam) is captured once in a CUDA graph and replayed, so Python no longer
+launches every kernel. The training result does not change, to the last bit.
+
+One epoch (rollout and update) of an MLP `[256, 128, 64]` on an RTX PRO 6000 with torch 2.14, 16 steps,
+4 mini-epochs of 4 minibatches, adaptive LR, an env that takes no time:
+
+| Envs, observations | Ordinary | Captured | Ordinary, `torch_compile` | Captured, `torch_compile` |
+|---|---|---|---|---|
+| 8,192 x 64 | 29.5 ms | 20.0 ms | 25.9 ms | 16.2 ms |
+| 8,192 x 128 | 28.6 ms | 21.7 ms | 27.7 ms | 17.5 ms |
+| 16,384 x 64 | 31.2 ms | 26.9 ms | 27.1 ms | 22.1 ms |
+| 16,384 x 128 | 31.9 ms | 30.2 ms | 27.3 ms | 24.1 ms |
+
+The gain is the time Python spends on launching, so it shrinks as the minibatches grow. The graph keeps its
+own copy of the minibatch and of all intermediate results: 0.3 to 0.7 GB more GPU memory in these runs.
+
+- The first `update_cuda_graph_warmup` (3, at least 1) steps run as usual, then one is captured. A changed loss
+  coefficient or optimizer setting (`set_param`, PBT, an observer), a frozen or released layer and a restored
+  checkpoint capture again; the learning rate changes without that. After any other change to the agent from
+  outside (Adam's state cleared or loaded, new normalizer buffers, another loss setting), call
+  `agent.graph_step.reset()`.
+- Refused with an error: `multi_gpu`, recurrent networks, dict observations, `mixed_precision: fp16`,
+  `schedule_entropy`, a subclass with its own `calc_gradients`, and the `torch_compile` modes that capture
+  graphs themselves (`reduce-overhead`, `max-autotune`; use `default`).
+- A custom network, or a subclass that changes the losses, must not read values back to the host in its
+  forward (`.item()`, `print`) and must not depend on Python state that changes between steps: the capture
+  fails on the first and keeps the second as it was.
+- Checkpoints load in runs with and without the option.
+
 ## Adaptive LR (under `config:`)
 
 ### `schedule_type`
@@ -433,10 +465,14 @@ the checkpoint's (a warning is printed if they differ).
 
 ### `normalize_input`
 
-Enables online observation normalization: a `RunningMeanStd` tracks per-dimension
-mean/variance of the observations and the model normalizes every input with the
-current stats. Stats update on each training minibatch forward (train mode) and
-are frozen during rollouts and evaluation; they are part of the checkpoint.
+Enables online observation standardization using `RunningMeanStd`: it tracks
+per-dimension running mean and variance and transforms inputs via z-score
+standardization `(x - mean) / sqrt(var + epsilon)`, clamped to `[-5.0, 5.0]`
+(the `normalize_input` and `normalize_value` keys retain their historical names
+for YAML backwards compatibility and apply z-score standardization, distinct
+from `[0, 1]` min-max rescaling). Stats update on each training minibatch
+forward (train mode) and are frozen during rollouts and evaluation; they are
+part of the checkpoint.
 
 ```yaml
 config:
@@ -511,6 +547,7 @@ combines them (FlashSAC recipe) on a GPU-vectorized test task with two action gr
 | `replay_obs_dtype` | `float32` | Obs storage dtype (`float16`, `bfloat16`); sampled back as float32. The first stored batch prints its round-trip error, with the columns that lose more than 1e-3. |
 | `replay_storage` | `device` | `host`: page-locked host memory read and written by the GPU through a mapped view. |
 | `replay_obs_compactor` | unset | Object or `'module:factory'` (called with `env_info`) with `compact_dim`, `aux_dim`, `compact(obs)` and `expand(compact, aux)`: drops reconstructible obs columns before storage and rebuilds them at sample time. Falls back to `env_info['replay_obs_compactor']`. The aux ints come from the obs dict key `obs_aux` and `infos['final_obs_aux']`. Memory-efficient replay only. |
+| `resume_refill_frames` | the warm-up length | Frames (per rank) the restored policy collects before the first update after a restore of a checkpoint without a replay buffer (the default, see `save_replay_buffer`). No update runs meanwhile and the policy acts, not random actions. `0`: update from the first stored step, as before 2.0.0. A checkpoint that holds its buffer is not refilled. May be written with an exponent (`1e5`), like `num_warmup_frames`, `replay_buffer_size`, `max_frames` and `max_epochs`. |
 | `update_cuda_graph` | `False` | Capture each update (critic step, actor and temperature step, target EMA) once per branch in a CUDA graph and replay it; sampling and the LR schedule stay on the host. `flash_sac` network on CUDA; use with `torch_compile: default` (compile modes with their own CUDA graphs are refused). The first `update_cuda_graph_warmup` (3) updates of each branch run eagerly. With `multi_gpu` the captured update contains the gradient all-reduce, which is only checked between GPUs of one machine: ranks on different machines are refused (`RL_GAMES_ALLOW_MULTI_NODE_CUDA_GRAPH=1` overrides). |
 | `multi_gpu` | `False` | Data-parallel SAC under torchrun: each rank steps its own envs into its own replay and samples its own batch; gradients, batch-norm statistics and reward-scale moments are averaged over the ranks every update, so all ranks hold the same networks. `batch_size`, the UTD ratio, `replay_buffer_size` and `num_warmup_frames` are per rank; frames and `max_frames` count all ranks. To keep a one-GPU recipe's batch and updates per frame on N GPUs, divide `batch_size` and multiply `num_updates_per_step` by N; batch norm then normalizes over each rank's `2 * batch_size / N` rows, not the whole batch. What it buys, measured at tracking size (77.8M-parameter critic, batch 4096): splitting the batch this way gives 1.34x updates/s on 2 GPUs and 1.63x on 4 with `bfloat16` gradient traffic (1.14x / 1.27x with float32); the full one-GPU batch on every rank of 4 GPUs gave no wall-clock gain (6.0 vs 9.0 updates/s, and a 4x batch was worth about 1.5 one-GPU updates at the same learning rate). |
 | `multi_gpu_overlap` | `True`, `False` with `torch_compile` | All-reduce each gradient from a backward hook, overlapping the traffic with the rest of backward; `False`: one flat all-reduce after backward. Under `torch_compile` all gradients arrive at once and the hooks hide nothing. |

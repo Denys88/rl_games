@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import socket
 
@@ -246,6 +247,23 @@ def make_capturable(optimizer, device):
         group['lr'] = torch.tensor(float(lr), dtype=torch.float32, device=device)
 
 
+def set_lr(optimizer, lr):
+    """Write the LR to every param group; the device tensor that a captured step reads is filled in place."""
+    for group in optimizer.param_groups:
+        if torch.is_tensor(group['lr']):
+            group['lr'].fill_(lr)
+        else:
+            group['lr'] = lr
+
+
+def plain_state_dict(optimizer):
+    """The optimizer's state without what make_capturable changed: a run on the CPU can load it."""
+    state = optimizer.state_dict()
+    for group in state['param_groups']:
+        group.update(lr=float(group['lr']), capturable=False)
+    return state
+
+
 class CudaGraphStep:
     """Runs fn(batch, branch) through one CUDA graph per branch, replayed on static copies of the batch.
 
@@ -255,6 +273,8 @@ class CudaGraphStep:
     """
 
     def __init__(self, fn, warmup=3):
+        if warmup < 1:
+            raise ValueError('update_cuda_graph_warmup must be at least 1: the first step creates the optimizer state')
         self.fn = fn
         self.warmup = warmup
         self.reset()
@@ -280,22 +300,34 @@ class CudaGraphStep:
         return out
 
     def __call__(self, batch, branch):
+        # streams and captures belong to torch's current device, which need not be the one of the batch
+        with torch.cuda.device(next(v.device for v in batch.values() if v is not None)):
+            return self._step(batch, branch)
+
+    def _step(self, batch, branch):
         calls = self.calls.get(branch, 0)
         self.calls[branch] = calls + 1
-        if calls < self.warmup:
-            return self._warmup(batch, branch)
+        # the warm-up runs on the static copies too: a compiled model has nothing left to compile at the capture
         if self.batch is None:
             self.batch = {k: None if v is None else v.detach().clone() for k, v in batch.items()}
         else:
             for k, v in batch.items():
                 if v is not None:
                     self.batch[k].copy_(v)
+        if calls < self.warmup:
+            return self._warmup(self.batch, branch)
         if branch not in self.graphs:
             graph = torch.cuda.CUDAGraph()
             torch.cuda.synchronize()
-            # thread_local: CUDA calls of other threads (e.g. a simulator's) cannot invalidate the capture
-            with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode='thread_local'):
-                self.outputs[branch] = self.fn(self.batch, branch)
+            collecting = gc.isenabled()
+            gc.disable()   # freeing the graph of an earlier agent would invalidate the capture
+            try:
+                # thread_local: CUDA calls of other threads (e.g. a simulator's) cannot invalidate the capture
+                with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode='thread_local'):
+                    self.outputs[branch] = self.fn(self.batch, branch)
+            finally:
+                if collecting:
+                    gc.enable()
             if self.pool is None:
                 self.pool = graph.pool()
             self.graphs[branch] = graph

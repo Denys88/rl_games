@@ -45,13 +45,16 @@ class BaseModelNetwork(nn.Module):
         self.normalize_input = normalize_input
         self.value_size = value_size
 
+        # Plain modules, not torch.jit.script: torch 2.16 removed it, a scripted normalizer is no
+        # faster in a training epoch, and torch.compile cannot compile it together with the model.
+        # The state dict keys are the same, so checkpoints of scripted normalizers load.
         if normalize_value:
-            self.value_mean_std = torch.jit.script(RunningMeanStd((self.value_size,)))
+            self.value_mean_std = RunningMeanStd((self.value_size,))
         if normalize_input:
             if isinstance(obs_shape, dict):
-                self.running_mean_std = torch.jit.script(RunningMeanStdObs(obs_shape, init_count=obs_init_count))
+                self.running_mean_std = RunningMeanStdObs(obs_shape, init_count=obs_init_count)
             else:
-                self.running_mean_std = torch.jit.script(RunningMeanStd(obs_shape, init_count=obs_init_count))
+                self.running_mean_std = RunningMeanStd(obs_shape, init_count=obs_init_count)
 
     def norm_obs(self, observation):
         with torch.no_grad():
@@ -485,7 +488,7 @@ class NormalTanhDistribution:
 
     def create_dist(self, loc, scale):
         scale = (F.softplus(scale) + self._min_std) * self._var_scale
-        return torch.distributions.Normal(loc=loc, scale=scale)
+        return torch.distributions.Normal(loc=loc, scale=scale, validate_args=False)
 
     def sample_no_postprocessing(self, loc, scale):
         dist = self.create_dist(loc, scale)

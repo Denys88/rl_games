@@ -12,6 +12,7 @@ from torch.utils.tensorboard import SummaryWriter
 from rl_games.algos_torch import model_builder, sac_helper, torch_ext
 from rl_games.common import vecenv, schedulers, experience
 from rl_games.common.a2c_common import merge_rank_stats, print_statistics, seed_stats_sync_snapshot
+from rl_games.common.config_counts import config_count
 from rl_games.interfaces.base_algorithm import BaseAlgorithm
 
 
@@ -45,16 +46,23 @@ class SACAgent(BaseAlgorithm):
             print(f"WARNING: effective UTD {effective_utd:.3f} < 0.5 — the critic will be "
                   f"data-starved; set utd_ratio: 1.0 unless this is intentional")
         # Warmup: num_warmup_frames (total env frames) takes priority over num_warmup_steps (epochs)
-        num_warmup_frames = self.config.get("num_warmup_frames", None)
+        # (config_count: a count written as 1e5 in YAML arrives as a string)
+        num_warmup_frames = config_count(self.config, "num_warmup_frames")
         if num_warmup_frames is not None:
             frames_per_epoch = self.num_actors * self.num_steps_per_episode
             self.num_warmup_steps = int(np.ceil(num_warmup_frames / frames_per_epoch))
         else:
             self.num_warmup_steps = self.config.get("num_warmup_steps", 1000)
+        # Frames (per rank) the restored policy collects before the first update after a restore
+        # of a checkpoint without a replay buffer. None: the warm-up length. 0: update at once.
+        self.resume_refill_frames = config_count(self.config, "resume_refill_frames", minimum=0)
+        if self.resume_refill_frames is None:
+            self.resume_refill_frames = self.num_warmup_steps * self.num_actors * self.num_steps_per_episode
+        self._refill_frames_left = 0
         self.batch_size = config["batch_size"]
         self.init_alpha = config["init_alpha"]
         self.learnable_temperature = config["learnable_temperature"]
-        self.replay_buffer_size = config["replay_buffer_size"]
+        self.replay_buffer_size = config_count(config, "replay_buffer_size", config["replay_buffer_size"])
         self.save_replay_buffer = config.get("save_replay_buffer", False)
         self.normalize_input = config.get("normalize_input", False)
         self.amp_dtype = torch_ext.resolve_mixed_precision(config.get("mixed_precision", False), self._device)
@@ -249,7 +257,6 @@ class SACAgent(BaseAlgorithm):
         if backend == 'nccl':  # this rank's GPU before any CUDA work or the process group
             device = f'cuda:{self.local_rank}'
             torch.cuda.set_device(self.local_rank)
-            torch_ext.check_nccl(device)
             config['device'] = device
             env_config = config.get('env_config') or {}
             if str(env_config.get('device', '')).startswith('cuda'):
@@ -374,11 +381,7 @@ class SACAgent(BaseAlgorithm):
             return
         lr = base_lr * schedulers.cosine_lr_factor(step, self.lr_warmup_steps, self.lr_decay_steps,
                                                    self.lr_end_factor)
-        for group in optimizer.param_groups:
-            if torch.is_tensor(group['lr']):
-                group['lr'].fill_(lr)  # device LR read by a captured step
-            else:
-                group['lr'] = lr
+        sac_helper.set_lr(optimizer, lr)
 
     def _build_replay_buffer(self, config):
         """VectorizedReplayBuffer (default), or with replay_memory_efficient the ring that reads next obs
@@ -449,8 +452,8 @@ class SACAgent(BaseAlgorithm):
         self.rnn_states = None
         self.name = base_name
 
-        self.max_epochs = self.config.get('max_epochs', -1)
-        self.max_frames = self.config.get('max_frames', -1)
+        self.max_epochs = config_count(self.config, 'max_epochs', -1)
+        self.max_frames = config_count(self.config, 'max_frames', -1)
 
         # Optional user-supplied stop callback: callable(algo) -> bool.
         # See README "Custom stop callback" section.
@@ -614,6 +617,14 @@ class SACAgent(BaseAlgorithm):
 
         if 'replay_buffer' in weights:
             self.replay_buffer.load_state_dict(weights['replay_buffer'])
+            self._refill_frames_left = 0
+        else:
+            # the warm-up is keyed on the epoch, which was just restored: without this the first
+            # update would run on the first stored step
+            self._refill_frames_left = self.resume_refill_frames
+            if self._refill_frames_left > 0 and self.global_rank == 0:
+                print(f"SAC: the checkpoint has no replay buffer; the restored policy collects "
+                      f"{self._refill_frames_left} frames before the first update (resume_refill_frames)")
 
         if self.graph_step is not None:
             # new optimizer state tensors: recapture
@@ -665,8 +676,7 @@ class SACAgent(BaseAlgorithm):
             return
         with torch.no_grad():
             rms = self.model.running_mean_std
-            rms.train()
-            rms(obs['obs'] if isinstance(obs, dict) else obs)
+            rms.update_stats(obs['obs'] if isinstance(obs, dict) else obs)
             rms.eval()
 
     def rescale_actions(self, actions):
@@ -1012,14 +1022,16 @@ class SACAgent(BaseAlgorithm):
         return obs
 
     def cast_obs(self, obs):
+        # Tensors and arrays are copied: the env may write its next step into them before the replay stores this one.
         if isinstance(obs, torch.Tensor):
             self.is_tensor_obses = True
+            obs = obs.clone()
         elif isinstance(obs, np.ndarray):
             assert(self.observation_space.dtype != np.int8)
             if self.observation_space.dtype == np.uint8:
-                obs = torch.ByteTensor(obs).to(self._device)
+                obs = torch.ByteTensor(obs).to(self._device, copy=True)
             else:
-                obs = torch.FloatTensor(obs).to(self._device)
+                obs = torch.FloatTensor(obs).to(self._device, copy=True)
 
         return obs
 
@@ -1060,7 +1072,8 @@ class SACAgent(BaseAlgorithm):
         if self.is_tensor_obses:
             return self.obs_to_tensors(obs), rewards.to(self._device), dones.to(self._device), infos
         else:
-            return torch.from_numpy(obs).to(self._device), torch.from_numpy(rewards).to(self._device, dtype=torch.float32), torch.from_numpy(dones).to(self._device), infos
+            obs = self.obs_to_tensors(obs) if isinstance(obs, dict) else torch.from_numpy(obs).to(self._device, copy=True)
+            return obs, torch.from_numpy(rewards).to(self._device, dtype=torch.float32), torch.from_numpy(dones).to(self._device), infos
 
     def env_reset(self):
         with torch.no_grad():
@@ -1175,7 +1188,7 @@ class SACAgent(BaseAlgorithm):
                 if isinstance(final_obs, dict):
                     final_obs = final_obs['obs']
                 if final_obs is not None:
-                    final_obs = self.cast_obs(final_obs).to(replay_next_obs.dtype)
+                    final_obs = torch.as_tensor(final_obs, device=self._device, dtype=replay_next_obs.dtype)
                     replay_next_obs[truncated_mask] = final_obs[truncated_mask]
                 else:
                     replay_next_obs[truncated_mask] = obs[truncated_mask]
@@ -1229,7 +1242,7 @@ class SACAgent(BaseAlgorithm):
             self.set_eval()
             if random_exploration:
                 # Sample uniformly from the correct action bounds
-                action = torch.rand((self.num_actors, *self.env_info["action_space"].shape), device=self._device)
+                action = torch.rand((self.num_actors * self.num_agents, *self.env_info["action_space"].shape), device=self._device)
                 action = self.action_low + (self.action_high - self.action_low) * action
             else:
                 with torch.no_grad():
@@ -1237,7 +1250,8 @@ class SACAgent(BaseAlgorithm):
 
             step_start = time.perf_counter()
             with torch.no_grad():
-                next_obs, rewards, dones, infos = self.env_step(action)
+                # a copy: the replay stores the action after the step, and an env may change it in place
+                next_obs, rewards, dones, infos = self.env_step(action.clone())
 
             step_end = time.perf_counter()
             total_time += (step_end - step_start)
@@ -1251,9 +1265,7 @@ class SACAgent(BaseAlgorithm):
             # truncations train as hard terminations (legacy behavior).
             truncated_mask = torch.zeros(dones.shape[0], dtype=torch.bool, device=self._device)
             if self.value_bootstrap and 'time_outs' in infos:
-                truncated_mask = self.cast_obs(infos['time_outs'])
-                if truncated_mask.dtype != torch.bool:
-                    truncated_mask = truncated_mask.bool()
+                truncated_mask = torch.as_tensor(infos['time_outs'], device=self._device).bool()
             terminated = dones.bool() & ~truncated_mask
 
             if isinstance(next_obs, dict):
@@ -1275,7 +1287,10 @@ class SACAgent(BaseAlgorithm):
             obs = next_obs_processed
             obs_aux = next_obs_aux
 
-            if not random_exploration:
+            refilling = self._refill_frames_left > 0
+            if refilling:
+                self._refill_frames_left -= self.num_actors
+            if not random_exploration and not refilling:
                 self.set_train()
 
                 update_time_start = time.perf_counter()
@@ -1355,8 +1370,9 @@ class SACAgent(BaseAlgorithm):
             if self.epoch_num > self.num_warmup_steps:
                 if len(actor_losses) > 0:
                     self.writer.add_scalar('losses/a_loss', torch_ext.mean_list(actor_losses).item(), self.frame)
-                self.writer.add_scalar('losses/c1_loss', torch_ext.mean_list(critic1_losses).item(), self.frame)
-                self.writer.add_scalar('losses/c2_loss', torch_ext.mean_list(critic2_losses).item(), self.frame)
+                if len(critic1_losses) > 0:
+                    self.writer.add_scalar('losses/c1_loss', torch_ext.mean_list(critic1_losses).item(), self.frame)
+                    self.writer.add_scalar('losses/c2_loss', torch_ext.mean_list(critic2_losses).item(), self.frame)
                 if len(entropies) > 0:
                     self.writer.add_scalar('losses/entropy', torch_ext.mean_list(entropies).item(), self.frame)
 

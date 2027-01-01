@@ -210,9 +210,8 @@ class TestGitCommit:
 
 def first_decision(train_dir, peers, *, rounds=1, **kwargs):
     """Member 3 (the worst, fingerprint 'a') decides at iterations 5.. with `peers` {idx: (objective,
-    identity changes)} reporting; returns the observer. No member is judged by the clock: ten of these
-    iterations take less time than one garbage collection."""
-    obs = member(train_dir, code_fingerprint="a", mutation_rate=1.0, max_member_lag=0, **kwargs)
+    identity changes)} reporting; returns the observer."""
+    obs = member(train_dir, code_fingerprint="a", mutation_rate=1.0, **kwargs)
     algo = Algo(train_dir, epoch_num=40)
     obs.after_init(algo)
     for iteration in range(5, 5 + rounds):

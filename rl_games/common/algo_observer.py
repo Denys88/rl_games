@@ -125,8 +125,10 @@ class IsaacAlgoObserver(AlgoObserver):
             classname = self.__class__.__name__
             raise ValueError(f"{classname} expected 'infos' as dict. Received: {type(infos)}")
         # store episode information (skip empty dicts: they would pin the
-        # key set used by after_print_stats to nothing)
-        if infos.get("episode"):
+        # key set used by after_print_stats to nothing). PPO has a writer and
+        # calls after_print_stats, which empties the list, on rank 0 only: on
+        # the other ranks the list would grow at every step of the run
+        if infos.get("episode") and self.writer is not None:
             self.ep_infos.append(infos["episode"])
         # log other variables directly
         if len(infos) > 0 and isinstance(infos, dict):  # allow direct logging from env
