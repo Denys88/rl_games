@@ -39,12 +39,12 @@ class SACAgent(BaseAlgorithm):
             self.num_updates_per_step = max(1, round(utd_ratio * self.num_actors))
         else:
             self.num_updates_per_step = self.config.get("num_updates_per_step", 1)
-        effective_utd = self.num_updates_per_step / self.num_actors
-        print(f"SAC effective UTD ratio: {effective_utd:.3f} "
-              f"({self.num_updates_per_step} updates per step of {self.num_actors} frames)")
-        if effective_utd < 0.5:
-            print(f"WARNING: effective UTD {effective_utd:.3f} < 0.5 — the critic will be "
-                  f"data-starved; set utd_ratio: 1.0 unless this is intentional")
+        sampled = self.num_updates_per_step * config["batch_size"] / self.num_actors
+        print(f"SAC: {self.num_updates_per_step} updates of {config['batch_size']} per step of {self.num_actors} frames: "
+              f"UTD ratio {self.num_updates_per_step / self.num_actors:.3g}, each frame is sampled {sampled:g} times on average")
+        if sampled < 1:
+            print("WARNING: most frames never reach the critic; raise num_updates_per_step, utd_ratio or batch_size "
+                  "unless this is intentional")
         # Warmup: num_warmup_frames (total env frames) takes priority over num_warmup_steps (epochs)
         # (config_count: a count written as 1e5 in YAML arrives as a string)
         num_warmup_frames = config_count(self.config, "num_warmup_frames")
