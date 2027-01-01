@@ -2,17 +2,22 @@
 
 rl_games trains policies with two algorithms, PPO and SAC. Both use the same environments and the same kind of config.
 
-**Start with PPO when the simulator runs on the GPU. Take SAC when simulation steps are expensive.**
+**Start with PPO when the simulator is fast. Take SAC when simulation steps are expensive.**
 
-For walking humanoids and for robot hands FlashSAC is worth a try on the GPU too. Its authors report more reward than with
-the PPO of rsl_rl on all ten of their tasks of this kind ([paper](https://arxiv.org/abs/2604.04539), section 5.1). In our
-own test on the G1 humanoid it needed a quarter fewer steps than our PPO until the robot walked, but a third more time.
+MJLab on a GPU and EnvPool on a processor are fast. There PPO usually learns in less time, although SAC often needs
+fewer steps. We calculated the limit for the G1 humanoid. If the simulator makes fewer than about 100,000 steps per
+second, G1 walks earlier with [FlashSAC](#flashsac), a SAC made for thousands of robots. MJLab makes about 260,000 on
+our GPU.
+
+If PPO does not get far on a walking humanoid or a robot hand, try FlashSAC next. Its authors report more reward than with
+the PPO of rsl_rl, the library that MJLab uses, on all ten of their tasks of this kind
+([paper](https://arxiv.org/abs/2604.04539), section 5.1).
 
 | | PPO | SAC |
 |---|---|---|
-| How it learns | It learns only from the steps of its newest policy. It uses each of them 4 or 5 times and throws them away. | It keeps old steps in a replay buffer and goes on learning from them. Our configs for the CPU use each step 256 times, [FlashSAC](#flashsac) uses it about 4 times. |
-| What that means | Needs many steps. Learning from them takes little time. | On the CPU it needs far fewer steps, but much more time for each. With FlashSAC it depends on the robot, see below. |
-| Number of environments | 4,096 to 16,384 on a GPU, 64 to 128 on a CPU | 4,096 on a GPU, with [FlashSAC](#flashsac). 32 on a CPU. |
+| How it learns | It learns only from the steps of its newest policy. It uses each of them 4 or 5 times and throws them away. | It keeps old steps in a replay buffer and goes on learning from them. Our configs for the MuJoCo tasks use each step 256 times, [FlashSAC](#flashsac) uses it about 4 times. |
+| What that means | Needs many steps. Learning from them takes little time. | Often needs fewer steps, but much more computing for each. |
+| Number of environments | 4,096 to 16,384 when the simulator runs on the GPU, 64 to 128 when it runs on the processor | 4,096 with FlashSAC, 32 with plain SAC |
 | Policies with memory (LSTM, GRU), discrete actions, population-based training | yes | no |
 | Configs to start from | [`mjlab/ppo_go1_velocity.yaml`](../rl_games/configs/mjlab/ppo_go1_velocity.yaml), [`mujoco/ant_envpool.yaml`](../rl_games/configs/mujoco/ant_envpool.yaml) | [`mjlab/sac_flash_go1_velocity.yaml`](../rl_games/configs/mjlab/sac_flash_go1_velocity.yaml), [`mujoco/sac_ant_tuned.yaml`](../rl_games/configs/mujoco/sac_ant_tuned.yaml) |
 
@@ -26,7 +31,8 @@ dashed line in the picture marks this.
 
 *How much of the commanded speed the robots reach, over minutes (top) and over simulation steps (bottom). A thin line is
 one training, the thick line with dots is their mean. Each policy was tested with 256 robots, without exploration noise.
-rsl_rl is the library that MJLab uses, here with its PPO.*
+rsl_rl trained with its PPO. The minutes are calculated from the number of steps and the speed of a training that had the
+GPU to itself.*
 
 - **Go1:** PPO is ahead by the clock and by steps.
 - **G1:** FlashSAC needs a quarter fewer steps than PPO until the robot walks, but a third more time, because it also
@@ -50,9 +56,18 @@ The reward is the task's own, for an episode of 20 seconds. It counts the speed,
 feet that do not slip. A robot that only stands gets about 80 on Go1 and up to 75 on G1. All numbers are means of three
 trainings.
 
-**When is a simulator slow enough for FlashSAC?** We calculated it for G1. FlashSAC would walk first if the simulator made
-fewer than about 100,000 steps per second. MJLab makes about 260,000 on our GPU. On Go1 PPO stays ahead with
-every simulator, because it also needs fewer steps.
+**When is a simulator slow enough for FlashSAC?** The limit of 100,000 steps per second at the top of this page follows
+from the steps and the computing time of both on G1. On Go1 PPO stays ahead with every simulator, because it also needs
+fewer steps.
+
+**With many more steps FlashSAC has no lead on G1.** We compared one long training with FlashSAC and two with PPO. The
+points are the reward, and the percentages are the share of the commanded speed:
+
+| | PPO | FlashSAC |
+|---|---|---|
+| After 100 million steps | 95 points, 89 % | 96 points, 91 % |
+| After 200 million steps | 98 points, 91 % | 97 points, 87 % |
+| Time for 200 million steps | 15 minutes | 27 minutes |
 
 ## FlashSAC
 
@@ -80,7 +95,7 @@ The two configs for Go1 and G1 use two more things, and both made a clear differ
   [WarpSAC paper](https://arxiv.org/abs/2608.24479) brought it to FlashSAC.
 
 <details>
-<summary>What each of the two brings, and a comparison with the published results</summary>
+<summary>What each of the two brings, and what the WarpSAC paper found</summary>
 
 Share of the commanded speed after 25 and after 50 million steps:
 
@@ -96,25 +111,20 @@ With the newer steps alone neither of them walks within 50 million steps.
 We also tried two other changes, with one training for each robot:
 
 - **Without scaling the weights back to length one,** as two variants of WarpSAC do. After 50 million steps the reward was
-  about the same. One training is too few to rule out the small gain that the paper reports for G1.
+  about the same. On G1 it was ahead after 10 million steps. One training is too few to rule out the small gain that the
+  paper reports for G1.
 - **With wider action limits** (-2 to 2 and -3 to 3 instead of -1 to 1). After 25 million steps the robots still stood.
 
-The WarpSAC paper trained the same two robots in MJLab 1.2.0. Its numbers and ours cannot be compared one by one. On Go1
-the feet have other contacts there, and an episode ends by another rule. The paper trained with 1,024 robots and tested
-with 50. We trained with 4,096 robots in MJLab 1.6.0 and tested with 256. So compare the lines within one half:
+The WarpSAC paper trained the same two robots, with 1,024 robots at a time and an older version of MJLab. It also found
+that the newer steps help most early in the training. This is how much reward they add after 30 and after 50 million
+steps:
 
-| Reward | Go1, 30M | Go1, 50M | G1, 30M | G1, 50M |
+| | Go1, 30M | Go1, 50M | G1, 30M | G1, 50M |
 |---|---|---|---|---|
-| **The paper, 5 trainings each** | | | | |
-| FlashSAC with the critic that sees more | 89.5 | 98.9 | 74.8 | 90.1 |
-| The same with newer steps more often (WarpSAC-L) | 94.3 | 100.1 | 83.5 | 92.4 |
-| Also without scaling the weights back (ablation) | 95.1 | 99.6 | 87.2 | 94.3 |
-| Also with one critic instead of two (WarpSAC-A) | 95.2 | 99.8 | 87.2 | 92.8 |
-| **rl_games** | | | | |
-| FlashSAC with the critic that sees more (1 training) | 94.9 | 99.5 | 79.4 | 91.2 |
-| The same with newer steps more often, as in the configs (3 trainings) | 97.4 | 100.5 | 85.8 | 94.7 |
+| WarpSAC paper | +4.8 | +1.2 | +8.7 | +2.3 |
+| rl_games | +2.5 | +1.0 | +6.5 | +3.4 |
 
-In both halves the newer steps bring more after 30 million steps than after 50 million.
+The paper made 5 trainings for each number. We made 3 with the newer steps and 1 without.
 
 </details>
 
