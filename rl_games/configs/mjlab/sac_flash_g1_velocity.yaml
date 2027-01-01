@@ -1,0 +1,84 @@
+# Unitree G1 follows speed commands, trained with FlashSAC (https://arxiv.org/abs/2604.04539) instead of PPO.
+# Networks and most settings follow that paper and WarpSAC (https://arxiv.org/abs/2608.24479), which has 1,024 robots and
+# 2 updates. With 4,096 robots and 8 updates every step is used 4 times as well.
+# Results against PPO: docs/PPO_OR_SAC.md
+#   python runner.py --train --file rl_games/configs/mjlab/sac_flash_g1_velocity.yaml
+
+params:
+  seed: 42
+
+  algo:
+    name: sac
+
+  model:
+    name: soft_actor_critic
+
+  network:
+    name: flash_sac
+    actor:
+      units: 128
+      blocks: 2
+    critic:
+      units: 256
+      blocks: 2
+      num_bins: 101               # the critic predicts a distribution over 101 returns from -5 to 5
+      v_min: -5.0
+      v_max: 5.0
+    expansion: 4
+    bn_momentum: 0.01
+    log_std_bounds: [-10.0, 2.0]
+
+  config:
+    name: MJLab_G1_FlashSAC
+    env_name: mjlab_g1_velocity
+    vecenv_type: MJLAB
+    algo_observer: isaac
+    env_config:
+      task_name: Mjlab-Velocity-Flat-Unitree-G1
+      device: cuda
+    device: cuda:0
+    num_actors: 4096
+    num_steps_per_episode: 24
+    max_frames: 50_000_000        # 509 epochs
+    save_best_after: 100
+    save_frequency: 100
+    asymmetric_critic: True       # the critic also sees what only the simulator knows; the policy does not
+    normalize_input: False        # the networks have a batch norm at the input
+    reward_shaper:
+      scale_value: 1.0
+
+    gamma: 0.99
+    n_step: 3
+    critic_tau: 0.01
+    batch_size: 2048
+    num_updates_per_step: 8       # per step of all robots
+    policy_frequency: 2           # the actor is updated after every second critic update
+    num_warmup_frames: 100_000    # random actions, rounded up to whole epochs: 196,608 steps
+    critic_grad_clip: 0
+
+    replay_buffer_size: 10_000_000
+    replay_memory_efficient: True
+    replay_recent_frames: 2_000_000   # newer steps are sampled more often: the weight falls to a tenth over 1.8M steps
+                                  # (Sample Weight Decay, https://arxiv.org/abs/2604.01913)
+
+    init_alpha: 0.01
+    learnable_temperature: True
+    min_alpha: 0.0
+    target_entropy_sigma: 0.15
+
+    actor_lr: 3.0e-4
+    critic_lr: 3.0e-4
+    alpha_lr: 3.0e-4
+    lr_schedule: cosine
+    lr_end_factor: 0.5
+    lr_per_optimizer_step: True
+
+    normalize_reward: True
+    normalized_return_max: 5.0
+    held_noise: True              # exploration noise stays the same for 1 to 16 steps
+    held_noise_zeta_mu: 2.0
+    held_noise_max_steps: 16
+
+    mixed_precision: fp16
+    torch_compile: default
+    update_cuda_graph: True
