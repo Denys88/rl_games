@@ -127,6 +127,8 @@ class SACAgent(BaseAlgorithm):
             'normalize_input': self.normalize_input,
             'action_groups': self.action_groups,
         }
+        if self.asymmetric_critic:
+            net_config['actor_obs_dim'] = self.env_info['actor_obs_dim']
         self.model = self.network.build(net_config)
         self.model.to(self._device)
         sac_network = self.model.sac_network
@@ -393,6 +395,8 @@ class SACAgent(BaseAlgorithm):
         storage = config.get('replay_storage', 'device')
         # the config's compactor, else one the env reports (env_info['replay_obs_compactor'], an object)
         compactor = config.get('replay_obs_compactor', None) or (self.env_info or {}).get('replay_obs_compactor')
+        if compactor is not None and self.asymmetric_critic:
+            raise ValueError('asymmetric_critic does not work with a replay_obs_compactor')
         if isinstance(compactor, str):
             # 'module:factory', called with env_info
             module, attr = compactor.split(':')
@@ -430,6 +434,11 @@ class SACAgent(BaseAlgorithm):
             self.env_info = self.vec_env.get_env_info()
         else:
             self.vec_env = config.get('vec_env', None)
+
+        # the critic also reads the env's states; the actor network takes the first columns, those of obs
+        self.asymmetric_critic = config.get('asymmetric_critic', False)
+        if self.asymmetric_critic:
+            self.env_info = sac_helper.with_critic_states(self.env_info)
 
         self._device = config.get('device', 'cuda:0')
 
@@ -1046,6 +1055,8 @@ class SACAgent(BaseAlgorithm):
             upd_obs = self.cast_obs(obs)
         if not obs_is_dict or 'obs' not in obs:
             upd_obs = {'obs': upd_obs}
+        if self.asymmetric_critic:
+            upd_obs['obs'] = torch.cat([upd_obs['obs'], upd_obs.pop('states')], dim=-1)
 
         return upd_obs
 
@@ -1185,7 +1196,10 @@ class SACAgent(BaseAlgorithm):
             if truncated_mask.any():
                 replay_next_obs = next_obs.clone()
                 final_obs = infos.get('final_observation') if isinstance(infos, dict) else None
-                if isinstance(final_obs, dict):
+                if self.asymmetric_critic:
+                    has_both = isinstance(final_obs, dict) and 'states' in final_obs
+                    final_obs = self.obs_to_tensors(final_obs)['obs'] if has_both else None
+                elif isinstance(final_obs, dict):
                     final_obs = final_obs['obs']
                 if final_obs is not None:
                     final_obs = torch.as_tensor(final_obs, device=self._device, dtype=replay_next_obs.dtype)

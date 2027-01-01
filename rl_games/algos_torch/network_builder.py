@@ -944,6 +944,8 @@ class A2CResnetBuilder(NetworkBuilder):
 
 class DiagGaussianActor(NetworkBuilder.BaseNetwork):
     """torch.distributions implementation of a diagonal Gaussian policy."""
+    obs_columns = None  # set with asymmetric_critic: the input has the critic's states behind this many columns of obs
+
     def __init__(self, output_dim, log_std_bounds, **mlp_args):
         super().__init__()
 
@@ -956,6 +958,8 @@ class DiagGaussianActor(NetworkBuilder.BaseNetwork):
         self.trunk = nn.Sequential(*list(self.trunk.children()), nn.Linear(last_layer, output_dim))
 
     def forward(self, obs):
+        if self.obs_columns is not None:
+            obs = obs[:, :self.obs_columns]
         mu, log_std = self.trunk(obs).chunk(2, dim=-1)
 
         # Constrain log_std using tanh + linear scaling
@@ -1012,12 +1016,13 @@ class SACBuilder(NetworkBuilder):
             input_shape = kwargs.pop('input_shape')
             obs_dim = kwargs.pop('obs_dim')
             action_dim = kwargs.pop('action_dim')
+            actor_obs_dim = kwargs.pop('actor_obs_dim', None)
             self.num_seqs = num_seqs = kwargs.pop('num_seqs', 1)
             NetworkBuilder.BaseNetwork.__init__(self)
             self.load(params)
 
             actor_mlp_args = {
-                'input_size' : obs_dim, 
+                'input_size' : actor_obs_dim or obs_dim, 
                 'units' : self.units, 
                 'activation' : self.activation, 
                 'norm_func_name' : self.normalization,
@@ -1037,6 +1042,7 @@ class SACBuilder(NetworkBuilder):
             }
             print("Building Actor")
             self.actor = self._build_actor(2*action_dim, self.log_std_bounds, **actor_mlp_args)
+            self.actor.obs_columns = actor_obs_dim
 
             if self.separate:
                 print("Building Critic")

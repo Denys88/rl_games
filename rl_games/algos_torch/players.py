@@ -1,10 +1,11 @@
 from rl_games.common.player import BasePlayer
 from rl_games.algos_torch import torch_ext
-from rl_games.algos_torch.sac_helper import resolve_action_groups
+from rl_games.algos_torch.sac_helper import resolve_action_groups, with_critic_states
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
 from rl_games.common.tr_helpers import unsqueeze_obs
 import torch
 from torch import nn
+import torch.nn.functional as F
 import numpy as np
 
 
@@ -205,9 +206,14 @@ class SACPlayer(BasePlayer):
         self.action_bias = (self.action_high + self.action_low) / 2.0
 
         obs_shape = self.obs_shape
+        # asymmetric_critic: the networks are built as in training, for [obs | states]; the policy reads only obs
+        self.num_states = 0
+        if self.config.get('asymmetric_critic', False):
+            obs_shape = with_critic_states(self.env_info)['observation_space'].shape
+            self.num_states = obs_shape[0] - self.obs_shape[0]
         self.normalize_input = self.config.get('normalize_input', False)
         config = {
-            'obs_dim': self.env_info["observation_space"].shape[0],
+            'obs_dim': obs_shape[0],
             'action_dim': self.env_info["action_space"].shape[0],
             'actions_num': self.actions_num,
             'input_shape': obs_shape,
@@ -217,6 +223,8 @@ class SACPlayer(BasePlayer):
             'action_groups': resolve_action_groups(
                 self.config.get('action_groups') or self.env_info.get('action_groups'), self.actions_num),
         }
+        if self.num_states:
+            config['actor_obs_dim'] = self.obs_shape[0]
         self.model = self.network.build(config)
         self.model.to(self.device)
         self.model.eval()
@@ -244,6 +252,8 @@ class SACPlayer(BasePlayer):
     def get_action(self, obs, is_deterministic=False):
         if self.has_batch_dimension == False:
             obs = unsqueeze_obs(obs)
+        if self.num_states:
+            obs = F.pad(obs, (0, self.num_states))  # the observation normalizer has columns for the states too
         obs = self.model.norm_obs(obs)
         dist = self.model.actor(obs)
         actions = dist.sample() if not is_deterministic else dist.mean
