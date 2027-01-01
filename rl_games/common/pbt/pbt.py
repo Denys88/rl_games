@@ -1017,7 +1017,9 @@ class PbtAlgoObserver(AlgoObserver):
         true`), "grace", "ending", "no_op", "in_process", "error",
         "stale" (an iteration waiting for its objective), "restarted" (`_record_restart`) and
         "forced" (`pbt.force_outcome` names a donor that has not reported). Under
-        `pbt.force_outcome` every line carries `forced`. A line that can't be written only warns."""
+        `pbt.force_outcome` every line carries `forced`. Under `pbt.rank_by_previous_iteration` the
+        rule's lines carry `ranked_iteration`, the iteration their numbers are of, and
+        `ranked_objective`, the member's objective there. A line that can't be written only warns."""
         line = dict({"schema": pbt_utils.SCHEMA, "time": time.time(), "iteration": int(iteration),
                      "frame": int(frame), "objective": objective}, **self._forced_stamp(), **decision)
         try:
@@ -1043,7 +1045,9 @@ class PbtAlgoObserver(AlgoObserver):
         transfer) marks this iteration's yaml not replaceable once restart.pth is written: peers
         read it until the member saves again. Peers that run other code or another
         population setup (`_foreign_members`), and stale ones (`pbt.max_member_lag`,
-        `pbt_utils.member_status`), are left out.
+        `pbt_utils.member_status`), are left out. With `pbt.rank_by_previous_iteration` the rule
+        ranks the saves of the iteration before this one, and a grace window counts until a save
+        from after it is ranked.
 
         Returns the iteration's outcome, which `after_steps` appends to decisions.jsonl (and records
         a restart in restart.yaml): {"outcome": ...} with the rule's numbers, see `_append_decision`.
@@ -1057,10 +1061,17 @@ class PbtAlgoObserver(AlgoObserver):
         if cfg.stop_with_first and self._population_finished() is not None:
             to_end = (0, pbt_utils.FINISHED_MARKER)
         ending = to_end is not None and to_end[0] < max(cfg.start_after, cfg.interval_steps)
+        rank_earlier = cfg.rank_by_previous_iteration and not cfg.force_outcome  # which takes the rule's place
         try:
             pbt_utils.save_pbt_checkpoint(self.curr_policy_dir, score, self.pbt_it, self.algo, self.pbt_params,
                                           replaceable=not (in_grace or ending), checkpoint_arg=cfg.checkpoint_arg,
                                           extra=self._forced_stamp(), restart_drop_args=cfg.restart_drop_args)
+            if rank_earlier:
+                # a member that skipped 2+ iterations compares at its own last one, as its peers compare it there
+                own_its = [it for it in pbt_utils.saved_iterations(self.curr_policy_dir) if it < self.pbt_it]
+                ranked_it = own_its[-1] if own_its and own_its[-1] < self.pbt_it - 2 else self.pbt_it - 1
+                earlier = pbt_utils.load_pbt_ckpts(self.ws_dir, cfg.policy_idx, cfg.num_policies, ranked_it)
+                own_earlier = pbt_utils.load_reader_objectives(self.curr_policy_dir, earlier, ranked_it)
             ckpts = pbt_utils.load_pbt_ckpts(self.ws_dir, cfg.policy_idx, cfg.num_policies, self.pbt_it)
             pbt_utils.cleanup(ckpts, self.curr_policy_dir)
             # what this member's yamls said where members 2+ iterations behind are (see member_status)
@@ -1076,9 +1087,9 @@ class PbtAlgoObserver(AlgoObserver):
             return {"outcome": "error", "error": repr(exc)}
         self._consecutive_errors = 0
 
-        lag = self._member_lag()
+        lag, foreign = self._member_lag(), self._foreign_members(ckpts)
         status = pbt_utils.member_status(ckpts, self.pbt_it, reader_objectives=own_objectives, activity=activity,
-                                         lag=lag, foreign=self._foreign_members(ckpts))
+                                         lag=lag, foreign=foreign)
         sumry = {i: None if c is None else {k: v for k, v in c.items() if k != "params"} for i, c in ckpts.items()}
         self.printer.print_ckpt_summary(sumry, status=status)
         unreported = sorted(p for p, s in status.items() if s == pbt_utils.NOT_REPORTED)
@@ -1122,6 +1133,29 @@ class PbtAlgoObserver(AlgoObserver):
             return {"outcome": "ending", f"{unit}_left": to_end[0], "limit": to_end[1]}
 
         details = {}  # the rule's outcome and numbers
+        if rank_earlier:
+            # the rule compares the saves of the iteration before this one: the objectives there, this member's
+            # too, and who could be replaced there. The copy is of a donor's newest save: that one has to be
+            # there, and of this population, too
+            status = pbt_utils.member_status(earlier, ranked_it, reader_objectives=own_earlier, activity=activity,
+                                             lag=lag, foreign=foreign | self._foreign_members(earlier))
+            if status[cfg.policy_idx] == pbt_utils.NOT_REPLACEABLE:
+                # that save can be from before the member's last restart: neither rule judges the member by it
+                print(f"Policy {cfg.policy_idx}: within the grace window: its save from before iteration "
+                      f"{self.pbt_it} says replaceable: false")
+                return {"outcome": "grace"}
+            objectives = {p: (c["true_objective"] if c and ckpts[p] and status[p] not in left_out else None)
+                          for p, c in earlier.items()}
+            if all(o is None or o <= _UNINITIALIZED_VALUE for o in objectives.values()):
+                print(f"Policy {cfg.policy_idx}: no member has a save from before iteration {self.pbt_it}: nobody "
+                      f"is compared yet")
+                return {"outcome": "too_few_reported", "reported": 0}
+            own = objectives[cfg.policy_idx]  # None without an earlier save: this member is not ranked
+            score = _UNINITIALIZED_VALUE if own is None else own
+            # the objective that is compared counts as one this member has reached
+            best_in_iteration = score if best_in_iteration is None else max(best_in_iteration, score)
+            # decisions.jsonl: `objective` is this iteration's, the rule's numbers are the ranked one's
+            details.update(ranked_iteration=ranked_it, ranked_objective=own)
         # with pbt.force_outcome either rule returns the source it names (pbt_utils.select_forced)
         if cfg.replace_rule == "dexpbt":
             eligible = {p for p, s in status.items() if s == pbt_utils.REPLACEABLE}

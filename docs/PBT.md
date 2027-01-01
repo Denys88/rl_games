@@ -187,7 +187,9 @@ objectives are ordered by a shuffle seeded with (`pbt.workspace`, iteration): ev
 same order at an iteration, and it changes at the next. Each member decides about itself:
 
 1. It is a candidate when it is among the last `ceil(replace_fraction_worst * num_policies)` members
-   of the ranking that can be replaced now (status `OK` below).
+   of the ranking that can be replaced now (status `OK` below). Members arrive one after the other,
+   so one iteration can replace more than that
+   ([Ranking the previous iteration](#ranking-the-previous-iteration)).
 2. Nothing is replaced until more than `max(2, num_policies // 2)` members have reported. With 2
    members dexpbt never replaces (rank 0 warns at init).
 3. It is kept when its best pooled objective during this iteration reaches the lowest objective of
@@ -248,6 +250,50 @@ without leaders they self-mutate. There is no reporting gate or worst group. Con
   distinct ranks.
 - PBT's draws (the donor, the `leader_params_prob` coin, the mutation coins and factors) come from a
   generator private to the member ([Seeds](#seeds)).
+
+### Ranking the previous iteration
+
+Members reach an iteration one after the other, often minutes apart. By default each one ranks the
+newest saves it finds when it arrives, so members can see different rankings. Under dexpbt one
+iteration can then replace more members than the worst group holds:
+
+- Right after `initial_delay` all earlier saves say `replaceable: false`. The first member to arrive
+  is the only one that can be replaced, so it counts as the worst, even when it is one of the better
+  ones.
+- A member that was just replaced can't be replaced again. The next one up then counts as the worst,
+  in the same iteration.
+
+With `rank_by_previous_iteration: true` every member ranks the saves of the iteration before. They
+are normally complete by then, so all members see the same worst group. In simulated runs (this code
+with an invented learner, eight members, a worst group of two) the default replaced up to five
+members in one iteration, and 19% of its transfers replaced a member outside the worst two of those
+that could be replaced. With the option no iteration replaced more than two members, and every one
+of them was among the worst two. What changes with it:
+
+- Only the ranking is one iteration old: a transfer still copies the donor's newest checkpoint.
+- A grace window counts one iteration longer, so the first replacement after `initial_delay` comes
+  one iteration later. At a population's first iteration nobody is compared, and a member without an
+  earlier save keeps training.
+- A member that skipped two or more iterations ranks the saves of its own last one.
+- Step 3 of [dexpbt](#dexpbt) compares the member's best objective since the iteration before, and
+  its objective there, with the top group of the iteration before. So a member that has caught up
+  since is kept. While every member improves by more than the gap between the worst and the top
+  group within one iteration, nobody is replaced.
+- The [decision lines](#decisionsjsonl) name the iteration that was ranked. The summary table, the
+  `pbt/*` scalars and `best/` still show the newest objectives.
+- All members need the same value ([Member identity](#member-identity)). `force_outcome` ignores the
+  option.
+
+One iteration can still replace more than the worst group when members are more than an iteration
+apart: after many iterations at different speeds, after a stop of all members, when members skip
+iterations, or when an iteration is shorter than the differences in start-up time. Some saves of the
+iteration before then come after others have decided. In the simulation with speeds that differ by
+up to 15%, 3% of the transfers replaced a member outside the worst two (20% by default).
+
+Keep `start_after` at two intervals or more. A restarted member's first save comes late, because its
+objective window has to fill first. With a shorter grace window that save already says that the
+member can be replaced, and members that arrive before it see another worst group than those after
+it.
 
 ### Differences from IsaacGymEnvs' DexPBT
 
@@ -813,11 +859,11 @@ Workspace yamls record what a member runs: `rl_games_version`, `git_commit` (whe
 from a git checkout), `code_fingerprint` (the observer's argument), `precision`
 (`{mixed_precision: off|fp16|bf16, torch_compile: <setting>}`), `interval_unit` and `settings`, a
 12-hex hash of the population settings: `num_policies`, `interval_steps`, `objective`,
-`objective_fn`, `interval_unit`, `workspace`, `replace_rule` and that rule's keys (dexpbt:
-`replace_fraction_worst`, `replace_fraction_best`, `replace_threshold_frac_std`,
-`replace_threshold_frac_absolute`, `replace_threshold_absolute`, `leader_params_prob`; threshold:
-`threshold_std`, `threshold_abs`). Settings at their default don't enter the hash, and per-member
-keys (`policy_idx`, `mutation`, grace windows, seeds) never do.
+`objective_fn`, `objective_window`, `interval_unit`, `workspace`, `rank_by_previous_iteration`,
+`replace_rule` and that rule's keys (dexpbt: `replace_fraction_worst`, `replace_fraction_best`,
+`replace_threshold_frac_std`, `replace_threshold_frac_absolute`, `replace_threshold_absolute`,
+`leader_params_prob`; threshold: `threshold_std`, `threshold_abs`). Settings at their default don't
+enter the hash, and per-member keys (`policy_idx`, `mutation`, grace windows, seeds) never do.
 
 A peer whose `code_fingerprint`, `settings` or `interval_unit` differs is `foreign`: out of the
 ranking, the donors, the dexpbt gate's count and the population best. A different
@@ -936,6 +982,12 @@ The threshold rule gives `lower`, `upper` and `leaders` in place of dexpbt's num
 that replaces `_pbt_iteration` writes no iteration lines unless it returns an outcome, but `stale`
 and `restarted` lines still appear. Loaders and cleanup ignore the file.
 
+With `rank_by_previous_iteration` the rule's lines also have `ranked_iteration`, the iteration that
+was ranked, and `ranked_objective`, the member's own objective there (null without a save). The
+worst and top groups, the lead and the thresholds belong to that iteration; `objective` is the
+newest. A `pbt_history` entry holds the two objectives that were compared. `grace` then also covers
+the iteration after the window, where the member's ranked save still says `replaceable: false`.
+
 ### TensorBoard
 
 Rank 0 writes the `pbt/*` scalars at every iteration:
@@ -974,7 +1026,7 @@ Lines of rank 0:
 | `no-op self-mutation: keep training` | a self-mutation that changed no value: no restart |
 | `self-mutation applied in process`, `loaded member j's checkpoint in process` | a change applied in process ([In-process changes](#in-process-changes)) |
 | `[..] can't change in the running process` | an in-process mode that restarts for these keys |
-| `within the grace window`, `... no replacement this close to the end` | no decision |
+| `within the grace window`, `... no replacement this close to the end`, `... nobody is compared yet` | no decision |
 | `exception ... in PBT checkpoint save/load (k/n)` | a failed iteration, counted toward `max_consecutive_errors` |
 | `exception ... while preparing the restart checkpoint` | a decided restart that did not happen (e.g. the source's checkpoint was cleaned up meanwhile, or holds NaN or inf): the member keeps training with its weights. It does not count toward `max_consecutive_errors`, so it can repeat at every iteration |
 
@@ -1023,6 +1075,7 @@ Lines of rank 0:
 | `objective_fn` | `""` | `pkg.module:function` | A function that computes the objective in place of the `objective` lookup, which may then be empty ([Objective](#objective)). |
 | `interval_unit` | `frames` | `frames`, `epochs` | What `interval_steps`, `start_after` and `initial_delay` count: frames, or the learner's completed epochs ([How a population runs](#how-a-population-runs)). |
 | `restart_mode` | `exec` | `exec`, `exit` | `exit`: a restart ends the member (status 75) for its supervisor to run its command again; `exec` re-executes it in place ([Restart modes](#restart-modes)). |
+| `rank_by_previous_iteration` | `false` | bool | Rank the saves of the iteration before the deciding one. They are normally complete, so every member sees the same worst group, whoever arrives first ([Ranking the previous iteration](#ranking-the-previous-iteration)). |
 
 Integer keys accept ints, whole floats (Hydra and OmegaConf turn `2e7` into a float) and numeric
 strings (PyYAML and Isaac Lab's `yaml.full_load` turn `2e7` and `1e-3` into strings; `20_000_000`
@@ -1140,12 +1193,12 @@ the new `learning_rate` and `entropy_coef`. The in-process modes build on it.
 - Don't replace `_pbt_iteration`: a copy misses the parts added since it was taken (a copy older
   than this version misses the replaceable marks, `restart.pth`'s base values, watermark and
   completed epoch, the no-op check, the end-of-run guard, the tie order, `mutation_bounds`,
-  in-process transfers and the decision lines). It returns the outcome dict that `after_steps`
-  appends to `decisions.jsonl`. A copy requests a restart with `self.restart_flag[0] = 1`, which is
-  acted on in the same step, and compares its grace windows in the configured unit:
-  `self._progress(frame)` against `self.initial_frame`, which holds the start in that unit (a copy
-  that compares frames is right at the default unit). `pbt_utils.select_dexpbt` and
-  `select_threshold` apply `force_outcome` for it.
+  in-process transfers, `rank_by_previous_iteration` and the decision lines). It returns the outcome
+  dict that `after_steps` appends to `decisions.jsonl`. A copy requests a restart with
+  `self.restart_flag[0] = 1`, which is acted on in the same step, and compares its grace windows in
+  the configured unit: `self._progress(frame)` against `self.initial_frame`, which holds the start
+  in that unit (a copy that compares frames is right at the default unit). `pbt_utils.select_dexpbt`
+  and `select_threshold` apply `force_outcome` for it.
 - A subclass that applies values in process calls `self._set_pbt_params(new_params)`, so the
   learner's checkpoints carry them.
 - Integrations that write their own `pbt/*` scalars from `_pbt_iteration` use

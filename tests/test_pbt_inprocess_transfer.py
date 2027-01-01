@@ -386,17 +386,17 @@ def test_a_central_value_net_loads_across_compile_settings(tmp_path, donor_compi
 # ---------------------------------------------------------------------------------------------
 # two ranks with real DDP
 
-def _ddp_rank(rank, world_size, port, workdir):
+def _ddp_rank(rank, world_size, port, workdir, pbt):
     """One rank of a 2-rank CartPole member (gloo, DDP on CPU, a different env seed per rank; 32
-    frames per epoch) that takes member 0's checkpoint in process at epoch 5 (interval 64, start
-    after 96), loading it at the start of epoch 6. Results: <workdir>/rank<r>.pt."""
+    frames per epoch) that takes member 0's checkpoint in process at epoch 5 (interval 64),
+    loading it at the start of epoch 6. Results: <workdir>/rank<r>.pt."""
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
     import torch.distributed as dist
     dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=f"tcp://127.0.0.1:{port}",
                             timeout=datetime.timedelta(seconds=60))
     dist.init_process_group = lambda *args, **kwargs: None   # the learner asks for NCCL: the group is up
     torch.cuda.set_device = lambda *args: None                # setup_multi_gpu pins the rank's GPU
-    agent = cartpole(workdir, lambda params: transfer_member(params, interval_steps=64, start_after=96),
+    agent = cartpole(workdir, lambda params: transfer_member(params, interval_steps=64, **pbt),
                      multi_gpu=True, full_experiment_name=f"member1_{rank}", **SCHEDULES["adaptive"])
     loads = watch_load(agent)
     agent.train()
@@ -409,10 +409,15 @@ def _ddp_rank(rank, world_size, port, workdir):
     leave_rank()
 
 
-def test_two_ranks_load_the_donor_alike(tmp_path):
+@pytest.mark.parametrize("pbt", [
+    {"start_after": 96},
+    # the rule decides, at the first iteration with an earlier save of the member
+    {"start_after": 0, "force_outcome": "", "replace_rule": "threshold", "rank_by_previous_iteration": True},
+], ids=["forced", "by_the_previous_iteration"])
+def test_two_ranks_load_the_donor_alike(tmp_path, pbt):
     import torch.multiprocessing as mp
     donor = save_donor(tmp_path, **SCHEDULES["adaptive"])
-    mp.spawn(_ddp_rank, args=(2, free_port(), str(tmp_path)), nprocs=2, join=True)
+    mp.spawn(_ddp_rank, args=(2, free_port(), str(tmp_path), pbt), nprocs=2, join=True)
     r0, r1 = (torch.load(tmp_path / f"rank{rank}.pt", weights_only=False) for rank in (0, 1))
     # every rank loaded the donor's weights, optimizer and scaler at the start of epoch 6
     for result in (r0, r1):
