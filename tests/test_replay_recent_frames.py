@@ -63,3 +63,5 @@ def test_the_config_key_reaches_the_replay(tmp_path):
     assert agent.replay_buffer.recent_frames == 100
     with pytest.raises(ValueError, match='replay_recent_frames needs replay_memory_efficient'):
         trained_agent(tmp_path, TwoViews(6), 'flash', replay_recent_frames=100)
+    with pytest.raises(ValueError, match='replay_recent_frames must be >= 0'):
+        trained_agent(tmp_path, TwoViews(6), 'flash', replay_memory_efficient=True, replay_recent_frames=-100)

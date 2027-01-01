@@ -1,10 +1,15 @@
 """SAC with `asymmetric_critic: True`: the critic reads the env's `states` as well, the policy only `obs`."""
+import copy
+from types import SimpleNamespace
+
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch
 
+from rl_games.algos_torch import model_builder, network_builder
 from rl_games.algos_torch.players import SACPlayer
+from rl_games.common import env_configurations
 from rl_games.common.ivecenv import IVecEnv
 from rl_games.torch_runner import Runner
 
@@ -56,6 +61,28 @@ class TwoViews(IVecEnv):
         self.t[late] = 0
         self.returned.append(self.views())
         return self.returned[-1], torch.ones(self.num_envs), late.float(), infos
+
+
+class OneEnv(gym.Env):
+    """Registered with an `env_creator`, as docs/HOW_TO_RL_GAMES.md says: a training runs several of it, --play runs one."""
+    use_central_value = True
+    observation_space = gym.spaces.Box(-np.inf, np.inf, (OBS,), np.float32)
+    state_space = gym.spaces.Box(-np.inf, np.inf, (STATES,), np.float32)
+
+    def __init__(self, actions=ACTIONS):
+        self.action_space = gym.spaces.Box(-1, 1, (actions,), np.float32)
+
+    def views(self):
+        return {'obs': np.full(OBS, self.t / 10, np.float32), 'state': np.full(STATES, self.t, np.float32)}
+
+    def reset(self, seed=None, options=None):
+        self.t = 0
+        return self.views(), {}
+
+    def step(self, action):
+        assert action.shape == self.action_space.shape
+        self.t += 1
+        return self.views(), 1.0, False, self.t == 5, {}
 
 
 def params_for(env, network, **config):
@@ -157,3 +184,72 @@ def test_several_agents_an_env_say_so(tmp_path):
     env.get_env_info = lambda: {**info(), 'agents': 2}
     with pytest.raises(ValueError, match='asymmetric_critic.*agents'):
         trained_agent(tmp_path, env, 'flash')
+
+
+@pytest.mark.parametrize('asymmetric_critic', [False, True])
+@pytest.mark.parametrize('actions', [1, 2])
+def test_the_runner_trains_and_plays_an_env_from_its_creator(tmp_path, monkeypatch, asymmetric_critic, actions):
+    # --play makes one env with the env_creator. Its info comes from another function than in training.
+    monkeypatch.setitem(env_configurations.configurations, 'one-env',
+                        {'vecenv_type': 'GYMNASIUM', 'env_creator': lambda **_: OneEnv(actions)})
+    params = params_for(TwoViews(4), 'plain', env_name='one-env', asymmetric_critic=asymmetric_critic, max_steps=10,
+                        train_dir=str(tmp_path), full_experiment_name='run', player={'games_num': 2})
+    del params['config']['env_info']
+
+    def run(**args):
+        runner = Runner()
+        runner.load({'params': copy.deepcopy(params)})
+        runner.run(args)
+    run(train=True, play=False)
+    policy, = (tmp_path / 'run' / 'nn').glob('*.pth')
+    run(train=False, play=True, checkpoint=str(policy))
+
+
+@pytest.mark.parametrize('env', [
+    OneEnv(), gym.Wrapper(OneEnv()),
+    # Isaac Lab: the wrapper reports the space of one env, the env inside has a row for every env
+    SimpleNamespace(observation_space=OneEnv.observation_space, action_space=OneEnv().action_space, state_space=OneEnv.state_space,
+                    unwrapped=SimpleNamespace(state_space=gym.spaces.Box(-np.inf, np.inf, (1, STATES), np.float32))),
+], ids=['own', 'wrapped', 'isaac_lab'])
+def test_env_info_of_a_single_env_has_the_state_space(env):
+    assert env_configurations.get_env_info(env)['state_space'] == OneEnv.state_space
+
+
+def test_env_info_of_an_env_without_states_has_no_state_space():
+    assert 'state_space' not in env_configurations.get_env_info(gym.make('Pendulum-v1'))
+
+
+def test_a_network_whose_actor_would_read_the_states_is_refused(tmp_path, monkeypatch):
+    class OwnNetwork(network_builder.SACBuilder.Network):
+        def __init__(self, params, **kwargs):
+            kwargs.pop('actor_obs_dim')  # written before asymmetric_critic existed: the actor gets obs_dim, which has the states
+            super().__init__(params, **kwargs)
+
+    class OwnBuilder(network_builder.SACBuilder):
+        def build(self, name, **kwargs):
+            return OwnNetwork(self.params, **kwargs)
+
+    monkeypatch.setitem(NETWORKS, 'own', {**NETWORKS['plain'], 'name': 'own_sac'})
+    model_builder.register_network('own_sac', lambda **_: OwnBuilder())
+    with pytest.raises(ValueError, match='asymmetric_critic.*actor_obs_dim'):
+        trained_agent(tmp_path, TwoViews(6), 'own')
+
+
+@pytest.mark.parametrize('returned', [lambda views: views['obs'], lambda views: {'obs': views['obs']}], ids=['tensor', 'dict'])
+def test_an_env_that_reports_states_and_returns_none_says_so(tmp_path, returned):
+    env = TwoViews(6)
+    views = env.views
+    env.views = lambda: returned(views())
+    with pytest.raises(ValueError, match='asymmetric_critic.*states'):
+        trained_agent(tmp_path, env, 'plain')
+
+
+@pytest.mark.parametrize('space', ['observation_space', 'state_space'])
+@pytest.mark.parametrize('kind', ['dict', 'image'])
+def test_spaces_that_are_not_flat_say_so(tmp_path, space, kind):
+    env = TwoViews(6)
+    info = env.get_env_info()
+    info[space] = gym.spaces.Dict({'a': info[space]}) if kind == 'dict' else gym.spaces.Box(0, 1, (3, 8, 8), np.float32)
+    env.get_env_info = lambda: info
+    with pytest.raises(ValueError, match='asymmetric_critic needs flat obs and states'):
+        trained_agent(tmp_path, env, 'plain')

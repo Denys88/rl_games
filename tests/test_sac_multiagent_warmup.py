@@ -43,7 +43,7 @@ class GroupedPendulums(gym.Env):
 @pytest.mark.parametrize('num_actors', [1, 2])
 @pytest.mark.parametrize('num_agents', [1, 3])
 @pytest.mark.parametrize('memory_efficient', [False, True])
-def test_sac_multiagent_warmup_and_training(tmp_path, num_actors, num_agents, memory_efficient):
+def test_sac_multiagent_warmup_and_training(tmp_path, capsys, num_actors, num_agents, memory_efficient):
     env = GymnasiumVecEnv('grouped-pendulums', num_actors,
                           env_creator=lambda: GroupedPendulums(num_agents), seed=7)
     agent = None
@@ -66,6 +66,8 @@ def test_sac_multiagent_warmup_and_training(tmp_path, num_actors, num_agents, me
         runner.load({'params': params})
         runner.params['config']['vec_env'] = env
         agent = runner.algo_factory.create('sac', base_name='multiagent_warmup', params=runner.params)
+        # one update of 8 for the new frames of every agent
+        assert f'sampled {8 / (num_actors * num_agents):g} times' in capsys.readouterr().out
         before = [p.detach().clone() for p in agent.model.sac_network.actor.parameters()]
         agent.train()
 

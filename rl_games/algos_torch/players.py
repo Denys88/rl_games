@@ -259,7 +259,7 @@ class SACPlayer(BasePlayer):
         actions = dist.sample() if not is_deterministic else dist.mean
         actions = self.rescale_actions(actions.to(self.device))
         if self.has_batch_dimension == False:
-            actions = torch.squeeze(actions.detach())
+            actions = actions.detach().squeeze(0)
         return actions
 
     def reset(self):

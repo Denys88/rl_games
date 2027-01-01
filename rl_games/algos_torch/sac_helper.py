@@ -66,8 +66,8 @@ def with_critic_states(env_info):
     obs, states = env_info['observation_space'], env_info.get('state_space')
     if states is None:
         raise ValueError("asymmetric_critic needs an env that reports a state_space and returns {'obs': ..., 'states': ...}")
-    if len(obs.shape) != 1 or len(states.shape) != 1:
-        raise ValueError(f'asymmetric_critic needs flat obs and states, got {obs.shape} and {states.shape}')
+    if any(len(space.shape or ()) != 1 for space in (obs, states)):  # a Dict space has no shape
+        raise ValueError(f'asymmetric_critic needs flat obs and states, got {obs} and {states}')
     if env_info.get('agents', 1) > 1:
         raise ValueError(f"asymmetric_critic needs one agent per env, got {env_info['agents']} agents")
     low, high = (np.concatenate([getattr(obs, k), getattr(states, k)]).astype(np.float32) for k in ('low', 'high'))

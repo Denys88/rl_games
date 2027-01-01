@@ -39,11 +39,11 @@ class SACAgent(BaseAlgorithm):
             self.num_updates_per_step = max(1, round(utd_ratio * self.num_actors))
         else:
             self.num_updates_per_step = self.config.get("num_updates_per_step", 1)
-        sampled = self.num_updates_per_step * config["batch_size"] / self.num_actors
-        print(f"SAC: {self.num_updates_per_step} updates of {config['batch_size']} per step of {self.num_actors} frames: "
-              f"UTD ratio {self.num_updates_per_step / self.num_actors:.3g}, each frame is sampled {sampled:g} times on average")
+        sampled = self.num_updates_per_step * config["batch_size"] / (self.num_actors * self.num_agents)
+        print(f"SAC: {self.num_updates_per_step} updates of {config['batch_size']} per step of {self.num_actors} envs: "
+              f"UTD ratio {self.num_updates_per_step / self.num_actors:.3g}, each stored step is sampled {sampled:g} times on average")
         if sampled < 1:
-            print("WARNING: most frames never reach the critic; raise num_updates_per_step, utd_ratio or batch_size "
+            print("WARNING: most stored steps never reach the critic; raise num_updates_per_step, utd_ratio or batch_size "
                   "unless this is intentional")
         # Warmup: num_warmup_frames (total env frames) takes priority over num_warmup_steps (epochs)
         # (config_count: a count written as 1e5 in YAML arrives as a string)
@@ -132,6 +132,9 @@ class SACAgent(BaseAlgorithm):
         self.model = self.network.build(net_config)
         self.model.to(self._device)
         sac_network = self.model.sac_network
+        if self.asymmetric_critic and getattr(sac_network.actor, 'obs_columns', None) != self.env_info['actor_obs_dim']:
+            raise ValueError("asymmetric_critic: the actor of this network would read the states as well. Build it for "
+                             "actor_obs_dim inputs, let it read only the first actor_obs_dim columns and set its obs_columns")
         # an ensemble critic (flash_sac network) takes the per-group update path
         self.ensemble_critic = getattr(sac_network, 'ensemble_critic', False)
         if self.num_heads > 1 and not self.ensemble_critic:
@@ -411,7 +414,7 @@ class SACAgent(BaseAlgorithm):
                 obs_shape, action_shape, self.replay_buffer_size, self._device,
                 num_envs=self.num_actors * self.num_agents, num_heads=self.num_heads, n_step=self.n_step,
                 gamma=self.gamma, obs_dtype=obs_dtype, storage=storage, compactor=compactor,
-                recent_frames=config_count(config, 'replay_recent_frames', 0))
+                recent_frames=config_count(config, 'replay_recent_frames', 0, minimum=0))
         if compactor is not None:
             raise ValueError('replay_obs_compactor needs replay_memory_efficient')
         if config.get('replay_recent_frames', 0):
@@ -1059,6 +1062,8 @@ class SACAgent(BaseAlgorithm):
         if not obs_is_dict or 'obs' not in obs:
             upd_obs = {'obs': upd_obs}
         if self.asymmetric_critic:
+            if 'states' not in upd_obs:
+                raise ValueError("asymmetric_critic: the env reports a state_space but returned no 'states' beside 'obs'")
             upd_obs['obs'] = torch.cat([upd_obs['obs'], upd_obs.pop('states')], dim=-1)
 
         return upd_obs

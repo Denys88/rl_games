@@ -331,6 +331,12 @@ configurations = {
 def get_env_info(env):
     result_shapes = {}
     result_shapes['observation_space'] = env.observation_space
+    # the env's own states first: Isaac Lab's wrapper reports one env, the env inside it a row for every env
+    state_space = getattr(env, 'state_space', None)
+    if state_space is None:
+        state_space = getattr(getattr(env, 'unwrapped', env), 'state_space', None)
+    if state_space is not None:
+        result_shapes['state_space'] = state_space
     result_shapes['action_space'] = env.action_space
     result_shapes['agents'] = 1
     result_shapes['value_size'] = 1
