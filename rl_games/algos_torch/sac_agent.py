@@ -410,9 +410,12 @@ class SACAgent(BaseAlgorithm):
             return experience.MemoryEfficientReplayBuffer(
                 obs_shape, action_shape, self.replay_buffer_size, self._device,
                 num_envs=self.num_actors * self.num_agents, num_heads=self.num_heads, n_step=self.n_step,
-                gamma=self.gamma, obs_dtype=obs_dtype, storage=storage, compactor=compactor)
+                gamma=self.gamma, obs_dtype=obs_dtype, storage=storage, compactor=compactor,
+                recent_frames=config_count(config, 'replay_recent_frames', 0))
         if compactor is not None:
             raise ValueError('replay_obs_compactor needs replay_memory_efficient')
+        if config.get('replay_recent_frames', 0):
+            raise ValueError('replay_recent_frames needs replay_memory_efficient')
         return experience.VectorizedReplayBuffer(
             obs_shape, action_shape, self.replay_buffer_size, self._device, num_heads=self.num_heads,
             n_step=self.n_step, gamma=self.gamma, obs_dtype=obs_dtype, storage=storage)

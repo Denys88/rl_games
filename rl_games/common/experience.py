@@ -566,10 +566,13 @@ class MemoryEfficientReplayBuffer:
     its true final obs. Optional ``compactor`` drops reconstructible obs columns before storage and
     rebuilds them at sample time from the kept columns plus an int32 aux row per obs. It provides
     compact_dim, aux_dim, compact(obs (N, O)) -> (N, compact_dim) and expand(compact, aux) -> (N, O).
+
+    With ``recent_frames`` newer rows are sampled more often: the weight of a row falls in a straight line from 1 for
+    the newest to 0.1 for a row that is 0.9 * recent_frames rows old, and stays there.
     """
 
     def __init__(self, obs_shape, action_shape, capacity, device, num_envs, num_heads=1, n_step=1, gamma=0.99,
-                 obs_dtype=torch.float32, storage='device', compactor=None):
+                 obs_dtype=torch.float32, storage='device', compactor=None, recent_frames=0):
         if len(obs_shape) != 1:
             raise ValueError(f'the memory-efficient replay needs flat observations, got {tuple(obs_shape)}')
         if n_step * num_envs >= capacity:
@@ -578,6 +581,7 @@ class MemoryEfficientReplayBuffer:
         self.storage = ReplayStorage(device, storage)
         self.num_envs, self.capacity, self.n_step, self.gamma = num_envs, capacity, n_step, gamma
         self.obs_dtype = obs_dtype
+        self.recent_frames = recent_frames
         self.compactor = compactor
         self.stored_dim = compactor.compact_dim if compactor is not None else obs_shape[0]
         self.aux_dim = compactor.aux_dim if compactor is not None else 0
@@ -713,11 +717,29 @@ class MemoryEfficientReplayBuffer:
     def can_sample(self):
         return self.size > self.n_step * self.num_envs
 
+    def _newer_rows_first(self, count, batch_size):
+        """Logical rows (0 = oldest of ``count``), drawn with the weight max(0.1, 1 - age / recent_frames).
+
+        The weight is 0.1 for every row plus a line that falls from 0.9 to 0: a draw comes from one of these two parts.
+        """
+        device, frames = self.storage.rows_device, self.recent_frames
+        end = min(0.9 * frames, count)                # age at which the line ends
+        line = 0.9 * end - 0.5 * end * end / frames   # its area; that of the other part is 0.1 * count
+        dtype = torch.float32 if torch.device(device).type == 'mps' else torch.float64
+        u, part = torch.rand(2, batch_size, device=device, dtype=dtype)
+        on_line = frames * (0.9 - torch.sqrt((0.81 - 2.0 * line * u / frames).clamp(min=0.0)))
+        age = torch.where(part * (line + 0.1 * count) < line, on_line, count * u)
+        return count - 1 - age.long().clamp(max=count - 1)
+
     def sample_batch(self, batch_size, rows=None):
-        """Uniform batch on the compute device; obs and next_obs come back as float32."""
+        """Batch on the compute device, uniform or newer rows first; obs and next_obs come back as float32."""
         lag = self.n_step * self.num_envs
         if rows is None:
-            rows = torch.randint(0, self.size - lag, (batch_size,), device=self.storage.rows_device)
+            count = self.size - lag
+            if self.recent_frames:
+                rows = self._newer_rows_first(count, batch_size)
+            else:
+                rows = torch.randint(0, count, (batch_size,), device=self.storage.rows_device)
             if self.size == self.capacity:
                 rows = (rows + self.ptr) % self.capacity  # logical 0 = oldest row
         else:
