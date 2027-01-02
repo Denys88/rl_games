@@ -13,6 +13,7 @@ import subprocess
 import sys
 import types
 
+import gymnasium as gym
 import pytest
 import torch
 import yaml
@@ -20,6 +21,8 @@ import yaml
 from rl_games.envs import mjlab_play
 from rl_games.envs.mjlab_play import (CommandController, PolicyAdapter,
                                       pick_policy_group)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 # ---------------------------------------------------------------- stubs
@@ -452,6 +455,42 @@ def test_viewer_reset_reaches_player():
 
 
 # ------------------------------------------------------ import hygiene
+
+@pytest.mark.parametrize('config, state_dim, player_class', [
+    ('ppo_go1_velocity', 9, 'PpoPlayerContinuous'), ('sac_flash_go1_velocity', 9, 'SACPlayer')])
+def test_the_player_of_the_configs_algorithm_acts_on_the_policys_observations(config, state_dim, player_class):
+    # the FlashSAC configs have asymmetric_critic: their networks are only built when the size of the critic group is known
+    with open(os.path.join(ROOT, 'rl_games/configs/mjlab', config + '.yaml')) as f:
+        params = yaml.safe_load(f)['params']
+    player = mjlab_play._build_player(params, obs_dim=7, num_actions=3, num_envs=4, device='cpu', state_dim=state_dim)
+    assert type(player).__name__ == player_class
+    obs = torch.randn(4, 7)
+    actions = PolicyAdapter(player, 'actor')({'actor': obs, 'critic': torch.full((4, state_dim), float('nan'))})
+    assert actions.shape == (4, 3) and actions.isfinite().all()
+    assert torch.equal(actions, player.get_action(obs, is_deterministic=True))
+
+
+def test_run_play_plays_a_flash_sac_checkpoint(tmp_path, monkeypatch):
+    # the whole run_play, with a stand-in for mjlab: one policy group, one critic group, a viewer that asks for one action
+    config = os.path.join(ROOT, 'rl_games/configs/mjlab/sac_flash_go1_velocity.yaml')
+    groups = {'actor': torch.randn(2, 7), 'critic': torch.randn(2, 9)}
+    with open(config) as f:
+        trained = mjlab_play._build_player(yaml.safe_load(f)['params'], obs_dim=7, num_actions=3, num_envs=2, device='cpu', state_dim=9)
+    networks = trained.model.sac_network
+    torch.save({name: getattr(networks, name).state_dict() for name in ('actor', 'critic', 'critic_target')}, tmp_path / 'policy.pth')
+
+    env = types.SimpleNamespace(num_envs=2, action_space=gym.spaces.Box(-1, 1, (2, 3)), reset=lambda: (groups, {}), close=lambda: None)
+    actions = []
+    for name, module in {
+        'warp': dict(init=lambda: None),
+        'mjlab.tasks.registry': dict(load_env_cfg=lambda task, play: types.SimpleNamespace(scene=types.SimpleNamespace())),
+        'mjlab.envs.manager_based_rl_env': dict(ManagerBasedRlEnv=lambda cfg, device: env),
+        'mjlab.viewer': dict(ViserPlayViewer=lambda env, policy: types.SimpleNamespace(run=lambda: actions.append(policy(groups)))),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**module))
+    mjlab_play.run_play(config, str(tmp_path / 'policy.pth'), viewer='viser', device='cpu')
+    torch.testing.assert_close(actions[0], trained.get_action(groups['actor'], is_deterministic=True))
+
 
 def test_module_imports_without_mjlab():
     # CI has no mjlab: the module (incl. the key-code table) must import with

@@ -694,6 +694,16 @@ def test_ray_merge_nan_filler_does_not_poison_observer():
     assert obs_dict.game_scores.get_mean() == pytest.approx(14.0)
 
 
+@pytest.mark.parametrize('num_envs, updates, batch_size, warns', [(8, 1, 32, False), (8, 1, 8, False), (8, 1, 4, True)])
+def test_a_warning_only_when_most_frames_never_reach_the_critic(capsys, num_envs, updates, batch_size, warns):
+    # FlashSAC on a GPU simulator: 8 updates of 2048 for 4096 new frames. Every frame is sampled 4 times on average,
+    # which is the recipe; advice to run one update per frame would mean 4096 updates per step there.
+    make_fake_env_sac_agent(num_envs=num_envs, num_updates_per_step=updates, batch_size=batch_size, utd_ratio=None)
+    out = capsys.readouterr().out
+    assert f'sampled {updates * batch_size / num_envs:g} times' in out
+    assert ('WARNING' in out) == warns
+
+
 def test_utd_ratio_sets_updates_per_step():
     # utd_ratio = gradient updates per env FRAME, so the
     # update count scales with num_actors instead of silently diluting.

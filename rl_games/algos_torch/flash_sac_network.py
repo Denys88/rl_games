@@ -204,16 +204,22 @@ class ActorTower(nn.Module):
 
 
 class GroupActor(nn.Module):
-    """One tower per action group; every tower reads the full obs. Returns a SquashedNormal in env action order."""
+    """One tower per action group; every tower reads the same obs. Returns a SquashedNormal in env action order.
 
-    def __init__(self, obs_dim, action_groups, **tower_args):
+    With ``obs_columns`` the input has the critic's states behind the obs, and the towers read the first ``obs_columns``.
+    """
+
+    def __init__(self, obs_dim, action_groups, obs_columns=None, **tower_args):
         super().__init__()
+        self.obs_columns = obs_columns
         self.towers = nn.ModuleList(ActorTower(obs_dim, len(ids), **tower_args) for ids in action_groups)
         order = [i for ids in action_groups for i in ids]
         self.reorder = order != sorted(order)
         self.register_buffer('to_env_order', torch.argsort(torch.tensor(order)), persistent=False)
 
     def forward(self, obs):
+        if self.obs_columns is not None:
+            obs = obs[:, :self.obs_columns]
         outs = [tower(obs) for tower in self.towers]
         mu = torch.cat([m for m, _ in outs], dim=-1)
         log_std = torch.cat([s for _, s in outs], dim=-1)
@@ -276,6 +282,7 @@ class FlashSACBuilder(NetworkBuilder):
             obs_dim = kwargs.pop('obs_dim')
             action_dim = kwargs.pop('action_dim')
             groups = kwargs.pop('action_groups', None) or [list(range(action_dim))]
+            actor_obs_dim = kwargs.pop('actor_obs_dim', None)
             NetworkBuilder.BaseNetwork.__init__(self)
 
             actor_cfg = params.get('actor', {})
@@ -283,6 +290,8 @@ class FlashSACBuilder(NetworkBuilder):
             expansion = params.get('expansion', 4)
             momentum = params.get('bn_momentum', 0.01)
             window = params.get('obs_window', None)
+            if window and actor_obs_dim is not None:
+                raise ValueError('asymmetric_critic does not work with an obs_window: the window would be read from the states')
 
             self.action_groups = [list(ids) for ids in groups]
             self.num_heads = len(self.action_groups)
@@ -291,7 +300,8 @@ class FlashSACBuilder(NetworkBuilder):
             self.v_min = float(critic_cfg.get('v_min', -5.0))
             self.v_max = float(critic_cfg.get('v_max', 5.0))
 
-            self.actor = GroupActor(obs_dim, self.action_groups, units=actor_cfg.get('units', 128),
+            self.actor = GroupActor(actor_obs_dim or obs_dim, self.action_groups, obs_columns=actor_obs_dim,
+                                    units=actor_cfg.get('units', 128),
                                     blocks=actor_cfg.get('blocks', 2), expansion=expansion,
                                     log_std_bounds=params.get('log_std_bounds', [-5.0, 0.0]), window=window,
                                     momentum=momentum)

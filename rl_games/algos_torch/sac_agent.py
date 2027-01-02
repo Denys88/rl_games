@@ -39,12 +39,12 @@ class SACAgent(BaseAlgorithm):
             self.num_updates_per_step = max(1, round(utd_ratio * self.num_actors))
         else:
             self.num_updates_per_step = self.config.get("num_updates_per_step", 1)
-        effective_utd = self.num_updates_per_step / self.num_actors
-        print(f"SAC effective UTD ratio: {effective_utd:.3f} "
-              f"({self.num_updates_per_step} updates per step of {self.num_actors} frames)")
-        if effective_utd < 0.5:
-            print(f"WARNING: effective UTD {effective_utd:.3f} < 0.5 — the critic will be "
-                  f"data-starved; set utd_ratio: 1.0 unless this is intentional")
+        sampled = self.num_updates_per_step * config["batch_size"] / (self.num_actors * self.num_agents)
+        print(f"SAC: {self.num_updates_per_step} updates of {config['batch_size']} per step of {self.num_actors} envs: "
+              f"UTD ratio {self.num_updates_per_step / self.num_actors:.3g}, each stored step is sampled {sampled:g} times on average")
+        if sampled < 1:
+            print("WARNING: most stored steps never reach the critic; raise num_updates_per_step, utd_ratio or batch_size "
+                  "unless this is intentional")
         # Warmup: num_warmup_frames (total env frames) takes priority over num_warmup_steps (epochs)
         # (config_count: a count written as 1e5 in YAML arrives as a string)
         num_warmup_frames = config_count(self.config, "num_warmup_frames")
@@ -127,9 +127,14 @@ class SACAgent(BaseAlgorithm):
             'normalize_input': self.normalize_input,
             'action_groups': self.action_groups,
         }
+        if self.asymmetric_critic:
+            net_config['actor_obs_dim'] = self.env_info['actor_obs_dim']
         self.model = self.network.build(net_config)
         self.model.to(self._device)
         sac_network = self.model.sac_network
+        if self.asymmetric_critic and getattr(sac_network.actor, 'obs_columns', None) != self.env_info['actor_obs_dim']:
+            raise ValueError("asymmetric_critic: the actor of this network would read the states as well. Build it for "
+                             "actor_obs_dim inputs, let it read only the first actor_obs_dim columns and set its obs_columns")
         # an ensemble critic (flash_sac network) takes the per-group update path
         self.ensemble_critic = getattr(sac_network, 'ensemble_critic', False)
         if self.num_heads > 1 and not self.ensemble_critic:
@@ -393,6 +398,8 @@ class SACAgent(BaseAlgorithm):
         storage = config.get('replay_storage', 'device')
         # the config's compactor, else one the env reports (env_info['replay_obs_compactor'], an object)
         compactor = config.get('replay_obs_compactor', None) or (self.env_info or {}).get('replay_obs_compactor')
+        if compactor is not None and self.asymmetric_critic:
+            raise ValueError('asymmetric_critic does not work with a replay_obs_compactor')
         if isinstance(compactor, str):
             # 'module:factory', called with env_info
             module, attr = compactor.split(':')
@@ -406,9 +413,12 @@ class SACAgent(BaseAlgorithm):
             return experience.MemoryEfficientReplayBuffer(
                 obs_shape, action_shape, self.replay_buffer_size, self._device,
                 num_envs=self.num_actors * self.num_agents, num_heads=self.num_heads, n_step=self.n_step,
-                gamma=self.gamma, obs_dtype=obs_dtype, storage=storage, compactor=compactor)
+                gamma=self.gamma, obs_dtype=obs_dtype, storage=storage, compactor=compactor,
+                recent_frames=config_count(config, 'replay_recent_frames', 0, minimum=0))
         if compactor is not None:
             raise ValueError('replay_obs_compactor needs replay_memory_efficient')
+        if config.get('replay_recent_frames', 0):
+            raise ValueError('replay_recent_frames needs replay_memory_efficient')
         return experience.VectorizedReplayBuffer(
             obs_shape, action_shape, self.replay_buffer_size, self._device, num_heads=self.num_heads,
             n_step=self.n_step, gamma=self.gamma, obs_dtype=obs_dtype, storage=storage)
@@ -430,6 +440,11 @@ class SACAgent(BaseAlgorithm):
             self.env_info = self.vec_env.get_env_info()
         else:
             self.vec_env = config.get('vec_env', None)
+
+        # the critic also reads the env's states; the actor network takes the first columns, those of obs
+        self.asymmetric_critic = config.get('asymmetric_critic', False)
+        if self.asymmetric_critic:
+            self.env_info = sac_helper.with_critic_states(self.env_info)
 
         self._device = config.get('device', 'cuda:0')
 
@@ -1046,6 +1061,10 @@ class SACAgent(BaseAlgorithm):
             upd_obs = self.cast_obs(obs)
         if not obs_is_dict or 'obs' not in obs:
             upd_obs = {'obs': upd_obs}
+        if self.asymmetric_critic:
+            if 'states' not in upd_obs:
+                raise ValueError("asymmetric_critic: the env reports a state_space but returned no 'states' beside 'obs'")
+            upd_obs['obs'] = torch.cat([upd_obs['obs'], upd_obs.pop('states')], dim=-1)
 
         return upd_obs
 
@@ -1185,7 +1204,10 @@ class SACAgent(BaseAlgorithm):
             if truncated_mask.any():
                 replay_next_obs = next_obs.clone()
                 final_obs = infos.get('final_observation') if isinstance(infos, dict) else None
-                if isinstance(final_obs, dict):
+                if self.asymmetric_critic:
+                    has_both = isinstance(final_obs, dict) and 'states' in final_obs
+                    final_obs = self.obs_to_tensors(final_obs)['obs'] if has_both else None
+                elif isinstance(final_obs, dict):
                     final_obs = final_obs['obs']
                 if final_obs is not None:
                     final_obs = torch.as_tensor(final_obs, device=self._device, dtype=replay_next_obs.dtype)

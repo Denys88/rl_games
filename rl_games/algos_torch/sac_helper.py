@@ -7,6 +7,7 @@ from torch import distributions as pyd
 import math
 import torch.nn.functional as F
 import numpy as np
+from gymnasium import spaces
 
 
 class TanhTransform(pyd.transforms.Transform):
@@ -58,6 +59,19 @@ class SquashedNormal(pyd.transformed_distribution.TransformedDistribution):
 
     def entropy(self):
         return self.base_dist.entropy()
+
+
+def with_critic_states(env_info):
+    """env_info for ``asymmetric_critic``: the observation is [obs | states], the policy reads the first ``actor_obs_dim`` columns."""
+    obs, states = env_info['observation_space'], env_info.get('state_space')
+    if states is None:
+        raise ValueError("asymmetric_critic needs an env that reports a state_space and returns {'obs': ..., 'states': ...}")
+    if any(len(space.shape or ()) != 1 for space in (obs, states)):  # a Dict space has no shape
+        raise ValueError(f'asymmetric_critic needs flat obs and states, got {obs} and {states}')
+    if env_info.get('agents', 1) > 1:
+        raise ValueError(f"asymmetric_critic needs one agent per env, got {env_info['agents']} agents")
+    low, high = (np.concatenate([getattr(obs, k), getattr(states, k)]).astype(np.float32) for k in ('low', 'high'))
+    return {**env_info, 'observation_space': spaces.Box(low, high, dtype=np.float32), 'actor_obs_dim': obs.shape[0]}
 
 
 def resolve_action_groups(spec, action_dim):
