@@ -1,5 +1,5 @@
 from rl_games.common.ivecenv import IVecEnv
-from rl_games.common.env_configurations import configurations
+from rl_games.common.env_configurations import configurations, env_attribute
 from rl_games.common.tr_helpers import dicts_to_dict_with_arrays
 import numpy as np
 import random
@@ -105,8 +105,8 @@ class RayWorker:
         """
         next_state, reward, terminated, truncated, info = self.env.step(action)
         is_done = terminated or truncated if np.isscalar(terminated) else terminated | truncated
-        if 'time_outs' not in info:
-            info['time_outs'] = truncated
+        # the learner reads a termination as done & ~time_outs: a true end at the time limit is no time-out
+        info['time_outs'] = np.logical_and(info.get('time_outs', truncated), np.logical_not(terminated))
 
         if np.isscalar(is_done):
             episode_done = is_done
@@ -163,7 +163,7 @@ class RayWorker:
 
         info['action_space'] = self.env.action_space
         info['observation_space'] = observation_space
-        info['state_space'] = None
+        info['state_space'] = env_attribute(self.env, 'state_space')      # a frame stack has its own
         info['use_global_observations'] = False
         info['agents'] = self.get_number_of_agents()
         info['value_size'] = 1
@@ -173,8 +173,6 @@ class RayWorker:
             info['use_global_observations'] = unwrapped.use_central_value
         if hasattr(unwrapped, 'value_size'):
             info['value_size'] = unwrapped.value_size
-        if hasattr(unwrapped, 'state_space'):
-            info['state_space'] = unwrapped.state_space
         return info
 
 

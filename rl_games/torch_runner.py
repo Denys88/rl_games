@@ -7,6 +7,7 @@ import torch
 import torch._dynamo
 torch._dynamo.config.cache_size_limit = 64
 
+from rl_games.common.config_counts import read_exponents
 from rl_games.common import object_factory
 from rl_games.common import tr_helpers
 
@@ -152,6 +153,7 @@ class Runner:
 
         """
 
+        params = read_exponents(params)
         config = params.get('config', {})
         # user modules imported for their registration side effects
         # (custom tasks, networks, env plugins)

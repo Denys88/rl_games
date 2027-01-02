@@ -110,11 +110,13 @@ class MultiDiscreteSmacWrapper(gym.Env):
     def __init__(self, env):
         gym.Env.__init__(self)
         self.env = env
+        self.smac = env.unwrapped   # a frame stack in between does not pass SMACEnv's own methods on
         self.observation_space = self.env.state_space
-        self.action_space = gym.spaces.Tuple([self.env.action_space] * self.env.get_number_of_agents())
+        self.action_space = gym.spaces.Tuple([self.env.action_space] * self.smac.get_number_of_agents())
 
     def step(self, actions):
         obses, reward, terminated, truncated, info = self.env.step(actions)
+        info['time_outs'] = truncated[0]   # one agent here, SMACEnv gives one per unit
         return obses['state'], reward[0], terminated[0], truncated[0], info
 
     def reset(self, **kwargs):
@@ -122,10 +124,10 @@ class MultiDiscreteSmacWrapper(gym.Env):
         return obses['state'], info
 
     def has_action_mask(self):
-        return self.env.has_action_mask()
+        return self.smac.has_action_mask()
 
     def get_action_mask(self):
-        action_maks = self.env.get_action_mask()
+        action_maks = self.smac.get_action_mask()
         action_maks = action_maks.flatten()
         return np.expand_dims(action_maks, axis=0)
 

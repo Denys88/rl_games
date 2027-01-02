@@ -13,8 +13,10 @@ rl_games uses the main python script called `runner.py` along with flags for eit
 
 ```
 python runner.py --train --file rl_games/configs/atari/ppo_pong.yaml
-python runner.py --play --file rl_games/configs/atari/ppo_pong.yaml --checkpoint nn/PongNoFrameskip.pth
+python runner.py --play --file rl_games/configs/atari/ppo_pong.yaml --checkpoint runs/PongNoFrameskip_ray_22-10-15-30/nn/PongNoFrameskip_ray.pth
 ```
+
+The name of a run's folder ends with the day and time it started.
 
 rl_games uses the following base classes to define algorithms, instantiate environments, and log metrics.
 

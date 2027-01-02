@@ -113,6 +113,7 @@ class NetworkBuilder:
             return rnn(input, states, dones, bptt_len)
 
         def _build_rnn(self, name, input, units, layers):
+            input = int(input)   # np.int64 when it includes a gymnasium action count
             if name == 'identity':
                 return torch_ext.IdentityRNN(input, units)
             if name == 'lstm':

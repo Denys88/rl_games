@@ -62,7 +62,7 @@ class PpoPlayerContinuous(BasePlayer):
         else:
             current_action = action
         if self.has_batch_dimension == False:
-            current_action = torch.squeeze(current_action.detach())
+            current_action = current_action.detach().squeeze(0)
 
         if self.clip_actions:
             return rescale_actions(self.actions_low, self.actions_high, torch.clamp(current_action, -1.0, 1.0))
@@ -249,7 +249,7 @@ class SACPlayer(BasePlayer):
         actions = dist.sample() if not is_deterministic else dist.mean
         actions = self.rescale_actions(actions.to(self.device))
         if self.has_batch_dimension == False:
-            actions = torch.squeeze(actions.detach())
+            actions = actions.detach().squeeze(0)
         return actions
 
     def reset(self):

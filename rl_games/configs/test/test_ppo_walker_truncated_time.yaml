@@ -63,7 +63,7 @@ params:
     #weight_decay: 0.0001
 
     env_config:
-      steps_limit: 1000
+      max_episode_steps: 1000
 
     player:
       render: True

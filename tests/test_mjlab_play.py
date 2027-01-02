@@ -533,3 +533,13 @@ def test_microduck_config_parses_and_matches_recipe():
     assert cv['learning_rate'] == 0.001
     assert cv['minibatch_size'] == 24576
     assert cv['mini_epochs'] == 5
+
+
+def test_the_viewer_reads_numbers_written_with_an_exponent():
+    # the viewer builds its player without the Runner, which reads them for a training
+    with open(CONFIG_PATH) as f:
+        params = yaml.safe_load(f)['params']
+    params['network']['space']['continuous']['mu_init'] = yaml.safe_load('{name: orthogonal_initializer, gain: 1e-2}')
+    assert params['network']['space']['continuous']['mu_init']['gain'] == '1e-2'
+    player = mjlab_play._build_player(params, obs_dim=6, num_actions=2, num_envs=1, device='cpu')
+    assert player.model.a2c_network.mu.weight.norm() < 0.1

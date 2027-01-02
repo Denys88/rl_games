@@ -296,8 +296,9 @@ def _build_player(params, obs_dim, num_actions, num_envs, device):
     import numpy as np
     from gymnasium import spaces
     from rl_games.algos_torch.players import PpoPlayerContinuous
+    from rl_games.common.config_counts import read_exponents
 
-    params = copy.deepcopy(params)
+    params = read_exponents(copy.deepcopy(params))   # as the Runner does for a training
     config = params['config']
     config['env_info'] = {
         'observation_space': spaces.Box(

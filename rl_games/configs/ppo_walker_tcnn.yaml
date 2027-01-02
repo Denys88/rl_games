@@ -21,6 +21,7 @@ params:
       n_hidden_layers: 3
 
   config:
+    import_modules: [rl_games.networks]  # registers tcnnnet; needs the tinycudann package
     env_name: BipedalWalker-v3
     name: walker_tcnn
     reward_shaper:

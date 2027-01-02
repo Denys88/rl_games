@@ -14,12 +14,8 @@
 [![Watch the video](pictures/smac/mmm2.gif)](https://www.youtube.com/watch?v=F_IfFz-s-iQ)
 
 # How to run configs:
-# Pytorch
-* ```python runner.py --train --file rl_games/configs/smac/3m_torch.yaml```
-* ```python runner.py --play --file rl_games/configs/smac/3m_torch.yaml --checkpoint 'nn/3m_cnn'```
-# Tensorflow
-* ```python runner.py --tf --train --file rl_games/configs/smac/3m_torch.yaml```
-* ```python runner.py --tf --play --file rl_games/configs/smac/3m_torch.yaml --checkpoint 'nn/3m_cnn'```
+* ```python runner.py --train --file rl_games/configs/smac/v1/3m_torch.yaml```
+* ```python runner.py --play --file rl_games/configs/smac/v1/3m_torch.yaml --checkpoint runs/3m_22-10-15-30/nn/3m.pth``` (the folder's name ends with the day and time the run started)
 * ```tensorboard --logdir runs```
 # Results on some environments:
 * 2m_vs_1z took near 2 minutes to achive 100% WR

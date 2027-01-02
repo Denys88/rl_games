@@ -9,13 +9,11 @@ import pytest
 import torch
 import yaml
 
+import rl_games.torch_runner  # noqa: F401 - registers the library's networks
 from rl_games.algos_torch import models
 from rl_games.algos_torch.model_builder import ModelBuilder, NetworkBuilder
 
 CONFIG_ROOT = os.path.join(os.path.dirname(__file__), '..', 'rl_games', 'configs')
-
-# registered by example scripts / notebooks at runtime, not by the library
-EXTERNAL_NETWORKS = {'connect4net', 'tcnnnet', 'testnet', 'testnet_aux_loss'}
 
 BUILD_KWARGS = dict(actions_num=6, input_shape=(17,), num_seqs=4, value_size=1,
                     normalize_value=False, normalize_input=False)
@@ -49,9 +47,9 @@ def test_every_shipped_config_names_registered_builders():
     failures = []
     count = 0
     for rel, params in _shipped_params():
-        if params['network']['name'] in EXTERNAL_NETWORKS:
-            continue
         count += 1
+        for module in params['config'].get('import_modules', []):   # as Runner.load_config does
+            __import__(module)
         try:
             ModelBuilder().load(params)
         except Exception as e:  # noqa: BLE001 - report every stale key at once

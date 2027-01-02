@@ -78,7 +78,8 @@ class GymnasiumVecEnv(IVecEnv):
         config_name: Environment configuration name (used as env_name fallback)
         num_actors: Number of parallel environments
         env_name: Gymnasium environment ID (defaults to config_name)
-        use_async: Use AsyncVectorEnv instead of SyncVectorEnv
+        use_async: Use AsyncVectorEnv instead of SyncVectorEnv (default: True, but False with
+            render_mode='human': a worker process with a window does not end with the player)
         seed: Random seed for environments
         wrap_env: Optional function to wrap each env before vectorization
         env_creator: Optional callable to create custom envs (bypasses gymnasium.make)
@@ -89,7 +90,7 @@ class GymnasiumVecEnv(IVecEnv):
         self.batch_size = num_actors
         # Use config_name as env_name if not explicitly provided
         env_name = kwargs.pop('env_name', config_name)
-        use_async = kwargs.pop('use_async', True)
+        use_async = kwargs.pop('use_async', kwargs.get('render_mode') != 'human')
         self.seed_value = kwargs.pop('seed', None)
         wrap_env = kwargs.pop('wrap_env', None)
         flatten_obs = kwargs.pop('flatten_obs', False)

@@ -1,14 +1,13 @@
 """Cross-rank RunningMeanStd synchronization: merge math, resume seeding,
 and a real 2-process gloo all-reduce roundtrip."""
 
-import os
-
 import numpy as np
 import pytest
 import torch
 
 from rl_games.common.a2c_common import merge_rank_stats, seed_stats_sync_snapshot
 from rl_games.algos_torch.running_mean_std import RunningMeanStd
+from tests.test_pbt import free_port
 
 
 def _allreduce_two_identical_ranks(t):
@@ -96,7 +95,7 @@ def _gloo_worker(rank, world_size, port, results):
 
 def test_two_process_gloo_merge_matches_pooled_data():
     import torch.multiprocessing as mp
-    port = 29517 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_gloo_worker, args=(2, port, results), nprocs=2, join=True)
@@ -159,7 +158,7 @@ def _gloo_broadcast_worker(rank, world_size, port, results):
 
 def test_two_process_gloo_broadcast_makes_ranks_byte_identical():
     import torch.multiprocessing as mp
-    port = 30517 + os.getpid() % 1000
+    port = free_port()
     with mp.Manager() as mgr:
         results = mgr.dict()
         mp.spawn(_gloo_broadcast_worker, args=(2, port, results), nprocs=2, join=True)

@@ -1,3 +1,4 @@
+import inspect
 import os
 import pickle
 import shutil
@@ -10,7 +11,37 @@ from os.path import basename
 from typing import Optional
 from rl_games.common import vecenv
 from rl_games.common import env_configurations
-from rl_games.algos_torch import model_builder
+from rl_games.algos_torch import model_builder, torch_ext
+
+
+def _parameters(function):
+    try:
+        return inspect.signature(function).parameters
+    except ValueError:   # compiled code does not have to tell its arguments
+        return {}
+
+
+def _takes_mode(render):
+    """True for the render(mode=...) of old gym envs; Gymnasium envs get their mode when they are made."""
+    return any(p.name == 'mode' or p.kind is p.VAR_KEYWORD for p in _parameters(render).values())
+
+
+def window_renderer(env, env_config):
+    """The call that draws one frame of the env in a window, or None if there is nothing to call."""
+    render = getattr(env, 'render', None)
+    if render is not None:
+        # a render(**kwargs) may only pass its arguments on: then the env inside has to take the mode too
+        if 'mode' in _parameters(render) or (
+                _takes_mode(render) and _takes_mode(getattr(getattr(env, 'unwrapped', env), 'render', render))):
+            return lambda: render(mode='human')
+        if not hasattr(env, 'render_mode'):
+            return render
+    # with a render_mode of its own a Gymnasium env draws in step()
+    if getattr(env, 'render_mode', None) != 'human' and 'render_mode' not in env_config:
+        print('[BasePlayer] this env has no window to draw in. A Gymnasium env opens one with render_mode: human '
+              'in player.env_config (a copy of env_config with that key added). A vector env opens one per env: '
+              'play with --num_actors 1.')
+    return None
 
 
 class BasePlayer(object):
@@ -50,7 +81,7 @@ class BasePlayer(object):
         self.has_batch_dimension = False
         self.has_central_value = self.config.get(
             'central_value_config') is not None
-        self.device_name = self.config.get('device_name', 'cuda')
+        self.device_name = self.config.get('device_name', 'cuda' if torch.cuda.is_available() else 'cpu')
         self.render_env = self.player_config.get('render', False)
         # 1000000000 is a large number that should be enough for any practical purpose
         self.games_num = self.player_config.get('games_num', 1000000000)
@@ -116,7 +147,7 @@ class BasePlayer(object):
                 # without triggering the retry loop in "safe_filesystem_op()"
                 load_error = False
                 try:
-                    torch.load(self.checkpoint_to_load, weights_only=False)
+                    torch_ext.safe_load(self.checkpoint_to_load)
                 except (OSError, EOFError, RuntimeError, pickle.UnpicklingError) as e:
                     print(f"Evaluation: checkpoint file is likely corrupted {self.checkpoint_to_load}: {e}")
                     load_error = True
@@ -314,7 +345,7 @@ class BasePlayer(object):
             )[2]), dtype=torch.float32).to(self.device) for s in rnn_states]
 
     def run(self):
-        render = self.render_env
+        draw_frame = window_renderer(self.env, self.env_config) if self.render_env else None
         n_game_life = self.n_game_life
         n_games = self.games_num * n_game_life
         is_deterministic = self.is_deterministic
@@ -326,11 +357,13 @@ class BasePlayer(object):
         next_step_autoreset = self.env_info.get('autoreset_mode') == 'next_step'
         mask_getter = None
         has_vector_masks = getattr(self.env, "has_action_masks", None)
-        has_legacy_mask = getattr(self.env, "has_action_mask", None)
+        # a policy trained with masks finds them behind wrappers too, as RayWorker does
+        attribute = env_configurations.env_attribute if self.config.get('use_action_masks') else getattr
+        has_legacy_mask = attribute(self.env, "has_action_mask", None)
         if has_vector_masks is not None and has_vector_masks():
             mask_getter = self.env.get_action_masks
         elif has_legacy_mask is not None and has_legacy_mask():
-            mask_getter = self.env.get_action_mask
+            mask_getter = attribute(self.env, "get_action_mask")
 
         op_agent = getattr(self.env, "create_agent", None)
         if op_agent:
@@ -396,8 +429,8 @@ class BasePlayer(object):
                     for state in self.states:
                         state[:, reset_indices, :] = 0.0
 
-                if render:
-                    self.env.render(mode='human')
+                if draw_frame is not None:
+                    draw_frame()
                     time.sleep(self.render_sleep)
 
                 all_done_indices = done.nonzero(as_tuple=False)
