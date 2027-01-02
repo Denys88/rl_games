@@ -618,13 +618,21 @@ class TestObserverInit:
         agent = runner.algo_factory.create(runner.algo_name, base_name="run", params=runner.params)
         assert obs.algo is agent
 
-    def test_sac_is_rejected_before_the_first_epoch(self, tmp_path):
+    def test_sac_is_supported(self, tmp_path):
         from tests.test_critical_fixes import make_sac_pendulum_agent
         agent = make_sac_pendulum_agent()
-        agent.algo_observer = observer(tmp_path)     # SAC reads the observer from config['features']
-        with pytest.raises(NotImplementedError, match="a2c_continuous"):
-            agent.train()
-        assert agent.epoch_num == 0
+        agent.algo_observer = obs = observer(tmp_path)     # SAC reads the observer from config['features']
+        agent.train()
+        assert obs.algo is agent and agent.epoch_num == 2
+
+    def test_a_sac_member_on_several_ranks_is_rejected_before_the_first_epoch(self, tmp_path):
+        from tests.test_critical_fixes import make_sac_pendulum_agent
+        agent = make_sac_pendulum_agent()
+        agent.algo_observer = observer(tmp_path)
+        agent.check_pbt_support()
+        agent.multi_gpu = True
+        with pytest.raises(NotImplementedError, match="multi_gpu"):
+            agent.algo_observer.after_init(agent)
 
 
 def test_enabled_and_reseed_on_restart_take_booleans_only():
