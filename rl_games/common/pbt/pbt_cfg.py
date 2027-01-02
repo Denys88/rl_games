@@ -31,7 +31,7 @@ RULE_KEYS = {
 # the settings every member of a population shares, with its rule's (RULE_KEYS): see settings_hash. A key
 # added here later needs a default that keeps the earlier behaviour: configs at it keep their hash
 POPULATION_KEYS = ("num_policies", "interval_steps", "objective", "workspace", "replace_rule", "objective_fn",
-                   "interval_unit", "objective_window")
+                   "interval_unit", "objective_window", "rank_by_previous_iteration")
 
 # IsaacGymEnvs pbt keys without a counterpart of the same name
 _IGE_KEYS = {
@@ -316,6 +316,17 @@ class PbtCfg:
     it again from them: a multi-GPU member's launchers don't nest, and its command keeps the
     launcher's own arguments."""
 
+    rank_by_previous_iteration: bool = False
+    """Rank the saves of the iteration before the deciding one. Members arrive at an iteration one
+    after the other, and those saves are normally complete by then: every member compares the same
+    objectives, and one iteration replaces at most the worst group (docs/PBT.md has the
+    exceptions). With false a member ranks the newest saves it finds: the first to arrive after
+    `initial_delay` is the only one that can be replaced, so it counts as the worst, and after a
+    replacement the next one up counts as the worst in the same iteration. With true a grace
+    window counts one iteration longer, so the first replacement after `initial_delay` comes one
+    iteration later. The donor's newest checkpoint is copied either way. `force_outcome` takes the
+    rule's place and ignores this option."""
+
     def __post_init__(self):
         hints = typing.get_type_hints(type(self))
         for f in fields(self):
@@ -360,7 +371,7 @@ class PbtCfg:
                 "wandb_finish_timeout", "a finite number >= 0")
         # a string such as 'false' would be truthy and switch the option on or off
         for name in ("enabled", "reseed_on_restart", "reuse_workspace", "initial_mutation", "force_owner",
-                     "stop_with_first"):
+                     "stop_with_first", "rank_by_previous_iteration"):
             require(isinstance(getattr(self, name), bool), name, "true or false")
         donor = re.fullmatch(r"donor:([0-9]+)", self.force_outcome) if isinstance(self.force_outcome, str) else None
         require(self.force_outcome in ("", "self", "best") or (donor and int(donor.group(1)) < self.num_policies),

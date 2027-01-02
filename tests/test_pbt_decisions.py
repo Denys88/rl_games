@@ -115,6 +115,7 @@ class TestSettingsHash:
         {"num_policies": 8}, {"interval_steps": 2000}, {"objective": "episode.reward"}, {"workspace": "other"},
         {"replace_rule": "threshold"}, {"replace_fraction_worst": 0.25}, {"replace_threshold_frac_std": 1.0},
         {"replace_threshold_frac_absolute": 0.1}, {"replace_fraction_best": 0.5},
+        {"rank_by_previous_iteration": True},
     ])
     def test_population_settings_change_it(self, change):
         assert self.digest(**change) != self.digest()
