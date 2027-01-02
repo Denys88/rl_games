@@ -80,3 +80,21 @@ def test_encoded_value_clamps_extreme_return_targets():
     torch.testing.assert_close(loss, torch.full_like(targets, math.log(255)))
     loss.mean().backward()
     assert torch.isfinite(model.value_linear.weight.grad).all()
+
+
+@pytest.mark.parametrize('shared', ['target', 'distribution'])
+def test_two_hot_log_prob_broadcasts_batch_dimensions(shared):
+    logits = torch.tensor([[0., 1., 2.], [3., 1., -1.]], dtype=torch.float64)
+    targets = torch.tensor([[-0.25], [0.5]], dtype=logits.dtype)
+    if shared == 'target':
+        targets = targets[:1]
+    else:
+        logits = logits[:1]
+    logits.requires_grad_()
+    distribution = TwoHotDist(logits=logits, min_space=-1., max_space=1.)
+    actual = distribution.log_prob(targets)
+    weights = torch.cat(((-targets).relu(), 1 - targets.abs(), targets.relu()), dim=-1)
+    expected = (weights * logits.log_softmax(-1)).sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), logits),
+                               torch.autograd.grad(expected.sum(), logits))
